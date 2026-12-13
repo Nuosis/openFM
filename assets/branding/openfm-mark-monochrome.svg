@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="openFM monochrome mark">
   <g fill="currentColor">
-    <path d="M104 334 L256 412 L408 334 L408 366 L256 444 L104 366 Z" opacity="0.65"/>
-    <path d="M104 256 L256 334 L408 256 L408 286 L256 364 L104 286 Z" opacity="0.85"/>
-    <path d="M104 180 L242 108 L242 144 L140 196 L256 256 L372 196 L270 144 L270 108 L408 180 L408 206 L256 284 L104 206 Z"/>
-    <polygon points="256,68 286,98 256,128 226,98"/>
+    <path d="M96 332 L256 412 L416 332 L416 364 L256 444 L96 364 Z" opacity="0.62"/>
+    <path d="M96 252 L256 332 L416 252 L416 282 L256 362 L96 282 Z" opacity="0.82"/>
+    <path d="M96 174 L202 121 L238 139 L132 192 L256 254 L380 192 L274 139 L310 121 L416 174 L416 200 L256 280 L96 200 Z"/>
+    <polygon points="256,80 302,103 256,126 210,103"/>
   </g>
 </svg>

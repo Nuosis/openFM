@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 120" width="480" height="120" role="img" aria-label="openFM — Native .fmp12 Engine">
   <defs>
-    <linearGradient id="bg" x1="8" y1="8" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0F172A"/>
       <stop offset="100%" stop-color="#1E293B"/>
     </linearGradient>
@@ -9,33 +9,42 @@
       <stop offset="55%" stop-color="#0284C7"/>
       <stop offset="100%" stop-color="#4F46E5"/>
     </linearGradient>
-    <linearGradient id="lBot" x1="28" y1="74" x2="92" y2="98" gradientUnits="userSpaceOnUse">
+    <linearGradient id="lBot" x1="112" y1="300" x2="400" y2="412" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#6366F1"/>
       <stop offset="100%" stop-color="#3B82F6"/>
     </linearGradient>
-    <linearGradient id="lMid" x1="28" y1="56" x2="92" y2="82" gradientUnits="userSpaceOnUse">
+    <linearGradient id="lMid" x1="112" y1="224" x2="400" y2="340" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0EA5E9"/>
       <stop offset="100%" stop-color="#2DD4BF"/>
     </linearGradient>
-    <linearGradient id="lTop" x1="30" y1="26" x2="90" y2="64" gradientUnits="userSpaceOnUse">
+    <linearGradient id="lTop" x1="128" y1="112" x2="384" y2="268" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#5EEAD4"/>
       <stop offset="55%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#A5B4FC"/>
     </linearGradient>
+    <linearGradient id="lKey" x1="216" y1="102" x2="296" y2="142" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="55%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
   </defs>
 
-  <!-- Mark -->
-  <rect x="8" y="8" width="104" height="104" rx="24" fill="url(#bg)"/>
-  <path d="M29 74 L60 90 L91 74 L91 80.5 L60 96.5 L29 80.5 Z" fill="url(#lBot)" opacity="0.92"/>
-  <path d="M29 58.5 L60 74.5 L91 58.5 L91 64.5 L60 80.5 L29 64.5 Z" fill="url(#lMid)"/>
-  <path d="M29 43.5 L57 29 L57 36 L36 47 L60 59 L84 47 L63 36 L63 29 L91 43.5 L91 48.5 L60 64.5 L29 48.5 Z" fill="url(#lTop)"/>
-  <polygon points="60,22 66,28 60,34 54,28" fill="#5EEAD4"/>
+  <!-- Mark (exact scale of openfm-mark.svg mapped to 8..112) -->
+  <g transform="translate(4.5333 4.5333) scale(0.216667)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+    <path d="M116 322 L256 392 L396 322 L396 350 L256 420 L116 350 Z" fill="url(#lBot)" opacity="0.92"/>
+    <path d="M116 322 L256 252 L396 322 L256 392 Z" fill="url(#lBot)" opacity="0.28"/>
+    <path d="M116 252 L256 322 L396 252 L396 278 L256 348 L116 278 Z" fill="url(#lMid)"/>
+    <path d="M116 252 L256 182 L396 252 L256 322 Z" fill="url(#lMid)" opacity="0.34"/>
+    <path d="M116 184 L208 138 L240 154 L148 200 L256 254 L364 200 L272 154 L304 138 L396 184 L396 206 L256 276 L116 206 Z" fill="url(#lTop)"/>
+    <polygon points="256,102 296,122 256,142 216,122" fill="url(#lKey)"/>
+  </g>
 
   <!-- Wordmark -->
   <text x="132" y="72" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="58" letter-spacing="-1.6">
     <tspan font-weight="500" fill="#0F172A">open</tspan><tspan font-weight="800" fill="url(#fmGrad)">FM</tspan>
   </text>
-  <text x="135" y="99" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="13" font-weight="600" letter-spacing="2.6" fill="#475569">
+  <text x="135" y="99" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.6" fill="#475569">
     NATIVE .FMP12 SERVER · PWA · CLI · MCP
   </text>
 </svg>
