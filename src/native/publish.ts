@@ -5,7 +5,6 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
-  openSync,
   readSync,
   realpathSync,
   unlinkSync,
@@ -14,8 +13,8 @@ import {
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { isLockPlatformSupported, openExclusiveLocked } from './platform-lock.ts';
 
-const O_EXLOCK = 0x20;
 const STAGE_PREFIX = '.fmr-stage-';
 const STAGE_SUFFIX = '.tmp';
 const GEN_CLEANUP_RE = /^gen-.*\.fmp12$/;
@@ -174,7 +173,7 @@ function generateReservedStageName(): string {
 }
 
 export function stageCandidateFile(params: StageCandidateParams): StageCandidateOutcome {
-  if (process.platform !== 'darwin') {
+  if (!isLockPlatformSupported()) {
     return { ok: false, code: 'unsupported-platform', stageCleaned: true };
   }
   let parentDir: string;
@@ -270,9 +269,9 @@ export function stageCandidateFile(params: StageCandidateParams): StageCandidate
   let phaseFallback = 'stage-open-failed';
   try {
     try {
-      state.fd = openSync(
+      state.fd = openExclusiveLocked(
         stagePath,
-        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_EXLOCK,
+        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
         0o600,
       );
       created = true;

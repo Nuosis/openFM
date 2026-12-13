@@ -51,6 +51,11 @@ import './design-calc.ts';
 import './design-script.ts';
 import './design-layout.ts';
 import {
+  isLockPlatformSupported,
+  lockPlatformUnsupportedReason,
+  openExclusiveLocked,
+} from './platform-lock.ts';
+import {
   discardStagedCandidate,
   stageCandidateFile,
   verifyStagedCandidateOwned,
@@ -89,8 +94,6 @@ import {
   type WriteProfileId,
 } from './write-plan.ts';
 
-/** macOS open(2) O_EXLOCK: an exclusive flock taken atomically at open and dropped by the kernel when the process exits. */
-const O_EXLOCK = 0x20;
 const FORBIDDEN_ROOTS = ['/Library/FileMaker Server'];
 const LOCK_NAME = '.fmr-host.lock';
 const STATE_NAME = '.fmr-state';
@@ -435,9 +438,10 @@ function sha256FdSync(fd: number, size: number): string {
 
 function lockedOpen(path: string, flags: number, mode?: number): number {
   try {
-    return openSync(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_EXLOCK, mode);
+    return openExclusiveLocked(path, flags, mode);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'EAGAIN') throw new NativeError('owned-elsewhere', `${path} is locked by another process`);
+    if ((e as NodeJS.ErrnoException).code === 'unsupported-platform') throw new NativeError('unsupported-platform', (e as Error).message);
     throw e;
   }
 }
@@ -569,7 +573,7 @@ function stagePrivateCandidateForCommit(params: {
 }):
   | { readonly ok: true; readonly stage: PrivateCommitStageState }
   | { readonly ok: false; readonly code: string; readonly stageCleaned: boolean; readonly cleanupCode?: string } {
-  if (process.platform !== 'darwin') {
+  if (!isLockPlatformSupported()) {
     return { ok: false, code: 'unsupported-platform', stageCleaned: true };
   }
   const { parentDir, expectedParentId, expectedSourceDev, candidate, expectedCandidateSha256 } = params;
@@ -618,9 +622,9 @@ function stagePrivateCandidateForCommit(params: {
   let phaseFallback = 'stage-open-failed';
   try {
     try {
-      state.fd = openSync(
+      state.fd = openExclusiveLocked(
         stagePath,
-        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_EXLOCK,
+        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
         0o600,
       );
       created = true;
@@ -839,7 +843,7 @@ function commitPrivateStageToTarget(params: {
   };
   readonly expectedSourceSha256: string;
 }): PrivateCommitRenameOutcome {
-  if (process.platform !== 'darwin') {
+  if (!isLockPlatformSupported()) {
     return { ok: false, renamed: false, code: 'unsupported-platform' };
   }
   const state = params.state;
@@ -1065,7 +1069,7 @@ export class Host {
   }
 
   static async open(config: HostConfig, event: HostEvent): Promise<Host> {
-    if (process.platform !== 'darwin') throw new NativeError('unsupported-platform', 'hosting-root ownership uses macOS O_EXLOCK; other platforms are not supported yet');
+    if (!isLockPlatformSupported()) throw new NativeError('unsupported-platform', lockPlatformUnsupportedReason());
     const rawHostingRoot = config.hostingRoot;
     const rawDatabases = [...config.databases];
     if (!isAbsolute(rawHostingRoot)) throw new NativeError('config', 'hostingRoot must be absolute');
