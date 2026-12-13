@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .client import OpenFMClient, OpenFMError
+from .client import OpenFMAdminClient, OpenFMClient, OpenFMError
 
 
 def _parse_json_arg(raw: str, label: str) -> Any:
@@ -55,6 +55,120 @@ def _emit(data: Any) -> None:
         print(data)
     else:
         print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _make_admin_client(args: argparse.Namespace) -> OpenFMAdminClient:
+    url = args.url or os.environ.get("OPENFM_URL") or "https://127.0.0.1:7443"
+    ca_file = args.ca or os.environ.get("OPENFM_CA")
+    token = getattr(args, "admin_token", None) or os.environ.get("OPENFM_ADMIN_TOKEN")
+    if not token and getattr(args, "token_file", None):
+        tf = Path(args.token_file)
+        if tf.is_file():
+            token = tf.read_text(encoding="utf-8").strip()
+    username = (
+        getattr(args, "admin_user", None)
+        or os.environ.get("OPENFM_ADMIN_USER")
+        or args.account
+        or "admin"
+    )
+    cred = getattr(args, "admin_pass", None)
+    if cred is None:
+        cred = os.environ.get("OPENFM_ADMIN_PASSWORD")
+    if cred is None and not token:
+        cred = getattr(args, "password", None)
+    if cred is None and not token:
+        if sys.stdin.isatty():
+            cred = getpass.getpass(f"Admin credential for {username}@{url}: ")
+        else:
+            raise SystemExit("Admin credentials required (--admin-pass / OPENFM_ADMIN_PASSWORD or --admin-token / OPENFM_ADMIN_TOKEN)")
+    return OpenFMAdminClient(
+        base_url=url,
+        username=username,
+        cred=cred or "",
+        token=token,
+        ca_file=ca_file,
+        insecure=bool(args.insecure),
+    )
+
+
+def _cmd_admin_init(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    entry = repo / "src" / "server" / "admin-init.ts"
+    if not entry.exists():
+        raise SystemExit(f"Could not find openFM admin-init at {entry}. Pass --repo <path-to-openFM>.")
+    cmd = [
+        "node",
+        "--no-warnings",
+        str(entry),
+        "--config",
+        str(Path(args.config).resolve()),
+        "--username",
+        args.username,
+    ]
+    if args.credentials_file:
+        cmd.extend(["--credentials-file", str(Path(args.credentials_file).resolve())])
+    if args.stdin_cred:
+        cmd.append("--password-stdin")
+    return subprocess.call(cmd, cwd=repo)
+
+
+def _cmd_admin(args: argparse.Namespace) -> int:
+    if args.admin_cmd == "init":
+        return _cmd_admin_init(args)
+
+    try:
+        if args.admin_cmd == "login":
+            client = _make_admin_client(args)
+            res = client.login()
+            if args.save_token:
+                out_path = Path(args.save_token).expanduser().resolve()
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(out_path), flags, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(fd, (str(res["token"]) + "\n").encode("utf-8"))
+                finally:
+                    os.close(fd)
+                _emit({"saved": str(out_path), "tokenType": res.get("tokenType"), "expiresAt": res.get("expiresAt")})
+            else:
+                _emit(res)
+            return 0
+
+        if args.admin_cmd == "logout":
+            client = _make_admin_client(args)
+            _emit(client.logout())
+            return 0
+
+        with _make_admin_client(args) as client:
+            if args.admin_cmd == "status":
+                _emit(client.status())
+            elif args.admin_cmd == "databases":
+                if args.name:
+                    _emit(client.get_database(args.name))
+                else:
+                    _emit(client.list_databases())
+            elif args.admin_cmd == "upload":
+                _emit(
+                    client.upload_database(
+                        args.file,
+                        name=args.name,
+                        file_name=args.remote_file,
+                        open_db=not args.closed,
+                        read_only=bool(args.read_only),
+                    )
+                )
+            elif args.admin_cmd == "open":
+                _emit(client.open_database(args.name))
+            elif args.admin_cmd == "close":
+                _emit(client.close_database(args.name))
+            elif args.admin_cmd == "readonly":
+                _emit(client.set_read_only(args.name, bool(args.on)))
+            elif args.admin_cmd == "remove":
+                _emit(client.remove_database(args.name, force=bool(args.force), keep_file=bool(args.keep_file)))
+    except OpenFMError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -183,6 +297,54 @@ def build_parser() -> argparse.ArgumentParser:
     m_call.add_argument("tool_name")
     m_call.add_argument("--args", default="{}", help="Tool arguments JSON object (or @file.json)")
 
+    # admin (Server Admin API /fmi/admin/api/v2)
+    sp_adm = sub.add_parser("admin", help="Administer a remote or local openFM server (/fmi/admin/api/v2)")
+    sp_adm.add_argument("--admin-user", help="Server admin username (env: OPENFM_ADMIN_USER, default: admin)")
+    sp_adm.add_argument("--admin-pass", help="Server admin credential (env: OPENFM_ADMIN_PASSWORD)")
+    sp_adm.add_argument("--admin-token", help="Pre-authenticated admin JWT token (env: OPENFM_ADMIN_TOKEN)")
+    sp_adm.add_argument("--token-file", help="Path to a 0600 file containing a saved admin JWT token")
+    adm_sub = sp_adm.add_subparsers(dest="admin_cmd", required=True)
+
+    a_init = adm_sub.add_parser("init", help="Bootstrap or rotate local server admin credentials (0600 scrypt file)")
+    a_init.add_argument("--repo", default=".", help="Path to openFM repository checkout (default: .)")
+    a_init.add_argument("--config", default="runtime/config.json", help="Path to server config JSON")
+    a_init.add_argument("--username", required=True, help="Administrator username")
+    a_init.add_argument("--credentials-file", help="Override admin credentials file path")
+    a_init.add_argument("--password-stdin", dest="stdin_cred", action="store_true", help="Read admin credential from stdin")
+
+    a_login = adm_sub.add_parser("login", help="Authenticate and obtain a short-lived admin JWT token")
+    a_login.add_argument("--save-token", help="Save the issued JWT token to a 0600 file instead of printing it")
+
+    adm_sub.add_parser("logout", help="Revoke an active admin JWT token")
+    adm_sub.add_parser("status", help="Inspect server health, uptime, and database counts")
+
+    a_dbs = adm_sub.add_parser("databases", help="List hosted databases or inspect one database")
+    a_dbs.add_argument("--name", help="Optional single database name to inspect")
+
+    a_up = adm_sub.add_parser("upload", help="Upload a local .fmp12 file to the server and optionally host it")
+    a_up.add_argument("file", help="Path to local .fmp12 file")
+    a_up.add_argument("--name", help="Database name on the server (defaults to local filename stem)")
+    a_up.add_argument("--file", dest="remote_file", help="Remote filename in hostingRoot (defaults to local basename)")
+    a_up.add_argument("--closed", action="store_true", help="Upload in CLOSED state without opening immediately")
+    a_up.add_argument("--read-only", action="store_true", help="Mark the uploaded database read-only")
+
+    a_open = adm_sub.add_parser("open", help="Open/host a closed database")
+    a_open.add_argument("name", help="Database name")
+
+    a_close = adm_sub.add_parser("close", help="Close/unhost an open database safely")
+    a_close.add_argument("name", help="Database name")
+
+    a_ro = adm_sub.add_parser("readonly", help="Toggle per-database read-only mode live")
+    a_ro.add_argument("name", help="Database name")
+    ro_grp = a_ro.add_mutually_exclusive_group(required=True)
+    ro_grp.add_argument("--on", action="store_true", help="Enable read-only mode")
+    ro_grp.add_argument("--off", action="store_true", help="Disable read-only mode")
+
+    a_rm = adm_sub.add_parser("remove", help="Remove a database from the server")
+    a_rm.add_argument("name", help="Database name")
+    a_rm.add_argument("--force", action="store_true", help="Close the database automatically before removing")
+    a_rm.add_argument("--keep-file", action="store_true", help="Unregister from config without deleting the .fmp12 file")
+
     return p
 
 
@@ -192,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         return _cmd_serve(args)
+    if args.command == "admin":
+        return _cmd_admin(args)
 
     client = _make_client(args)
     try:

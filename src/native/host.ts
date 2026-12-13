@@ -109,6 +109,8 @@ export interface DatabaseConfig {
   file: string;
   /** Optional explicit read-only mode for this database (refuses writes with 405). Default false. */
   readOnly?: boolean;
+  /** Optional closed state persisted across restarts (configured but not locked/opened). Default false. */
+  closed?: boolean;
   /**
    * DEVELOPMENT ONLY. When exactly `true`, treat the [Full Access] privilege set as having fmodata even though the
    * file does not grant it (public sample files such as Charts and Flicks grant it to nobody). FileMaker Server would
@@ -130,16 +132,34 @@ export interface HostConfig {
 
 export type HostEvent = (type: string, detail: Record<string, unknown>) => void;
 
+export interface AdminDatabaseStatus {
+  readonly name: string;
+  readonly file: string;
+  readonly status: 'NORMAL' | 'CLOSED' | 'REFUSED';
+  readonly isOpen: boolean;
+  readonly readOnly: boolean;
+  readonly generation?: number;
+  readonly sha256?: string;
+  readonly sizeBytes?: number;
+  readonly openedAt?: string;
+  readonly refusedCode?: string;
+  readonly refusedMessage?: string;
+  readonly devGrantFmodataToFullAccess?: boolean;
+  readonly devGrantClientToFullAccess?: boolean;
+}
+
 interface Hosted {
   readonly dbKey: string;
   readonly name: string;
   readonly configuredFile: string;
-  readonly readOnly: boolean | undefined;
+  readOnly: boolean | undefined;
+  closed: boolean;
+  closing?: boolean;
   readonly devGrantFmodataToFullAccess: boolean | undefined;
   readonly devGrantClientToFullAccess: boolean | undefined;
-  readonly path: string;
-  readonly parentDir: string;
-  readonly parentId: { readonly dev: number; readonly ino: number };
+  path: string;
+  parentDir: string;
+  parentId: { readonly dev: number; readonly ino: number };
   /** Input fd holding the per-file flock and identity. */
   inputFd?: number;
   quarantinedFds?: number[];
@@ -402,6 +422,28 @@ function cloneDatabaseConfig(h: Hosted): DatabaseConfig {
     name: h.name,
     file: h.configuredFile,
     ...(h.readOnly !== undefined ? { readOnly: h.readOnly } : {}),
+    ...(h.closed ? { closed: true } : {}),
+    ...(h.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess } : {}),
+    ...(h.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: h.devGrantClientToFullAccess } : {}),
+  };
+}
+
+function toAdminDatabaseStatus(h: Hosted): AdminDatabaseStatus {
+  const isOpen = !h.closed && !h.closing && !h.refused && h.current !== undefined;
+  const status: 'NORMAL' | 'CLOSED' | 'REFUSED' = h.closed || h.closing ? 'CLOSED' : h.refused || !h.current ? 'REFUSED' : 'NORMAL';
+  return {
+    name: h.name,
+    file: h.configuredFile,
+    status,
+    isOpen,
+    readOnly: h.readOnly === true,
+    ...(h.current ? {
+      generation: h.current.generation.seq,
+      sha256: h.current.generation.sha256,
+      sizeBytes: h.current.generation.size,
+      openedAt: h.current.generation.openedAt,
+    } : {}),
+    ...(h.refused ? { refusedCode: h.refused.code, refusedMessage: h.refused.message } : {}),
     ...(h.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess } : {}),
     ...(h.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: h.devGrantClientToFullAccess } : {}),
   };
@@ -1118,6 +1160,7 @@ export class Host {
       const dbName = db.name;
       const dbFile = db.file;
       const dbReadOnly = db.readOnly;
+      const dbClosed = db.closed === true;
       const devClient = db.devGrantClientToFullAccess;
       const devOdata = db.devGrantFmodataToFullAccess;
       if (typeof dbName !== 'string' || !/^[^/\\\x00-\x1f]{1,100}$/.test(dbName) || dbName.startsWith('.') || dbName.startsWith('$')) {
@@ -1125,6 +1168,9 @@ export class Host {
       }
       if (dbReadOnly !== undefined && typeof dbReadOnly !== 'boolean') {
         throw new NativeError('config', `${dbName}: readOnly must be true or false (got ${JSON.stringify(dbReadOnly)})`);
+      }
+      if (db.closed !== undefined && typeof db.closed !== 'boolean') {
+        throw new NativeError('config', `${dbName}: closed must be true or false (got ${JSON.stringify(db.closed)})`);
       }
       if (devClient !== undefined && typeof devClient !== 'boolean') {
         throw new NativeError('config', `${dbName}: devGrantClientToFullAccess must be true or false (got ${JSON.stringify(devClient)})`);
@@ -1135,14 +1181,24 @@ export class Host {
       const key = dbName.toLowerCase();
       if (names.has(key)) throw new NativeError('config', `duplicate database name ${dbName}`);
       names.add(key);
-      const resolvedPath = host.resolveFile(dbFile);
-      const parentDir = dirname(resolvedPath);
-      const parentStat = lstatSync(parentDir);
+      let resolvedPath: string;
+      let parentDir: string;
+      let parentStat: Stats;
+      if (dbClosed) {
+        resolvedPath = host.validateRelativeFilePath(dbFile);
+        parentDir = dirname(resolvedPath);
+        parentStat = rootStat;
+      } else {
+        resolvedPath = host.resolveFile(dbFile);
+        parentDir = dirname(resolvedPath);
+        parentStat = lstatSync(parentDir);
+      }
       host.#hosted.set(key, {
         dbKey: key,
         name: dbName,
         configuredFile: dbFile,
         readOnly: dbReadOnly,
+        closed: dbClosed,
         devGrantFmodataToFullAccess: devOdata,
         devGrantClientToFullAccess: devClient,
         path: resolvedPath,
@@ -1156,6 +1212,7 @@ export class Host {
     // Admission: per-file lock and identity; the same physical file may be admitted once only.
     const admitted = new Map<string, string>();
     for (const h of host.#hosted.values()) {
+      if (h.closed) continue;
       try {
         const fd = lockedOpen(h.path, constants.O_RDONLY);
         const st = fstatSync(fd);
@@ -1232,6 +1289,18 @@ export class Host {
     writeSync(lockFd, `${process.pid}\n`);
     for (const h of host.#hosted.values()) if (h.inputFd !== undefined) await host.openGeneration(h);
     return host;
+  }
+
+  /** Validate relative path syntax inside the hosting root without requiring the file to be open yet. */
+  private validateRelativeFilePath(file: string): string {
+    if (isAbsolute(file) || file.split(/[\\/]/).some((c) => c === '..' || c === '.' || c === '')) {
+      throw new NativeError('config', `file must be a plain relative path inside the hosting root: ${file}`);
+    }
+    const parts = file.split('/');
+    for (const part of parts) {
+      if (part.startsWith('.fmr-')) throw new NativeError('config', `${file}: names starting with .fmr- are reserved`);
+    }
+    return join(this.#rootPath, ...parts);
   }
 
   /** Resolve a configured file inside the root; every path component must be a real (non-symlink) entry. */
@@ -1781,7 +1850,7 @@ export class Host {
     if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
     const h = this.#hosted.get(dbKey);
     if (!h) throw new NativeError('no-database', 'unknown database');
-    if (h.refused || !h.current || h.inputFd === undefined) {
+    if (h.closed || h.closing || h.refused || !h.current || h.inputFd === undefined) {
       throw new NativeError(h.refused?.code ?? 'closed', h.refused?.message ?? 'database closed');
     }
     const snap = h.current;
@@ -1959,7 +2028,7 @@ export class Host {
     if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
     const h = this.#hosted.get(dbKey);
     if (!h) throw new NativeError('no-database', 'unknown database');
-    if (h.refused || !h.current || h.inputFd === undefined) {
+    if (h.closed || h.closing || h.refused || !h.current || h.inputFd === undefined) {
       throw new NativeError(h.refused?.code ?? 'closed', h.refused?.message ?? 'database closed');
     }
     const snap = h.current;
@@ -1984,7 +2053,7 @@ export class Host {
     if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
     const h = this.#hosted.get(name.toLowerCase());
     if (!h) throw new NativeError('no-database', 'unknown database');
-    if (h.refused || !h.current) throw new NativeError(h.refused?.code ?? 'closed', h.refused?.message ?? 'database closed');
+    if (h.closed || h.closing || h.refused || !h.current) throw new NativeError(h.refused?.code ?? 'closed', h.refused?.message ?? 'database closed');
     const snap = h.current;
     const changed = this.#checkInput(h, snap);
     if (changed) throw new NativeError(changed, `${h.name} changed on disk`);
@@ -1996,7 +2065,7 @@ export class Host {
     if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
     const h = this.#hosted.get(snap.database.toLowerCase());
     if (!h) throw new NativeError('no-database', 'unknown database');
-    if (h.refused || !h.current || h.inputFd === undefined) {
+    if (h.closed || h.closing || h.refused || !h.current || h.inputFd === undefined) {
       throw new NativeError(h.refused?.code ?? 'generation-retired', 'the file changed while the request ran');
     }
     const changed = this.#checkInput(h, h.current);
@@ -2007,7 +2076,326 @@ export class Host {
   }
 
   status(): { name: string; generation?: number; sha256?: string; refused?: string }[] {
-    return [...this.#hosted.values()].map((h) => ({ name: h.name, generation: h.current?.generation.seq, sha256: h.current?.generation.sha256, refused: h.refused?.code }));
+    return [...this.#hosted.values()].map((h) => ({ name: h.name, generation: h.current?.generation.seq, sha256: h.current?.generation.sha256, refused: h.refused?.code ?? (h.closed ? 'closed' : undefined) }));
+  }
+
+  adminStatus(): AdminDatabaseStatus[] {
+    return [...this.#hosted.values()].map(toAdminDatabaseStatus);
+  }
+
+  adminDatabaseStatus(name: string): AdminDatabaseStatus | undefined {
+    const h = this.#hosted.get(name.toLowerCase());
+    return h ? toAdminDatabaseStatus(h) : undefined;
+  }
+
+  activeTransactionCount(): number {
+    return this.#activeTxCount;
+  }
+
+  /** Verify the hosting root directory and host ownership lock are intact (for safe admin upload staging). */
+  verifyHostingRootIntact(): { readonly dev: number; readonly ino: number } {
+    if (this.#closing || this.#closed || this.#lockFd === undefined) {
+      throw new NativeError('host-closed', 'host is closed');
+    }
+    const rootSt = lstatSync(this.#rootPath);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.#rootId.dev || rootSt.ino !== this.#rootId.ino) {
+      throw new NativeError('root-changed', 'hosting root identity changed');
+    }
+    if (realpathSync(this.#rootPath) !== this.#rootPath) {
+      throw new NativeError('root-changed', 'hosting root realpath changed');
+    }
+    const lockFdSt = fstatSync(this.#lockFd);
+    if (lockFdSt.dev !== this.#lockId.dev || lockFdSt.ino !== this.#lockId.ino) {
+      throw new NativeError('lock-changed', 'host ownership lock identity changed');
+    }
+    return { dev: rootSt.dev, ino: rootSt.ino };
+  }
+
+  async #admitAndOpenHosted(h: Hosted): Promise<void> {
+    this.verifyHostingRootIntact();
+    const resolvedPath = this.resolveFile(h.configuredFile);
+    const parentDir = dirname(resolvedPath);
+    const parentStat = lstatSync(parentDir);
+    h.path = resolvedPath;
+    h.parentDir = parentDir;
+    h.parentId = Object.freeze({ dev: parentStat.dev, ino: parentStat.ino });
+
+    const fd = lockedOpen(h.path, constants.O_RDONLY);
+    try {
+      const st = fstatSync(fd);
+      const onDisk = lstatSync(h.path);
+      let problem: [string, string] | undefined;
+      if (!st.isFile() || onDisk.ino !== st.ino || onDisk.dev !== st.dev) {
+        problem = ['changed-during-open', 'file changed while being admitted'];
+      } else if (st.nlink !== 1) {
+        problem = ['hard-link', `file has ${st.nlink} hard links`];
+      } else if (st.dev === this.#lockId.dev && st.ino === this.#lockId.ino) {
+        problem = ['alias', 'file is the ownership lock'];
+      } else {
+        for (const other of this.#hosted.values()) {
+          if (other === h || other.inputFd === undefined) continue;
+          const ost = fstatSync(other.inputFd);
+          if (ost.dev === st.dev && ost.ino === st.ino) {
+            problem = ['duplicate-physical-file', `same physical file as ${other.name}`];
+            break;
+          }
+        }
+      }
+      if (problem) {
+        closeSync(fd);
+        h.refused = { code: problem[0], message: `${h.name}: ${problem[1]}` };
+        this.#event('host.refused', { db: h.name, code: problem[0], message: h.refused.message });
+        throw new NativeError(problem[0], h.refused.message);
+      }
+      h.inputFd = fd;
+    } catch (e) {
+      if (h.inputFd !== fd) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      throw e;
+    }
+
+    const rec = recoverDatabase(
+      {
+        stateDir: this.#stateDirPath,
+        dbKey: h.dbKey,
+        configuredFile: h.configuredFile,
+        targetPath: h.path,
+        parentDir: h.parentDir,
+        parentId: h.parentId,
+        inputFd: h.inputFd,
+      },
+      HOST_JOURNAL_AUTHORITY,
+    );
+    if (!rec.ok) {
+      const badFd = h.inputFd;
+      h.inputFd = undefined;
+      try { closeSync(badFd); } catch { /* ignore */ }
+      h.refused = { code: rec.code, message: `${h.name}: recovery refused (${rec.code})` };
+      this.#event('host.refused', { db: h.name, code: rec.code, message: h.refused.message });
+      throw new NativeError(rec.code, h.refused.message);
+    }
+    if (rec.recoveryOutcome) {
+      this.#event('host.recover', {
+        db: h.name,
+        outcome: rec.recoveryOutcome,
+        transactionId: rec.transactionId,
+        ...(rec.recoveredGeneration !== undefined ? { generation: rec.recoveredGeneration } : {}),
+        ...(rec.stageDisposition !== undefined ? { stageDisposition: rec.stageDisposition } : {}),
+      });
+    }
+    if (rec.hasJournal && rec.minGenerationSeq > 0) {
+      h.seq = rec.matchedCommittedSha ? rec.minGenerationSeq - 1 : Math.max(h.seq, rec.minGenerationSeq);
+    }
+    h.expectedOpenSha256 = rec.expectedSha256;
+    await this.openGeneration(h);
+    if (h.refused || !h.current) {
+      const badFd = h.inputFd;
+      h.inputFd = undefined;
+      if (badFd !== undefined) {
+        try { closeSync(badFd); } catch { /* ignore */ }
+      }
+      throw new NativeError(h.refused?.code ?? 'open-failed', h.refused?.message ?? `${h.name}: failed to open`);
+    }
+  }
+
+  /** Register a new database at runtime (optionally admitting and opening it immediately). */
+  async addDatabase(
+    cfg: DatabaseConfig,
+    opts?: { open?: boolean; rollbackOnOpenFailure?: boolean },
+  ): Promise<AdminDatabaseStatus> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const dbName = cfg.name;
+    const dbFile = cfg.file;
+    if (typeof dbName !== 'string' || !/^[^/\\\x00-\x1f]{1,100}$/.test(dbName) || dbName.startsWith('.') || dbName.startsWith('$')) {
+      throw new NativeError('config', `invalid database name ${JSON.stringify(dbName)}`);
+    }
+    if (cfg.readOnly !== undefined && typeof cfg.readOnly !== 'boolean') {
+      throw new NativeError('config', `${dbName}: readOnly must be true or false`);
+    }
+    const key = dbName.toLowerCase();
+    return withDatabaseWriteQueue(this, key, async () => {
+      if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+      if (this.#hosted.has(key)) throw new NativeError('duplicate-database', `database ${dbName} already exists`);
+      const validatedPath = this.validateRelativeFilePath(dbFile);
+      for (const existing of this.#hosted.values()) {
+        if (existing.configuredFile.toLowerCase() === dbFile.toLowerCase()) {
+          throw new NativeError('duplicate-file', `file ${dbFile} is already registered as ${existing.name}`);
+        }
+      }
+      const shouldOpen = opts?.open !== false && cfg.closed !== true;
+      const h: Hosted = {
+        dbKey: key,
+        name: dbName,
+        configuredFile: dbFile,
+        readOnly: cfg.readOnly,
+        closed: !shouldOpen,
+        devGrantFmodataToFullAccess: cfg.devGrantFmodataToFullAccess,
+        devGrantClientToFullAccess: cfg.devGrantClientToFullAccess,
+        path: validatedPath,
+        parentDir: dirname(validatedPath),
+        parentId: this.#rootId,
+        handedOff: new Set<Snapshot>(),
+        seq: 0,
+      };
+      this.#hosted.set(key, h);
+      if (!shouldOpen) {
+        this.#event('host.registered-closed', { db: h.name });
+        return toAdminDatabaseStatus(h);
+      }
+      try {
+        await this.#admitAndOpenHosted(h);
+        return toAdminDatabaseStatus(h);
+      } catch (e) {
+        if (opts?.rollbackOnOpenFailure) {
+          this.#hosted.delete(key);
+        }
+        throw e;
+      }
+    });
+  }
+
+  /** Admit and open a configured database that is currently closed or refused. */
+  async openDatabase(name: string): Promise<AdminDatabaseStatus> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const key = name.toLowerCase();
+    return withDatabaseWriteQueue(this, key, async () => {
+      if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+      const h = this.#hosted.get(key);
+      if (!h) throw new NativeError('no-database', 'unknown database');
+      if (!h.closed && !h.closing && !h.refused && h.current && h.inputFd !== undefined) {
+        return toAdminDatabaseStatus(h);
+      }
+      // Clean up any stale refused fd before re-admitting.
+      if (h.inputFd !== undefined) {
+        const oldFd = h.inputFd;
+        h.inputFd = undefined;
+        try { closeSync(oldFd); } catch { /* ignore */ }
+      }
+      h.closed = false;
+      h.closing = false;
+      h.refused = undefined;
+      try {
+        await this.#admitAndOpenHosted(h);
+      } catch (e) {
+        h.closed = true;
+        throw e;
+      }
+      return toAdminDatabaseStatus(h);
+    });
+  }
+
+  /** Safely drain in-flight writes, retire snapshot, and release the OS lock on one database. */
+  async closeDatabase(name: string): Promise<AdminDatabaseStatus> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const key = name.toLowerCase();
+    const initial = this.#hosted.get(key);
+    if (!initial) throw new NativeError('no-database', 'unknown database');
+    if (initial.closed && !initial.current && initial.inputFd === undefined) {
+      return toAdminDatabaseStatus(initial);
+    }
+    initial.closing = true;
+    return withDatabaseWriteQueue(this, key, async () => {
+      const h = this.#hosted.get(key);
+      if (!h) throw new NativeError('no-database', 'unknown database');
+      h.handedOff.clear();
+      const snap = h.current;
+      if (snap) {
+        h.current = undefined;
+        try {
+          this.#event('host.close', { db: h.name, generation: snap.generation.seq, reason: 'admin-close' });
+        } catch { /* ignore */ }
+        try {
+          snap.retire();
+        } catch { /* ignore */ }
+      }
+      if (h.inputFd !== undefined) {
+        const fd = h.inputFd;
+        h.inputFd = undefined;
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      if (h.quarantinedFds && h.quarantinedFds.length > 0) {
+        const extra = h.quarantinedFds.splice(0, h.quarantinedFds.length);
+        for (const qfd of extra) {
+          try { closeSync(qfd); } catch { /* ignore */ }
+        }
+      }
+      h.closed = true;
+      h.closing = false;
+      h.refused = undefined;
+      return toAdminDatabaseStatus(h);
+    });
+  }
+
+  /** Toggle per-database readOnly live (serialized with the database write queue). */
+  async setDatabaseReadOnly(name: string, readOnly: boolean): Promise<AdminDatabaseStatus> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const key = name.toLowerCase();
+    return withDatabaseWriteQueue(this, key, async () => {
+      const h = this.#hosted.get(key);
+      if (!h) throw new NativeError('no-database', 'unknown database');
+      h.readOnly = readOnly;
+      this.#event('host.config-updated', { db: h.name, readOnly });
+      return toAdminDatabaseStatus(h);
+    });
+  }
+
+  /** Remove a database from the host (must be closed unless force=true) and optionally delete its .fmp12 file. */
+  async removeDatabase(
+    name: string,
+    opts?: { force?: boolean; keepFile?: boolean },
+  ): Promise<{ name: string; file: string; fileDeleted: boolean }> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const key = name.toLowerCase();
+    const existing = this.#hosted.get(key);
+    if (!existing) throw new NativeError('no-database', 'unknown database');
+    if (!existing.closed || existing.current || existing.inputFd !== undefined) {
+      if (!opts?.force) {
+        throw new NativeError('database-open', `database ${existing.name} is open; close it first or pass force=true`);
+      }
+      await this.closeDatabase(existing.name);
+    }
+    return withDatabaseWriteQueue(this, key, async () => {
+      const h = this.#hosted.get(key);
+      if (!h) throw new NativeError('no-database', 'unknown database');
+      if (!h.closed || h.current || h.inputFd !== undefined) {
+        throw new NativeError('database-open', `database ${h.name} is still open`);
+      }
+      this.#hosted.delete(key);
+      let fileDeleted = false;
+      if (!opts?.keepFile) {
+        try {
+          const targetPath = this.resolveFile(h.configuredFile);
+          const st = lstatSync(targetPath);
+          if (
+            !st.isSymbolicLink() &&
+            st.isFile() &&
+            st.nlink === 1 &&
+            !(st.dev === this.#lockId.dev && st.ino === this.#lockId.ino)
+          ) {
+            unlinkSync(targetPath);
+            syncDirectory(dirname(targetPath));
+            fileDeleted = true;
+          }
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            this.#event('host.remove-file-error', { db: h.name, code: (e as NodeJS.ErrnoException)?.code ?? 'error' });
+          }
+        }
+      }
+      // Clean up per-database durable tx journal directory so a future upload with the same name starts clean.
+      try {
+        const journalDir = join(this.#stateDirPath, 'tx', `db-${dbJournalId(h.dbKey)}`);
+        const jst = lstatSync(journalDir);
+        if (!jst.isSymbolicLink() && jst.isDirectory() && (typeof process.getuid !== 'function' || jst.uid === process.getuid())) {
+          rmSync(journalDir, { recursive: true, force: true });
+        }
+      } catch {
+        /* no journal dir */
+      }
+      this.#event('host.remove', { db: h.name, fileDeleted });
+      return { name: h.name, file: h.configuredFile, fileDeleted };
+    });
   }
 
   close(): void {

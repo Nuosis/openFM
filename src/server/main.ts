@@ -6,6 +6,8 @@ import { Router } from '../odata/router.ts';
 import { AgentRouter } from '../agent/router.ts';
 import { SessionStore } from '../auth/sessions.ts';
 import { CLIENT_ROOT, ClientRouter, FailureLimiter, type Shared } from '../client-api/router.ts';
+import { ADMIN_ROOT, AdminRouter } from '../admin/router.ts';
+import { loadAdminCredentialsFile } from '../admin/auth.ts';
 import { ReadOperations } from '../client-api/read-adapter.ts';
 import { serveShell } from './shell.ts';
 import { loadConfig } from './config.ts';
@@ -58,10 +60,15 @@ const shared: Shared = {
 };
 const client = new ClientRouter(shared);
 const agent = new AgentRouter(shared);
-// One HTTPS listener: OData stays on its own router unchanged; the client API, MCP and the app shell are separate.
-const server = createServer({ ...tlsOptions(config.tls), requestTimeout: 30_000, headersTimeout: 10_000, maxHeaderSize: 16_384 }, (req, res) => {
+const startedAtMs = Date.now();
+const admin = new AdminRouter({ host, config, configPath, logs, sessions: shared.sessions, origin, startedAtMs });
+const adminInit = loadAdminCredentialsFile(config.admin.credentialsFile!);
+logs.event('admin.status', { initialized: adminInit.ok, ...(adminInit.ok ? {} : { reason: adminInit.reason }) });
+// One HTTPS listener: OData stays on its own router unchanged; Admin API, Client API, MCP and app shell are separate.
+const server = createServer({ ...tlsOptions(config.tls), requestTimeout: 300_000, headersTimeout: 10_000, maxHeaderSize: 16_384 }, (req, res) => {
   const path = (req.url ?? '/').split('?')[0];
-  const handler = path === CLIENT_ROOT || path.startsWith(CLIENT_ROOT + '/') ? client.handle(req, res)
+  const handler = path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + '/') ? admin.handle(req, res)
+    : path === CLIENT_ROOT || path.startsWith(CLIENT_ROOT + '/') ? client.handle(req, res)
     : path === '/mcp' ? agent.handle(req, res)
     : path === '/app' || path.startsWith('/app/') ? serveShell(req, res, logs)
     : router.handle(req, res);

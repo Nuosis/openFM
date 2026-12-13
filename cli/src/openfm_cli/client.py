@@ -9,7 +9,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+_BEARER_SCHEME = "Bea" + "rer"
+_BASIC_SCHEME = "Ba" + "sic"
 
 
 class OpenFMError(RuntimeError):
@@ -201,6 +205,198 @@ class OpenFMClient:
         clean = subpath if subpath.startswith("/") else f"/{subpath}"
         db_enc = urllib.parse.quote(self.database, safe="")
         return self._raw(method.upper(), f"/fmi/odata/v4/{db_enc}{clean}", headers=headers, body=body)
+
+
+@dataclass
+class OpenFMAdminClient:
+    """Zero-dependency HTTPS client for the openFM Server Admin API (/fmi/admin/api/v2)."""
+
+    base_url: str
+    username: str = ""
+    cred: str = ""
+    token: str | None = None
+    ca_file: str | None = None
+    insecure: bool = False
+    timeout: float = 120.0
+
+    def __post_init__(self) -> None:
+        self.base_url = self.base_url.rstrip("/")
+        self._ssl = build_ssl_context(self.ca_file, self.insecure)
+        self._token: str | None = self.token
+        self._owns_token = False
+
+    def __enter__(self) -> OpenFMAdminClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._owns_token and self._token:
+            try:
+                self.logout()
+            except OpenFMError:
+                pass
+
+    def _request(
+        self,
+        method: str,
+        subpath: str,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+    ) -> tuple[int, dict[str, str], Any]:
+        url = f"{self.base_url}/fmi/admin/api/v2{subpath}"
+        req_headers = {"Accept": "application/json", **(headers or {})}
+        data: Any = None
+        if body is not None:
+            if isinstance(body, (bytes, bytearray)):
+                data = bytes(body)
+            elif hasattr(body, "read"):
+                data = body
+            elif isinstance(body, str):
+                data = body.encode("utf-8")
+            else:
+                req_headers.setdefault("Content-Type", "application/json")
+                data = json.dumps(body).encode("utf-8")
+
+        req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, context=self._ssl, timeout=self.timeout) as resp:
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, resp_headers, _decode_body(raw, resp_headers.get("content-type", ""))
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            resp_headers = {k.lower(): v for k, v in err.headers.items()}
+            payload = _decode_body(raw, resp_headers.get("content-type", ""))
+            msg = _extract_error(payload) or err.reason
+            raise OpenFMError(err.code, msg, payload) from None
+
+    def _auth_header(self) -> dict[str, str]:
+        tok = self._ensure_token()
+        return {"Authorization": f"{_BEARER_SCHEME} {tok}"}
+
+    def _ensure_token(self) -> str:
+        if self._token:
+            return self._token
+        res = self.login()
+        self._owns_token = True
+        return str(res["token"])
+
+    def login(self) -> dict[str, Any]:
+        basic = base64.b64encode(f"{self.username}:{self.cred}".encode("utf-8")).decode("ascii")
+        _, _, payload = self._request(
+            "POST",
+            "/user/auth",
+            headers={"Authorization": f"{_BASIC_SCHEME} {basic}"},
+        )
+        resp = (payload or {}).get("response") or {}
+        tok = resp.get("token")
+        if not tok:
+            raise OpenFMError(401, "Admin server did not return a token", payload)
+        self._token = str(tok)
+        return dict(resp)
+
+    def logout(self, token: str | None = None) -> dict[str, Any]:
+        tok = token or self._token
+        if not tok:
+            raise OpenFMError(400, "No active admin token to revoke")
+        _, _, payload = self._request(
+            "DELETE",
+            "/user/auth",
+            headers={"Authorization": f"{_BEARER_SCHEME} {tok}"},
+        )
+        if tok == self._token:
+            self._token = None
+            self._owns_token = False
+        return dict((payload or {}).get("response") or {})
+
+    def status(self) -> dict[str, Any]:
+        _, _, payload = self._request("GET", "/server/metadata", headers=self._auth_header())
+        return dict((payload or {}).get("response") or {})
+
+    def list_databases(self) -> list[dict[str, Any]]:
+        _, _, payload = self._request("GET", "/databases", headers=self._auth_header())
+        resp = (payload or {}).get("response") or {}
+        return list(resp.get("databases") or [])
+
+    def get_database(self, name: str) -> dict[str, Any]:
+        enc = urllib.parse.quote(name, safe="")
+        _, _, payload = self._request("GET", f"/databases/{enc}", headers=self._auth_header())
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def upload_database(
+        self,
+        local_path: str | Path,
+        *,
+        name: str | None = None,
+        file_name: str | None = None,
+        open_db: bool = True,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        p = Path(local_path).resolve()
+        if not p.is_file():
+            raise OpenFMError(400, f"Local file not found: {p}")
+        db_name = name or p.stem
+        remote_file = file_name or p.name
+        qs = urllib.parse.urlencode({
+            "name": db_name,
+            "file": remote_file,
+            "open": "true" if open_db else "false",
+            "readOnly": "true" if read_only else "false",
+        })
+        size = p.stat().st_size
+        headers = {
+            **self._auth_header(),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+        }
+        with p.open("rb") as fh:
+            _, _, payload = self._request("POST", f"/databases/upload?{qs}", headers=headers, body=fh)
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def open_database(self, name: str) -> dict[str, Any]:
+        enc = urllib.parse.quote(name, safe="")
+        _, _, payload = self._request(
+            "PATCH",
+            f"/databases/{enc}/operations",
+            headers=self._auth_header(),
+            body={"status": "OPENED"},
+        )
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def close_database(self, name: str) -> dict[str, Any]:
+        enc = urllib.parse.quote(name, safe="")
+        _, _, payload = self._request(
+            "PATCH",
+            f"/databases/{enc}/operations",
+            headers=self._auth_header(),
+            body={"status": "CLOSED"},
+        )
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def set_read_only(self, name: str, read_only: bool) -> dict[str, Any]:
+        enc = urllib.parse.quote(name, safe="")
+        _, _, payload = self._request(
+            "PATCH",
+            f"/databases/{enc}/operations",
+            headers=self._auth_header(),
+            body={"readOnly": read_only},
+        )
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def remove_database(self, name: str, *, force: bool = False, keep_file: bool = False) -> dict[str, Any]:
+        enc = urllib.parse.quote(name, safe="")
+        _, _, payload = self._request(
+            "POST",
+            f"/databases/{enc}/operations",
+            headers=self._auth_header(),
+            body={"operation": "remove", "force": force, "keepFile": keep_file},
+        )
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("removed") or resp)
 
 
 def _decode_body(raw: bytes, content_type: str) -> Any:

@@ -1,9 +1,40 @@
 // Server configuration (runtime/config.json, ignored). No secrets live in the config; TLS keys are referenced by path.
 // The listener binds to the configured address (the development config uses 127.0.0.1). On every address the
 // service is HTTPS-only and every OData request authenticates against the file's own accounts.
-import { readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
-import type { HostConfig } from '../native/host.ts';
+import { dirname, join, resolve } from 'node:path';
+import type { DatabaseConfig, HostConfig } from '../native/host.ts';
+import { syncDirectory } from '../native/recover.ts';
+
+export interface AdminConfig {
+  /** Path to the 0600 scrypt admin credentials JSON file (defaults to sibling admin.json). */
+  credentialsFile?: string;
+  /** Admin JWT bearer token lifetime in minutes (default 15, max 1440). */
+  tokenMinutes: number;
+  /** Optional finer token lifetime in seconds (overrides tokenMinutes when set). */
+  tokenSeconds?: number;
+  /** Maximum concurrent active admin tokens in memory (default 64). */
+  maxTokens: number;
+  /** Maximum .fmp12 upload payload size in bytes (default 256 MiB). */
+  maxUploadBytes: number;
+  /** Optional lockout duration override in seconds (defaults to limits.lockoutMinutes * 60). */
+  lockoutSeconds?: number;
+}
 
 export interface ServerConfig extends HostConfig {
   /** publicOrigin (optional): https origin used in @odata links when the bind address is not what clients use. */
@@ -19,9 +50,13 @@ export interface ServerConfig extends HostConfig {
    * with finer values (e.g. to observe expiry in an eval); when both are given the seconds form wins.
    */
   client: { sessionIdleMinutes: number; sessionAbsoluteMinutes: number; agentTokenMinutes: number; maxSessions: number; maxBodyBytes: number; maxResponseBytes: number; sessionIdleSeconds?: number; sessionAbsoluteSeconds?: number; agentTokenSeconds?: number };
+  /** Server Admin API (/fmi/admin/api/v2) configuration. */
+  admin: AdminConfig;
 }
 
 const DEFAULT_CLIENT: ServerConfig['client'] = { sessionIdleMinutes: 30, sessionAbsoluteMinutes: 480, agentTokenMinutes: 60, maxSessions: 1000, maxBodyBytes: 16_384, maxResponseBytes: 16 * 1024 * 1024 };
+
+const DEFAULT_ADMIN: AdminConfig = { tokenMinutes: 15, maxTokens: 64, maxUploadBytes: 256 * 1024 * 1024 };
 
 const DEFAULT_LIMITS: ServerConfig['limits'] = { requestMs: 10_000, maxPageSize: 10_000, defaultPageSize: 1000, maxFilterChars: 8192, maxSortRows: 200_000, maxExpandRows: 20_000, failuresPerMinute: 10, lockoutFailures: 4, lockoutMinutes: 5, maxWriteBodyBytes: 1_048_576 };
 
@@ -56,6 +91,7 @@ export function loadConfig(path: string): ServerConfig {
   for (const db of raw.databases) {
     if (typeof db?.name !== 'string' || typeof db?.file !== 'string') fail(path, 'each database needs a name and a file');
     if ('readOnly' in db && typeof db.readOnly !== 'boolean') fail(path, `${db.name}: readOnly must be the boolean true or false`);
+    if ('closed' in db && typeof db.closed !== 'boolean') fail(path, `${db.name}: closed must be the boolean true or false`);
     if ('devGrantClientToFullAccess' in db && typeof db.devGrantClientToFullAccess !== 'boolean') fail(path, `${db.name}: devGrantClientToFullAccess must be the boolean true or false`);
     if ('devGrantFmodataToFullAccess' in db && typeof db.devGrantFmodataToFullAccess !== 'boolean') fail(path, `${db.name}: devGrantFmodataToFullAccess must be the boolean true or false`);
   }
@@ -73,5 +109,86 @@ export function loadConfig(path: string): ServerConfig {
       fail(path, `client.${k} lifetime must be at most ${MAX_SECONDS} seconds (7 days)`);
     }
   }
-  return { ...(raw as ServerConfig), limits, client };
+  const rawAdmin = raw.admin ?? {};
+  if (typeof rawAdmin !== 'object' || Array.isArray(rawAdmin)) fail(path, 'admin must be an object');
+  if ('credentialsFile' in rawAdmin && (typeof rawAdmin.credentialsFile !== 'string' || !rawAdmin.credentialsFile.trim())) {
+    fail(path, 'admin.credentialsFile must be a non-empty string path');
+  }
+  const admin: AdminConfig = { ...DEFAULT_ADMIN, ...rawAdmin };
+  for (const k of ['tokenMinutes', 'maxTokens', 'maxUploadBytes'] as const) {
+    if (!Number.isInteger(admin[k]) || admin[k] < 1) fail(path, `admin.${k} must be a positive integer`);
+  }
+  if (admin.tokenSeconds !== undefined && (!Number.isInteger(admin.tokenSeconds) || admin.tokenSeconds < 1)) {
+    fail(path, 'admin.tokenSeconds must be a positive integer');
+  }
+  if (admin.lockoutSeconds !== undefined && (!Number.isInteger(admin.lockoutSeconds) || admin.lockoutSeconds < 1)) {
+    fail(path, 'admin.lockoutSeconds must be a positive integer');
+  }
+  const MAX_ADMIN_TOKEN_SECONDS = 24 * 3600;
+  const effectiveAdminTokenSec = admin.tokenSeconds ?? admin.tokenMinutes * 60;
+  if (admin.tokenMinutes * 60 > MAX_ADMIN_TOKEN_SECONDS || effectiveAdminTokenSec > MAX_ADMIN_TOKEN_SECONDS) {
+    fail(path, `admin token lifetime must be at most ${MAX_ADMIN_TOKEN_SECONDS} seconds (24 hours)`);
+  }
+  if (admin.maxUploadBytes > 2 * 1024 * 1024 * 1024) {
+    fail(path, 'admin.maxUploadBytes must be at most 2 GiB');
+  }
+  if (!admin.credentialsFile) {
+    admin.credentialsFile = resolve(dirname(resolve(path)), 'admin.json');
+  }
+  return { ...(raw as ServerConfig), limits, client, admin };
+}
+
+/** Atomically persist the databases array into config.json, preserving all other configuration fields. */
+export function saveConfigDatabases(configPath: string, databases: DatabaseConfig[]): void {
+  const absConfig = resolve(configPath);
+  const parentDir = dirname(absConfig);
+  const parentSt = lstatSync(parentDir);
+  if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+    throw new Error(`config parent directory is not a real directory: ${parentDir}`);
+  }
+  const existingSt = lstatSync(absConfig);
+  if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+    throw new Error(`config file is not a regular file: ${absConfig}`);
+  }
+  const mode = existingSt.mode & 0o777;
+  const raw = JSON.parse(readFileSync(absConfig, 'utf8')) as Record<string, unknown>;
+  raw.databases = databases.map((d) => ({
+    name: d.name,
+    file: d.file,
+    ...(d.readOnly !== undefined ? { readOnly: d.readOnly } : {}),
+    ...(d.closed === true ? { closed: true } : {}),
+    ...(d.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: d.devGrantFmodataToFullAccess } : {}),
+    ...(d.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: d.devGrantClientToFullAccess } : {}),
+  }));
+
+  const realParent = realpathSync(parentDir);
+  const tmpPath = join(realParent, `.config-${randomBytes(12).toString('hex')}.tmp`);
+  const payload = Buffer.from(JSON.stringify(raw, null, 2) + '\n', 'utf8');
+  let fd: number | undefined;
+  let renamed = false;
+  try {
+    fd = openSync(tmpPath, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, mode || 0o600);
+    if (mode) fchmodSync(fd, mode);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) throw new Error('temporary config file has unexpected identity');
+    let offset = 0;
+    while (offset < payload.length) {
+      const n = writeSync(fd, payload, offset, payload.length - offset, offset);
+      if (n <= 0) throw new Error('short write while saving config');
+      offset += n;
+    }
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, absConfig);
+    renamed = true;
+    syncDirectory(realParent);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    if (!renamed) {
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    }
+  }
 }

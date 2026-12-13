@@ -152,4 +152,21 @@ export class SessionStore {
     const s = this.sessions.get(key);
     if (s) this.drop(key, s, why);
   }
+
+  /** Revoke all browser/agent bindings for a database (e.g. when closed or removed by an administrator). */
+  revokeDatabase(database: string, why = 'database-closed'): number {
+    const target = database.toLowerCase();
+    let count = 0;
+    for (const [key, s] of [...this.sessions.entries()]) {
+      for (const [dbId, b] of [...s.bindings.entries()]) {
+        if (b.database.toLowerCase() === target) {
+          s.bindings.delete(dbId);
+          this.dispose(b, why);
+          count += 1;
+        }
+      }
+      if (s.bindings.size === 0) this.sessions.delete(key);
+    }
+    return count;
+  }
 }
