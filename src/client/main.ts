@@ -1,0 +1,961 @@
+// App shell: file sign-in, layout choice, browse/find/sort over an ephemeral server view, sign-out.
+import * as api from './api.ts';
+import { ApiError, type FindRequest, type SortKey } from './api.ts';
+import { clear, h } from './dom.ts';
+import { findPanel, type FieldChoice } from './find.ts';
+import { capabilityGaps, fieldLabel, reasonText, renderLayout, walk, type RenderEnv } from './layout.ts';
+import { show } from './format.ts';
+import { sortPanel } from './sort.ts';
+import { Inspector } from './inspect.ts';
+import { renderDesignPanel } from './design.ts';
+import { clearDraft, hasDraft, labelKey, newView, readHash, state, writeHash, type FileState, type ViewState } from './state.ts';
+import { applyShellTheme, setShellTheme, shellTheme, styleGaps } from './theme.ts';
+
+const PAGE_SIZE = 50;
+
+/**
+ * The server pages portals with the view's page size. On a layout with portals, use the smallest portal's visible
+ * row count so a portal shows one screenful per page and longer related sets continue with "More rows".
+ */
+function pageSizeFor(model: any): number {
+  const rows = (model.portals ?? []).filter((p: any) => p.capability?.status === 'supported').map((p: any) => Number(p.rows) || 0).filter((n: number) => n > 0);
+  return rows.length ? Math.min(PAGE_SIZE, ...rows) : PAGE_SIZE;
+}
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+const ui = {
+  bar: $('workbar'),
+  file: $<HTMLSelectElement>('file'),
+  addFile: $<HTMLButtonElement>('add-file'),
+  layout: $<HTMLSelectElement>('layout'),
+  first: $<HTMLButtonElement>('first'),
+  prev: $<HTMLButtonElement>('prev'),
+  next: $<HTMLButtonElement>('next'),
+  pos: $('pos'),
+  setInfo: $('set-info'),
+  findBtn: $<HTMLButtonElement>('find-btn'),
+  sortBtn: $<HTMLButtonElement>('sort-btn'),
+  newRecBtn: $<HTMLButtonElement>('new-rec-btn'),
+  saveRecBtn: $<HTMLButtonElement>('save-rec-btn'),
+  revertRecBtn: $<HTMLButtonElement>('revert-rec-btn'),
+  delRecBtn: $<HTMLButtonElement>('del-rec-btn'),
+  designBtn: $<HTMLButtonElement>('design-btn'),
+  inspectBtn: $<HTMLButtonElement>('inspect-btn'),
+  inspector: $('inspector'),
+  themeBtn: $<HTMLButtonElement>('theme-btn'),
+  signOut: $<HTMLButtonElement>('signout'),
+  signin: $('signin'),
+  signinForm: $<HTMLFormElement>('signin-form'),
+  signinError: $('signin-error'),
+  signinCancel: $<HTMLButtonElement>('signin-cancel'),
+  work: $('work'),
+  panel: $('panel'),
+  status: $('status'),
+  stage: $('stage'),
+  toast: $('toast'),
+};
+
+// ---------- notices ----------
+
+let toastTimer: number | undefined;
+function notice(message: string): void {
+  ui.toast.textContent = message;
+  ui.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (ui.toast.hidden = true), 5000);
+}
+
+// ---------- theme ----------
+
+function syncThemeButton(): void {
+  const t = shellTheme();
+  ui.themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark';
+  ui.themeBtn.setAttribute('aria-label', t === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+}
+ui.themeBtn.addEventListener('click', () => {
+  setShellTheme(shellTheme() === 'dark' ? 'light' : 'dark');
+  syncThemeButton();
+});
+
+// ---------- sign-in ----------
+
+function showSignIn(file?: string, message?: string): void {
+  closePanel();
+  ui.work.hidden = true;
+  ui.bar.hidden = state.files.size === 0;
+  ui.signin.hidden = false;
+  ui.signinCancel.hidden = state.files.size === 0;
+  ui.signinError.textContent = message ?? '';
+  ui.signinError.hidden = !message;
+  const f = ui.signinForm.elements.namedItem('database') as HTMLInputElement;
+  const a = ui.signinForm.elements.namedItem('account') as HTMLInputElement;
+  const p = ui.signinForm.elements.namedItem('credential') as HTMLInputElement;
+  p.value = '';
+  if (file !== undefined) f.value = file;
+  (f.value ? (a.value ? p : a) : f).focus();
+}
+
+function showWork(): void {
+  ui.signin.hidden = true;
+  ui.bar.hidden = false;
+  ui.work.hidden = false;
+}
+
+ui.signinCancel.addEventListener('click', () => {
+  if (state.files.size) showWork();
+});
+
+ui.signinForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = ui.signinForm;
+  const f = (form.elements.namedItem('database') as HTMLInputElement).value.trim();
+  const a = (form.elements.namedItem('account') as HTMLInputElement).value;
+  const pw = form.elements.namedItem('credential') as HTMLInputElement;
+  const submit = form.querySelector('button[type=submit]') as HTMLButtonElement;
+  submit.disabled = true;
+  ui.signinError.hidden = true;
+  try {
+    const r = await api.signIn(f, a, pw.value);
+    pw.value = '';
+    await addFile({ id: r.data.database.id, name: r.data.database.name, generation: r.generation ?? 0 });
+    await selectFile(r.data.database.id);
+  } catch (err) {
+    pw.value = '';
+    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Sign-in failed';
+    ui.signinError.hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+ui.addFile.addEventListener('click', () => showSignIn(''));
+
+// ---------- files ----------
+
+async function addFile(info: api.DbInfo): Promise<void> {
+  const [ls, cat] = await Promise.all([api.layouts(info.id), api.catalog(info.id)]);
+  const labels = new Map<string, any>();
+  const occurrences = new Map<number, string>();
+  const occurrenceTables = new Map<number, number>();
+  const tables = new Map<number, any>();
+  for (const t of cat.data?.tables ?? []) tables.set(t.id, t);
+  for (const o of cat.data?.occurrences ?? []) {
+    occurrences.set(o.id, o.name);
+    occurrenceTables.set(o.id, o.tableId);
+    for (const f of tables.get(o.tableId)?.fields ?? []) labels.set(labelKey(o.id, f.id), { occurrenceId: o.id, fieldId: f.id, label: f.name, type: f.type, kind: f.kind });
+  }
+  const prior = state.files.get(info.id);
+  const file: FileState = {
+    id: info.id, name: info.name, generation: ls.generation ?? info.generation, layouts: ls.data ?? [], labels, occurrences, occurrenceTables,
+    tables: cat.data?.tables ?? [], relationships: cat.data?.relationships ?? [], inspect: cat.data?.operations?.inspect === true, writable: cat.data?.operations?.write === true, designWrite: cat.data?.operations?.designWrite === true, themes: prior?.themes ?? new Map(),
+  };
+  state.files.set(info.id, file);
+  syncFileSelect();
+}
+
+function syncFileSelect(): void {
+  clear(ui.file);
+  for (const f of state.files.values()) ui.file.append(h('option', { value: f.id, text: f.name, selected: f.id === state.fileId }));
+}
+
+async function selectFile(id: string, layoutId?: number): Promise<void> {
+  const file = state.files.get(id);
+  if (!file) return;
+  if (inspector.isOpen && state.fileId !== id) inspector.close();
+  ui.designBtn.hidden = !file.designWrite;
+  ui.inspectBtn.hidden = !file.inspect;
+  state.fileId = id;
+  syncFileSelect();
+  clear(ui.layout);
+  for (const l of file.layouts) ui.layout.append(h('option', { value: String(l.id), text: l.name }));
+  showWork();
+  const target = file.layouts.find((l) => l.id === layoutId) ?? file.layouts[0];
+  if (!target) {
+    state.view = undefined;
+    writeHash(id);
+    clear(ui.stage);
+    setStatus([h('p', { class: 'note', text: 'This account has no layouts in this file.' })]);
+    syncControls();
+    return;
+  }
+  ui.layout.value = String(target.id);
+  await openLayout(target.id);
+}
+
+ui.file.addEventListener('change', () => {
+  if (hasDraft(state.view)) {
+    if (state.fileId) ui.file.value = state.fileId;
+    notice('Save or revert your edits before switching files');
+    return;
+  }
+  void selectFile(ui.file.value);
+});
+ui.layout.addEventListener('change', () => {
+  if (hasDraft(state.view)) {
+    ui.layout.value = String(state.view!.layoutId);
+    notice('Save or revert your edits before switching layouts');
+    return;
+  }
+  void openLayout(Number(ui.layout.value));
+});
+
+/** Drop a file whose binding the server no longer accepts, and ask for sign-in again. */
+function lostFile(id: string, message: string): void {
+  diagnosticView = undefined;
+  const name = state.files.get(id)?.name;
+  if (inspector.isOpen && state.fileId === id) inspector.close();
+  state.files.delete(id);
+  if (state.fileId === id) {
+    state.fileId = undefined;
+    state.view = undefined;
+    state.latest.cancelAll();
+    clear(ui.stage);
+    writeHash();
+  }
+  syncFileSelect();
+  showSignIn(name ?? '', message);
+}
+
+function handle(err: unknown, fileId: string | undefined): boolean {
+  if ((err as Error)?.name === 'AbortError') return true;
+  if (!(err instanceof ApiError) || !fileId) return false;
+  const name = state.files.get(fileId)?.name ?? 'this file';
+  if (err.status === 401) return lostFile(fileId, `Signed out of ${name}. Sign in again.`), true;
+  if (err.status === 410 && err.code === 'stale-generation') return lostFile(fileId, `${name} changed on the server. Sign in again.`), true;
+  return false;
+}
+
+// ---------- layouts and views ----------
+
+function env(): RenderEnv | undefined {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !view) return undefined;
+  const inspectField = file.inspect ? (b: any) => {
+    const ref = inspector.fieldRef(file, b.occurrenceId, b.fieldId);
+    if (ref) void inspector.open(ref);
+  } : undefined;
+  const editField = file.writable ? (recordId: number, fieldId: number, value: string, el: HTMLElement) => {
+    if (hasDraft(view) && view.draftRecordId !== recordId) {
+      notice('Save or revert your edits before editing another record');
+      render();
+      return;
+    }
+    const idx = view.records.findIndex((r) => r.recordId === recordId);
+    if (idx < 0) return;
+    if (openPanel) closePanel();
+    view.draftRecordId = recordId;
+    if (view.index !== idx) {
+      view.index = idx;
+      for (const row of ui.stage.querySelectorAll<HTMLElement>('.fm-list-row')) {
+        row.classList.toggle('fm-current', row.dataset.recordId === String(recordId));
+      }
+    }
+    view.draft.set(fieldId, value === '' ? null : value);
+    el.classList.add('fm-dirty');
+    syncControls();
+  } : undefined;
+  const runButton = (obj: any, recordId?: number) => {
+    void executeButtonScript(obj, recordId);
+  };
+  return { dbId: file.id, file, view, notice, rerender: render, select, loadMore: () => void loadMore(), inspectField, editField, saveRecord: (recordId?: number) => void saveCurrentRecord(recordId), runButton };
+}
+
+// ---------- inspector (shown only when the server reports design admission for this file) ----------
+
+const inspector = new Inspector({
+  panel: ui.inspector,
+  file: () => (state.fileId ? state.files.get(state.fileId) : undefined),
+  layoutId: () => state.view?.layoutId,
+  location: (ref) => writeHash(state.fileId, state.view?.layoutId ?? (Number(ui.layout.value) || undefined), ref),
+  closed: () => ui.inspectBtn.setAttribute('aria-expanded', 'false'),
+  currentRecord: () => {
+    const v = state.view;
+    const rec = v?.records[v.index];
+    return rec && v?.model.tableId !== undefined ? { recordId: rec.recordId, tableId: v.model.tableId } : undefined;
+  },
+  storedValue,
+});
+
+/**
+ * Persisted value of a field as an ordinary record read displays it. Uses a separate ephemeral view on the open
+ * layout (page size 1, moved to the record), so the layout's own view, record and cells are untouched.
+ */
+let diagnosticView: { key: string; viewId: string } | undefined;
+
+async function storedValue(tableId: number, fieldId: number, recordId: number, repetition: number, signal: AbortSignal): Promise<{ text: string } | { reason: string }> {
+  const view = state.view;
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!view || !file) return { reason: 'No layout is open.' };
+  const obj = walk(view.model.objects).find((o) => o.binding && o.binding.occurrenceId === view.model.occurrenceId && o.binding.fieldId === fieldId && file.occurrenceTables.get(o.binding.occurrenceId) === tableId && !o.portal);
+  if (!obj) return { reason: 'Not shown on the open layout.' };
+  try {
+    const key = `${file.id}|${file.generation}|${view.layoutId}`;
+    const fresh = async () => {
+      const opened = await api.openView(file.id, { layoutId: view.layoutId, find: null, sort: [], pageSize: 1 }, signal);
+      if (signal.aborted) throw new DOMException('superseded', 'AbortError');
+      diagnosticView = { key, viewId: opened.viewId! };
+      return diagnosticView.viewId;
+    };
+    const reused = diagnosticView?.key === key ? diagnosticView.viewId : undefined;
+    const viewId = reused ?? (await fresh());
+    let page: api.Page;
+    try {
+      page = await api.updateView(file.id, viewId, { currentRecordId: recordId }, signal);
+    } catch (e) {
+      // A reused diagnostic view that expired or was evicted (404/410) is recreated once; a fresh view's 404 means
+      // the record is not in this layout's table.
+      const gone = e instanceof ApiError && (e.status === 404 || (e.status === 410 && e.code !== 'stale-generation'));
+      if (!gone) throw e;
+      if (!reused) return { reason: 'Record not in this layout’s table.' };
+      diagnosticView = undefined;
+      try {
+        page = await api.updateView(file.id, await fresh(), { currentRecordId: recordId }, signal);
+      } catch (e2) {
+        if (e2 instanceof ApiError && e2.status === 404) return { reason: 'Record not in this layout’s table.' };
+        throw e2;
+      }
+    }
+    if (signal.aborted) throw new DOMException('superseded', 'AbortError');
+    const rec = page.records.find((r) => r.recordId === recordId);
+    if (!rec) return { reason: 'Record not in this layout’s table.' };
+    let cell: any = rec.cells[String(obj.id)];
+    if (repetition > 1) cell = cell?.repetitions?.[repetition - (obj.binding.repetition ?? 1)];
+    const s = show(cell, obj.format?.number);
+    return s.ok ? { text: s.text } : { reason: reasonText(s.reason) };
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e;
+    return { reason: e instanceof ApiError ? `Unavailable: ${e.message}` : 'Unavailable.' };
+  }
+}
+
+ui.inspectBtn.addEventListener('click', () => {
+  if (inspector.isOpen) return inspector.close();
+  ui.inspectBtn.setAttribute('aria-expanded', 'true');
+  const layoutId = state.view?.layoutId;
+  void inspector.open(layoutId !== undefined ? { kind: 'layout', id: layoutId } : undefined);
+});
+
+function fieldChoices(view: ViewState, file: FileState): FieldChoice[] {
+  const seen = new Map<string, FieldChoice>();
+  for (const o of walk(view.model.objects)) {
+    const b = o.binding;
+    if (!b || b.capability?.status !== 'supported') continue;
+    const k = labelKey(b.occurrenceId, b.fieldId);
+    if (!seen.has(k)) seen.set(k, { occurrenceId: b.occurrenceId, fieldId: b.fieldId, label: fieldLabel(file, b, b.occurrenceId !== view.model.occurrenceId), type: file.labels.get(k)?.type });
+  }
+  return [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+async function openLayout(layoutId: number): Promise<void> {
+  const fileId = state.fileId;
+  const file = fileId ? state.files.get(fileId) : undefined;
+  if (!file || !fileId) return;
+  closePanel();
+  state.latest.cancelAll();
+  const { ticket } = state.latest.begin('layout');
+  writeHash(fileId, layoutId);
+  setStatus([h('p', { class: 'note', text: 'Loading…' })]);
+  let model: any;
+  try {
+    model = (await api.layout(fileId, layoutId)).data;
+    if (model.themeId !== undefined && !file.themes.has(model.themeId)) {
+      try {
+        file.themes.set(model.themeId, (await api.theme(fileId, model.themeId)).data);
+      } catch (e) {
+        if (handle(e, fileId)) return;
+        file.themes.set(model.themeId, { id: model.themeId, styles: { status: 'unsupported' } });
+      }
+    }
+  } catch (e) {
+    if (!state.latest.current('layout', ticket) || handle(e, fileId)) return;
+    state.view = undefined;
+    clear(ui.stage);
+    setStatus([h('p', { class: 'error', role: 'alert', text: e instanceof ApiError ? e.message : 'The layout could not be loaded' })]);
+    syncControls();
+    return;
+  }
+  if (!state.latest.current('layout', ticket)) return;
+  const view = newView(layoutId, model);
+  state.view = view;
+  render();
+  await runView(view, null, []);
+  void loadLists(view);
+}
+
+/** Open (or revise) the server view with a find and sort; the first page replaces what is shown. */
+async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[]): Promise<void> {
+  const fileId = state.fileId!;
+  const { ticket, signal } = state.latest.begin('view');
+  view.loading = true;
+  syncControls();
+  renderStatus();
+  try {
+    let page: api.Page;
+    const req = { layoutId: view.layoutId, find, sort, pageSize: pageSizeFor(view.model) };
+    if (view.viewId) {
+      try {
+        page = await api.updateView(fileId, view.viewId, { find, sort }, signal);
+      } catch (e) {
+        // An expired view is reopened; any other refusal stands.
+        if (!(e instanceof ApiError) || !(e.status === 404 || (e.status === 410 && e.code !== 'stale-generation'))) throw e;
+        page = await api.openView(fileId, req, signal);
+      }
+    } else page = await api.openView(fileId, req, signal);
+    if (!state.latest.current('view', ticket) || state.view !== view) return;
+    view.viewId = page.viewId ?? view.viewId;
+    view.revision = page.revision;
+    view.find = find;
+    view.sort = sort;
+    view.records = page.records;
+    view.next = page.next;
+    view.foundCount = page.foundCount ?? page.records.length;
+    view.totalCount = page.totalCount;
+    view.index = 0;
+    view.unavailable = undefined;
+    view.portals.clear();
+    clearDraft(view);
+  } catch (e) {
+    if (!state.latest.current('view', ticket) || state.view !== view) return;
+    if (handle(e, fileId)) return;
+    if (e instanceof ApiError && e.status === 501) view.unavailable = e.message;
+    else if (e instanceof ApiError && !view.viewId) view.unavailable = `${e.message} (${e.status})`;
+    else notice(e instanceof ApiError ? e.message : 'The request failed');
+  } finally {
+    if (state.view === view && state.latest.current('view', ticket)) {
+      view.loading = false;
+      render();
+    }
+  }
+}
+
+async function loadLists(view: ViewState): Promise<void> {
+  const fileId = state.fileId!;
+  for (const id of view.model.valueListIds ?? []) {
+    if (!view.viewId) {
+      view.lists.set(id, { status: 'unavailable', reason: view.unavailable ?? 'no view' });
+      continue;
+    }
+    view.lists.set(id, { status: 'loading' });
+    try {
+      const entries: api.ListEntry[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 20; i++) {
+        const page = await api.valueList(fileId, view.viewId, id, cursor);
+        entries.push(...page.entries);
+        if (!page.next) break;
+        cursor = page.next;
+      }
+      view.lists.set(id, { status: 'ready', entries });
+    } catch (e) {
+      if (handle(e, fileId)) return;
+      view.lists.set(id, { status: 'unavailable', reason: e instanceof ApiError ? e.message : 'request failed' });
+    }
+    if (state.view !== view) return;
+  }
+  if (state.view === view && view.model.valueListIds?.length) render();
+}
+
+async function loadMore(): Promise<boolean> {
+  const view = state.view;
+  const fileId = state.fileId;
+  if (!view?.viewId || !view.next || !fileId) return false;
+  const { ticket, signal } = state.latest.begin('records');
+  try {
+    const page = await api.records(fileId, view.viewId, view.next, signal);
+    if (!state.latest.current('records', ticket) || state.view !== view) return false;
+    view.records = [...view.records, ...page.records];
+    view.next = page.next;
+    if (page.foundCount !== undefined) view.foundCount = page.foundCount;
+    render();
+    return true;
+  } catch (e) {
+    if (handle(e, fileId)) return false;
+    if (e instanceof ApiError && e.status === 410) {
+      // The server dropped this view (expired): reopen it with the same find and sort.
+      notice('The view expired and was reopened from the first record.');
+      view.viewId = undefined;
+      await runView(view, view.find, view.sort);
+      return false;
+    }
+    notice(e instanceof ApiError ? e.message : 'More records could not be loaded');
+    return false;
+  }
+}
+
+function select(index: number): void {
+  const view = state.view;
+  if (!view || index < 0 || index >= view.records.length) return;
+  if (hasDraft(view) && view.records[index]?.recordId !== view.draftRecordId) {
+    notice('Save or revert your edits before changing records');
+    return;
+  }
+  view.index = index;
+  render();
+}
+
+ui.first.addEventListener('click', () => select(0));
+ui.prev.addEventListener('click', () => state.view && select(state.view.index - 1));
+ui.next.addEventListener('click', async () => {
+  const view = state.view;
+  if (!view) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before changing records');
+    return;
+  }
+  if (view.index + 1 < view.records.length) return select(view.index + 1);
+  if (view.next && (await loadMore()) && state.view === view) select(view.index + 1);
+});
+
+// ---------- find / sort panels ----------
+
+let openPanel: 'find' | 'sort' | 'new' | 'delete' | 'design' | undefined;
+function closePanel(): void {
+  openPanel = undefined;
+  clear(ui.panel);
+  ui.panel.hidden = true;
+  ui.findBtn.setAttribute('aria-expanded', 'false');
+  ui.sortBtn.setAttribute('aria-expanded', 'false');
+  ui.newRecBtn.setAttribute('aria-expanded', 'false');
+  ui.delRecBtn.setAttribute('aria-expanded', 'false');
+  ui.designBtn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleDesignPanel(): void {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (openPanel === 'design' || !file || !file.designWrite) return closePanel();
+  if (hasDraft(state.view)) {
+    notice('Save or revert your edits before opening Schema');
+    return;
+  }
+  closePanel();
+  openPanel = 'design';
+  const panel = renderDesignPanel(file, {
+    onClose: () => {
+      closePanel();
+      ui.designBtn.focus();
+    },
+    onCommitted: async (msg: string) => {
+      notice(msg);
+      const layoutId = state.view?.layoutId;
+      await addFile({ id: file.id, name: file.name, generation: file.generation + 1 });
+      await selectFile(file.id, layoutId);
+      const refreshed = state.files.get(file.id);
+      if (refreshed?.designWrite) {
+        toggleDesignPanel();
+      }
+    },
+  });
+  ui.panel.append(panel);
+  ui.panel.hidden = false;
+  ui.designBtn.setAttribute('aria-expanded', 'true');
+}
+ui.designBtn.addEventListener('click', toggleDesignPanel);
+
+function togglePanel(kind: 'find' | 'sort'): void {
+  const view = state.view;
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (openPanel === kind || !view || !file) return closePanel();
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before changing find or sort');
+    return;
+  }
+  closePanel();
+  openPanel = kind;
+  const fields = fieldChoices(view, file);
+  const done = (f: FindRequest | null, s: SortKey[]) => {
+    if (hasDraft(view)) {
+      notice('Save or revert your edits before changing find or sort');
+      return;
+    }
+    const back = kind === 'find' ? ui.findBtn : ui.sortBtn;
+    closePanel();
+    back.focus();
+    void runView(view, f, s);
+  };
+  const el = kind === 'find'
+    ? findPanel(fields, view.find, (f) => done(f, view.sort), () => { closePanel(); ui.findBtn.focus(); })
+    : sortPanel(fields, view.sort, (s) => done(view.find, s), () => { closePanel(); ui.sortBtn.focus(); });
+  ui.panel.append(el);
+  ui.panel.hidden = false;
+  (kind === 'find' ? ui.findBtn : ui.sortBtn).setAttribute('aria-expanded', 'true');
+  (el.querySelector('select, input') as HTMLElement | null)?.focus();
+}
+ui.findBtn.addEventListener('click', () => togglePanel('find'));
+ui.sortBtn.addEventListener('click', () => togglePanel('sort'));
+
+// ---------- C1c record create / edit / delete ----------
+
+let writeBusy = false;
+
+function writableTableFields(file: FileState, tableId: number | undefined): any[] {
+  if (tableId === undefined) return [];
+  const table = file.tables.find((t) => t.id === tableId);
+  return (table?.fields ?? []).filter((f: any) => f.kind === 'normal' && !f.global && (f.repetitions ?? 1) === 1 && f.type !== 'container');
+}
+
+async function executeButtonScript(obj: any, recordId?: number): Promise<void> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !view || writeBusy) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before running a script button');
+    return;
+  }
+  const rec = recordId !== undefined
+    ? view.records.find((r) => r.recordId === recordId)
+    : view.records[view.index];
+  writeBusy = true;
+  syncControls();
+  try {
+    const res = await api.runButtonScript(file.id, {
+      layoutId: view.layoutId,
+      objectId: obj.id,
+      ...(rec ? { recordId: rec.recordId, expectedModId: rec.modId } : {}),
+    });
+    const d = res.data;
+    if (d.generation > file.generation) {
+      await reloadViewAfterWrite(d.generation, d.recordId ?? rec?.recordId);
+    }
+    if (d.navigateLayoutId !== undefined && d.navigateLayoutId !== view.layoutId) {
+      ui.layout.value = String(d.navigateLayoutId);
+      await openLayout(d.navigateLayoutId);
+    }
+    if (d.dialog) {
+      notice(`${d.dialog.title}: ${d.dialog.message}`);
+    } else if (d.exitResult !== undefined && d.exitResult !== null && d.exitResult !== '') {
+      notice(`${d.scriptName}: ${d.exitResult}`);
+    } else {
+      notice(`Script "${d.scriptName}" completed`);
+    }
+  } catch (e) {
+    if (!handle(e, file.id)) {
+      notice(e instanceof ApiError ? e.message : 'Script execution failed');
+    }
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+async function reloadViewAfterWrite(newGeneration: number, focusRecordId?: number): Promise<void> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !view) return;
+  file.generation = newGeneration;
+  view.viewId = undefined;
+  clearDraft(view);
+  await runView(view, view.find, view.sort);
+  if (state.view !== view) return;
+  if (focusRecordId !== undefined) {
+    let idx = view.records.findIndex((r) => r.recordId === focusRecordId);
+    while (idx < 0 && view.next && (await loadMore())) {
+      if (state.view !== view) return;
+      idx = view.records.findIndex((r) => r.recordId === focusRecordId);
+    }
+    if (idx >= 0) {
+      view.index = idx;
+      render();
+    }
+  }
+}
+
+async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !file.writable || !view || view.model.tableId === undefined || !hasDraft(view) || writeBusy) return;
+  const draftRecordId = view.draftRecordId!;
+  if (expectedRecordId !== undefined && expectedRecordId !== draftRecordId) return;
+  const rec = view.records.find((r) => r.recordId === draftRecordId);
+  if (!rec) {
+    clearDraft(view);
+    notice('Edited record is no longer in the current view');
+    render();
+    return;
+  }
+  writeBusy = true;
+  syncControls();
+  try {
+    const values: Record<string, string | null> = {};
+    for (const [fid, val] of view.draft) values[String(fid)] = val;
+    const r = await api.updateRecord(file.id, rec.recordId, view.model.tableId, rec.modId, values);
+    notice('Record saved');
+    await reloadViewAfterWrite(r.data.generation, rec.recordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Save failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+ui.saveRecBtn.addEventListener('click', () => void saveCurrentRecord());
+ui.revertRecBtn.addEventListener('click', () => {
+  if (!state.view) return;
+  clearDraft(state.view);
+  render();
+  notice('Edits reverted');
+});
+
+ui.newRecBtn.addEventListener('click', () => {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !file.writable || !view || view.model.tableId === undefined) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before creating a new record');
+    return;
+  }
+  if (openPanel === 'new') return closePanel();
+  closePanel();
+  openPanel = 'new';
+  const fields = writableTableFields(file, view.model.tableId);
+  const inputs = new Map<number, HTMLInputElement>();
+  const form = h('form', { class: 'panel record-form', 'aria-label': 'New record' });
+  form.append(h('h2', { text: 'New record' }));
+  const errEl = h('p', { class: 'error', role: 'alert', hidden: true });
+  for (const f of fields) {
+    const inp = h('input', { type: 'text', name: `f_${f.id}`, 'data-field-id': String(f.id), 'aria-label': f.name, placeholder: f.type === 'date' ? 'YYYY-MM-DD' : f.type === 'time' ? 'HH:MM:SS' : '', autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement;
+    inputs.set(f.id, inp);
+    form.append(h('label', { class: 'record-field-row' }, h('span', { text: f.name }), inp));
+  }
+  const cancelBtn = h('button', { type: 'button', text: 'Cancel' }) as HTMLButtonElement;
+  const submitBtn = h('button', { type: 'submit', class: 'primary', text: 'Create record' }) as HTMLButtonElement;
+  cancelBtn.addEventListener('click', () => { closePanel(); ui.newRecBtn.focus(); });
+  form.append(errEl, h('div', { class: 'panel-actions' }, cancelBtn, submitBtn));
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (writeBusy) return;
+    writeBusy = true;
+    submitBtn.disabled = true;
+    errEl.hidden = true;
+    try {
+      const values: Record<string, string | null> = {};
+      for (const [fid, inp] of inputs) {
+        if (inp.value !== '') values[String(fid)] = inp.value;
+      }
+      const r = await api.createRecord(file.id, view.model.tableId, values);
+      closePanel();
+      notice(`Record #${r.data.recordId} created`);
+      await reloadViewAfterWrite(r.data.generation, r.data.recordId);
+    } catch (e) {
+      if (handle(e, file.id)) return;
+      errEl.textContent = e instanceof ApiError ? e.message : 'Create failed';
+      errEl.hidden = false;
+    } finally {
+      writeBusy = false;
+      submitBtn.disabled = false;
+      syncControls();
+    }
+  });
+  ui.panel.append(form);
+  ui.panel.hidden = false;
+  ui.newRecBtn.setAttribute('aria-expanded', 'true');
+  (form.querySelector('input') as HTMLElement | null)?.focus();
+});
+
+ui.delRecBtn.addEventListener('click', () => {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  const rec = view?.records[view.index];
+  if (!file || !file.writable || !view || !rec || view.model.tableId === undefined) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before deleting a record');
+    return;
+  }
+  if (openPanel === 'delete') return closePanel();
+  closePanel();
+  openPanel = 'delete';
+  const errEl = h('p', { class: 'error', role: 'alert', hidden: true });
+  const cancelBtn = h('button', { type: 'button', text: 'Cancel' }) as HTMLButtonElement;
+  const confirmBtn = h('button', { type: 'button', class: 'danger', text: 'Confirm delete' }) as HTMLButtonElement;
+  cancelBtn.addEventListener('click', () => { closePanel(); ui.delRecBtn.focus(); });
+  confirmBtn.addEventListener('click', async () => {
+    if (writeBusy) return;
+    writeBusy = true;
+    confirmBtn.disabled = true;
+    errEl.hidden = true;
+    try {
+      const r = await api.deleteRecord(file.id, rec.recordId, view.model.tableId, rec.modId);
+      closePanel();
+      notice(`Record #${rec.recordId} deleted`);
+      await reloadViewAfterWrite(r.data.generation);
+    } catch (e) {
+      if (handle(e, file.id)) return;
+      errEl.textContent = e instanceof ApiError ? e.message : 'Delete failed';
+      errEl.hidden = false;
+    } finally {
+      writeBusy = false;
+      confirmBtn.disabled = false;
+      syncControls();
+    }
+  });
+  const box = h('div', { class: 'panel delete-confirm', role: 'region', 'aria-label': 'Confirm delete' },
+    h('p', { text: `Delete record #${rec.recordId} permanently from ${file.name}?` }),
+    errEl,
+    h('div', { class: 'panel-actions' }, cancelBtn, confirmBtn));
+  ui.panel.append(box);
+  ui.panel.hidden = false;
+  ui.delRecBtn.setAttribute('aria-expanded', 'true');
+  confirmBtn.focus();
+});
+
+// ---------- sign out ----------
+
+ui.signOut.addEventListener('click', async () => {
+  const id = state.fileId;
+  if (!id) return;
+  const name = state.files.get(id)?.name ?? '';
+  ui.signOut.disabled = true;
+  try {
+    const scope = await api.signOut(id);
+    diagnosticView = undefined;
+    if (inspector.isOpen) inspector.close();
+    state.latest.cancelAll();
+    if (scope === 'all') state.files.clear();
+    else state.files.delete(id);
+    state.view = undefined;
+    state.fileId = undefined;
+    clear(ui.stage);
+    writeHash();
+    if (scope === 'all' || !state.files.size) api.forgetCsrf();
+    syncFileSelect();
+    const nextFile = state.files.keys().next().value;
+    if (nextFile) await selectFile(nextFile);
+    else showSignIn(name, scope === 'all' ? 'Signed out of all files.' : `Signed out of ${name}.`);
+  } catch (e) {
+    if (!handle(e, id)) notice(e instanceof ApiError ? e.message : 'Sign-out failed');
+  } finally {
+    ui.signOut.disabled = false;
+  }
+});
+
+// ---------- rendering ----------
+
+function setStatus(nodes: Node[]): void {
+  clear(ui.status);
+  ui.status.append(...nodes);
+}
+
+const STYLE_GAP: Record<string, string> = {
+  gradient: 'Gradients', effect: 'Shadows and effects', 'text-inset': 'Text insets', 'line-height': 'Line height',
+  'vertical-align': 'Vertical alignment', 'icon-style': 'Icon styles', 'non-normal-state': 'Hover, pressed and other states',
+  'unknown-native-property': 'Unrecognized native properties', 'value-out-of-allowlist': 'Values outside the supported range',
+  'unresolved-provenance': 'Styles with unresolved inheritance', 'unknown-part': 'Unrecognized object parts',
+};
+
+function renderStatus(): void {
+  const view = state.view;
+  if (!view) return;
+  const nodes: Node[] = [];
+  if (view.loading) nodes.push(h('p', { class: 'note', text: 'Loading…' }));
+  if (view.unavailable) nodes.push(h('p', { class: 'warn', role: 'alert', text: `Records unavailable: ${view.unavailable}` }));
+  else if (!view.loading && view.find && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
+  for (const t of view.model.layoutTriggers ?? []) nodes.push(h('p', { class: 'warn', text: `${t.event} script not run: the found set and record may differ from FileMaker.` }));
+  const gaps = capabilityGaps(view.model);
+  if (gaps.length) {
+    const list = h('ul');
+    for (const g of gaps) list.append(h('li', { 'data-object-id': g.id, text: `${g.kind} ${g.id}: ${g.reason}` }));
+    nodes.push(h('details', { class: 'gaps' }, h('summary', { text: `${gaps.length} unavailable on this layout` }), list));
+  }
+  const styles = styleGaps(view.model, walk);
+  if (styles.size) {
+    const list = h('ul');
+    for (const [reason, n] of styles) list.append(h('li', { text: `${STYLE_GAP[reason] ?? reason} (${n})` }));
+    nodes.push(h('details', { class: 'gaps style-gaps' }, h('summary', { text: 'Styling partly supported' }), list));
+  }
+  setStatus(nodes);
+}
+
+function syncControls(): void {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  const usable = !!view && !view.unavailable && !!view.viewId;
+  const n = view?.foundCount ?? 0;
+  ui.first.disabled = !usable || !view!.records.length || view!.index === 0;
+  ui.prev.disabled = ui.first.disabled;
+  ui.next.disabled = !usable || (view!.index + 1 >= view!.records.length && !view!.next);
+  ui.findBtn.disabled = !view || !!view.unavailable;
+  ui.sortBtn.disabled = ui.findBtn.disabled;
+  const rec = usable ? view!.records[view!.index] : undefined;
+  const canWrite = !!file?.writable && !!view && !view.unavailable && view.model.tableId !== undefined;
+  const draftRec = hasDraft(view) ? view!.records.find((r) => r.recordId === view!.draftRecordId) : undefined;
+  const dirty = !!draftRec;
+  ui.newRecBtn.hidden = !canWrite;
+  ui.newRecBtn.disabled = !canWrite || writeBusy;
+  ui.saveRecBtn.hidden = !canWrite || !dirty;
+  ui.saveRecBtn.disabled = !canWrite || !dirty || writeBusy;
+  ui.revertRecBtn.hidden = !canWrite || !dirty;
+  ui.revertRecBtn.disabled = !canWrite || !dirty || writeBusy;
+  ui.delRecBtn.hidden = !canWrite || !rec;
+  ui.delRecBtn.disabled = !canWrite || !rec || writeBusy;
+  ui.pos.textContent = usable ? (n ? `${view!.index + 1} / ${n}` : '0 / 0') : '– / –';
+  ui.pos.dataset.recordId = rec ? String(rec.recordId) : '';
+  const info: string[] = [];
+  if (usable) {
+    if (view!.find) info.push(view!.totalCount !== undefined ? `found (${view!.totalCount} total)` : 'found');
+    else info.push('total');
+    info.push(view!.sort.length ? 'sorted' : 'unsorted');
+  }
+  ui.setInfo.textContent = info.join(' · ');
+  ui.findBtn.classList.toggle('active', !!view?.find);
+  ui.sortBtn.classList.toggle('active', !!view?.sort.length);
+}
+
+function render(): void {
+  const e = env();
+  syncControls();
+  if (!e) return;
+  renderStatus();
+  const canvas = renderLayout(e);
+  canvas.dataset.nativeStyles = e.view.model.resolvedStyle ? (styleGaps(e.view.model, walk).size ? 'partial' : 'complete') : 'unavailable';
+  const scroll = [ui.stage.scrollLeft, ui.stage.scrollTop];
+  clear(ui.stage);
+  ui.stage.append(canvas);
+  [ui.stage.scrollLeft, ui.stage.scrollTop] = scroll;
+}
+
+// ---------- boot ----------
+
+async function boot(): Promise<void> {
+  applyShellTheme(shellTheme());
+  syncThemeButton();
+  const want = readHash();
+  try {
+    const dbs = await api.session();
+    for (const d of dbs) {
+      try {
+        await addFile(d);
+      } catch (e) {
+        if (!(e instanceof ApiError)) throw e;
+      }
+    }
+  } catch {
+    // not signed in
+  }
+  const first = want.fileId && state.files.has(want.fileId) ? want.fileId : state.files.keys().next().value;
+  if (first) {
+    await selectFile(first, want.fileId === first ? want.layoutId : undefined);
+    if (want.fileId === first && want.inspect) void inspector.open(want.inspect);
+  } else showSignIn(undefined, want.fileId ? 'Sign in to open this link.' : undefined);
+}
+
+// A pasted or edited link: open it if this tab is signed in to that file, otherwise ask for sign-in.
+window.addEventListener('hashchange', () => {
+  const want = readHash();
+  if (!want.fileId) return;
+  if (!state.files.has(want.fileId)) return showSignIn('', 'Sign in to open this link.');
+  void (async () => {
+    if (want.fileId !== state.fileId) await selectFile(want.fileId!, want.layoutId);
+    else if (want.layoutId !== undefined && want.layoutId !== state.view?.layoutId) {
+      ui.layout.value = String(want.layoutId);
+      await openLayout(want.layoutId);
+    }
+    // Direct link to a definition: the server decides (uniform 403 when not admitted).
+    if (want.inspect) void inspector.open(want.inspect);
+  })();
+});
+
+void boot();
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+}

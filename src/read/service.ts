@@ -1,0 +1,535 @@
+// Read service for the client JSON API and MCP (CP2; CLIENT-PLAN §3 and §5). Loaded by src/client-api/read-adapter.ts
+// through `createReadService(host)`. Every operation:
+//   1. re-admits the principal for presentation data (src/auth/presentation-policy.ts, raw privilege bytes);
+//   2. authorizes every dependency (tables on find/sort/binding/portal paths) before reading it;
+//   3. works on the full found set of one snapshot generation, then pages;
+//   4. returns typed cells: {status:'value', type, value, display} or an explicit hidden / concealed / unsupported /
+//      denied / error state. Nothing is coerced through JS Number and nothing failed is shown as empty.
+// Views are ephemeral and never write the file. Design inspection is served by src/read/inspect.ts.
+import type { Host } from '../native/host.ts';
+import type { Snapshot } from '../native/snapshot.ts';
+import type { Cancellation, NativeRecord, NativeValue } from '../native/types.ts';
+import type { ObjectPresentation, PortalDescriptor, RenderModel, RenderObject, ThemePresentation } from '../native/presentation-types.ts';
+import { objectPresentation, type RuleOutcome } from '../calc/presentation.ts';
+import { fieldCapability } from '../native/layouts.ts';
+import type { Principal } from '../auth/accounts.ts';
+import { authorize } from '../auth/authorize.ts';
+import { isFieldReadable, makeRecordViewFilter, tablePolicyOf } from '../auth/record-policy.ts';
+import { listLayouts, presentationAccess, renderModel, valueListFor, type PresentationAccess } from '../auth/presentation-policy.ts';
+import { CalcRefusal, evaluateField, evaluateText, truthy } from '../calc/evaluate.ts';
+import { summarize } from '../calc/summary.ts';
+import { display, displayTemporal } from '../calc/format.ts';
+import type { CalcContext } from '../calc/context.ts';
+import { LIMITS } from '../calc/context.ts';
+import { denied, invalid, notFound, ReadError, unsupported } from './errors.ts';
+import { resolverFor, type Budget, type Resolver } from './relationships.ts';
+import { entries } from './value-lists.ts';
+import { assertResolvable, criteria, validateCriterion, matches, newBudget, parseFind, parseSort, sortRecords, ViewStore, VIEW_LIMITS, type FindGroup, type SortKey, type View } from './views.ts';
+
+/** Matches src/client-api/read-adapter.ts ReadRequestContext. */
+export interface ReadRequestContext {
+  snapshot: Snapshot;
+  principal: Principal;
+  requestId: string;
+  cancellation: Cancellation;
+  scope: string;
+}
+
+export type Cell =
+  | { status: 'value'; type: string; value: string | null; display: string; repetitions?: Cell[]; notice?: string }
+  | { status: 'hidden' }
+  | { status: 'concealed' }
+  | { status: 'unsupported'; reason: string }
+  | { status: 'denied'; reason: string }
+  | { status: 'error'; reason: string };
+
+export interface RecordOut {
+  recordId: number;
+  /** Native record modification counter (ROWMODID, 0 when absent) for optimistic concurrency on edits/deletes. */
+  modId: number;
+  /** objectId -> cell, for field objects outside portals. */
+  cells: Record<string, Cell>;
+  /** Objects hidden for this record (their payload is suppressed). */
+  hidden: number[];
+  /** C1b B3: occurrence the record belongs to (layout occurrence, or the portal's for portal rows). */
+  occurrenceId?: number;
+  /**
+   * C1b B3: evaluated presentation of every object with a hide condition or conditional rules, bound to this
+   * response's generation and view revision, this record and occurrence. Objects absent here use their static
+   * render-model style and are visible unless an ancestor is hidden.
+   */
+  presentation?: ObjectPresentation[];
+}
+
+interface Env {
+  ctx: ReadRequestContext;
+  access: PresentationAccess;
+  resolver: Resolver;
+  model: RenderModel;
+  budget: Budget;
+  steps: { left: number };
+  host: CalcContext['host'];
+  found?: NativeRecord[];
+  summaries: Map<string, { value?: NativeValue; refusal?: Cell }>;
+  /** C1b B2: 1-based position of each record in the view's complete sorted found set (Get ( RecordNumber )). */
+  positions?: Map<number, number>;
+  /** C1b B2: one frozen evaluation time per request. */
+  evaluationTime: string;
+}
+
+const VIEW_KEYS = new Set(['layoutId', 'find', 'sort', 'pageSize']);
+const CHANGE_KEYS = new Set(['find', 'sort', 'currentRecordId', 'pageSize']);
+
+function admit(ctx: ReadRequestContext): PresentationAccess {
+  const r = presentationAccess(ctx.snapshot, ctx.principal);
+  if (r.ok) return r.access;
+  if (r.status === 410) throw new ReadError(410, 'stale-generation', 'The file changed since you signed in; sign in again');
+  throw denied('Layouts are not available to this account');
+}
+
+function model(ctx: ReadRequestContext, access: PresentationAccess, layoutId: number): RenderModel {
+  const r = renderModel(ctx.snapshot, access, layoutId, ctx.cancellation);
+  if (!r.ok) throw r.status === 404 ? notFound('No such layout') : denied('This layout is not available to this account');
+  if (r.model.capability.status === 'denied') throw denied('This layout is not available to this account');
+  if (r.model.capability.status !== 'supported' || r.model.occurrenceId === undefined || r.model.tableId === undefined) throw unsupported('layout', `layout ${layoutId} cannot be browsed (${'reason' in r.model.capability ? r.model.capability.reason : 'no occurrence'})`);
+  return r.model;
+}
+
+function envFor(ctx: ReadRequestContext, access: PresentationAccess, m: RenderModel): Env {
+  const set = ctx.snapshot.security().privilegeSets?.child(ctx.principal.privilegeSetId);
+  return {
+    ctx, access, model: m, resolver: resolverFor(ctx.snapshot), budget: newBudget(), steps: { left: LIMITS.stepsPerRequest },
+    host: { accountPrivilegeSetName: set?.name ?? '', windowMode: 0 }, summaries: new Map(), evaluationTime: new Date().toISOString(),
+  };
+}
+
+/** C1b B2: bind the view's found set to the request (positions for Get ( RecordNumber ) / Get ( FoundCount )). */
+function bindView(env: Env, view: View): void {
+  env.positions = new Map(view.foundIds.map((id, i) => [id, i + 1]));
+}
+
+function calcCtx(env: Env, occurrenceId: number, rec: NativeRecord | undefined): CalcContext {
+  // View state only for a found-set record evaluated in the layout's own occurrence (not portal rows or related
+  // records); otherwise Get ( RecordNumber / FoundCount ) is refused per cell.
+  const position = rec && occurrenceId === env.model.occurrenceId ? env.positions?.get(rec.id) : undefined;
+  return {
+    resolver: env.resolver, occurrenceId, tableId: env.resolver.tableOf(occurrenceId), record: rec, host: env.host,
+    ...(position !== undefined ? { view: { recordNumber: position, foundCount: env.positions!.size } } : {}),
+    evaluationTime: env.evaluationTime, cancel: env.ctx.cancellation, budget: env.budget, steps: env.steps, active: new Set(), depth: 0,
+  };
+}
+
+/** Authorize record reads of a field's table and every table on the path from `fromOcc`. */
+function authorizeReach(env: Env, fromOcc: number, toOcc: number): number[] {
+  const path = fromOcc === toOcc ? [] : env.resolver.path(fromOcc, toOcc);
+  const tables = new Set<number>([env.resolver.tableOf(toOcc)]);
+  for (const id of path) {
+    const rel = env.resolver.relationships.get(id)!;
+    tables.add(env.resolver.tableOf(rel.left));
+    tables.add(env.resolver.tableOf(rel.right));
+  }
+  for (const t of tables) {
+    const d = authorize(env.ctx.principal, 'read', { database: env.ctx.snapshot.database, tableId: t }, env.ctx.snapshot);
+    if (d.effect !== 'allow') throw denied('A field in this request is not available to this account');
+  }
+  return path;
+}
+
+function checkQueryField(env: Env, occurrenceId: number, fieldId: number, what: 'find' | 'sort'): void {
+  assertResolvable(env.resolver, occurrenceId, fieldId);
+  const table = env.resolver.tableOf(occurrenceId);
+  const f = env.resolver.field(table, fieldId)!;
+  const cap = fieldCapability(f);
+  if (cap.status !== 'supported') throw unsupported(what, `${what} on ${f.name} is not supported (${'reason' in cap ? cap.reason : ''})`);
+  if (!f.global) authorizeReach(env, env.model.occurrenceId!, occurrenceId);
+  else authorizeReach(env, occurrenceId, occurrenceId);
+  if (!isFieldReadable(tablePolicyOf(env.ctx.principal.profile, table), fieldId)) {
+    throw denied('A field in this request is not available to this account');
+  }
+}
+
+function reachValues(env: Env, rec: NativeRecord, occ: number, fieldId: number): { table: number; values: NativeValue[][] } {
+  const table = env.resolver.tableOf(occ);
+  const f = env.resolver.field(table, fieldId);
+  if (f?.global || occ === env.model.occurrenceId) return { table, values: [env.resolver.values(table, fieldId, f?.global ? undefined : rec)] };
+  const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
+  const recs = env.resolver.related(env.model.occurrenceId!, rec, occ, env.ctx.cancellation, env.budget).filter((r) => !canView || canView(table, r));
+  return { table, values: recs.map((r) => env.resolver.values(table, fieldId, r)) };
+}
+
+function computeFound(env: Env, find: FindGroup | undefined, sort: SortKey[]): { found: NativeRecord[]; total: number } {
+  // The whole tree is bound and validated before any record is read, so short-circuiting can never skip an invalid
+  // criterion (review CP2-6).
+  for (const c of criteria(find)) {
+    checkQueryField(env, c.occurrenceId, c.fieldId, 'find');
+    validateCriterion(c, env.resolver.field(env.resolver.tableOf(c.occurrenceId), c.fieldId)!.type);
+  }
+  for (const k of sort) checkQueryField(env, k.occurrenceId, k.fieldId, 'sort');
+  const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
+  const rawAll = env.resolver.records(env.model.tableId!, env.ctx.cancellation);
+  const all = canView ? rawAll.filter((r) => canView(env.model.tableId!, r)) : rawAll;
+  const access = { reach: (r: NativeRecord, o: number, f: number) => reachValues(env, r, o, f) };
+  let found = find ? all.filter((r) => { env.ctx.cancellation.check(); return matches(find, r, access); }) : all;
+  found = sortRecords(found, sort, (r, k) => {
+    const rv = reachValues(env, r, k.occurrenceId, k.fieldId);
+    return { table: rv.table, value: rv.values[0]?.[0] ?? { t: 'null' } };
+  }, env.ctx.cancellation);
+  return { found, total: all.length };
+}
+
+// ---- cells ----
+
+/** `asEntered`: the stored text, shown for numbers when the object has no number format (FileMaker "as entered"). */
+function cellOf(v: NativeValue, obj: RenderObject, asEntered?: string, order = 'MDY'): Cell {
+  if (v.t === 'unparsed') {
+    // Stored text that is not a value of the field's type (e.g. "AL" in a number field): shown as stored, typed as
+    // stored text with a capability notice; no number is invented (C1a-fix1).
+    if (v.type === 'number') return { status: 'value', type: 'stored-text', value: v.raw, display: asEntered ?? v.raw, notice: 'number-field-holds-text' };
+    return { status: 'error', reason: 'undecodable-stored-text' };
+  }
+  const d = display(v, obj.format?.number);
+  if (!d) return { status: 'unsupported', reason: 'display-format-not-supported' };
+  let shown = v.t === 'number' && !obj.format?.number && asEntered !== undefined ? asEntered : d.display;
+  if (v.t === 'date' || v.t === 'time' || v.t === 'timestamp') {
+    // Object date/time format, else the file's stored system format (CP2-fix1; see src/calc/format.ts).
+    const t = displayTemporal(v, asEntered, obj.format, order);
+    if (t === undefined) return { status: 'unsupported', reason: asEntered === undefined ? 'temporal-display-source-unavailable' : 'date-time-format-not-supported' };
+    shown = t;
+  }
+  return { status: 'value', type: v.t, value: v.t === 'null' ? null : v.v, display: shown };
+}
+
+function guard(fn: () => Cell): Cell {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof CalcRefusal) return { status: 'unsupported', reason: e.reason };
+    if (e instanceof ReadError && e.status === 501) return { status: e.code.includes('undecodable') ? 'error' : 'unsupported', reason: e.code.replace(/^unsupported:/, '') } as Cell;
+    if (e instanceof ReadError && e.status === 403) return { status: 'denied', reason: 'dependency-denied' };
+    throw e;
+  }
+}
+
+function fieldCell(env: Env, obj: RenderObject, contextOcc: number, rec: NativeRecord): Cell {
+  const b = obj.binding!;
+  if (b.capability.status === 'denied') return { status: 'denied', reason: b.capability.reason };
+  if (obj.concealed) return { status: 'concealed' };
+  const table = env.resolver.tableOf(b.occurrenceId);
+  if (!isFieldReadable(tablePolicyOf(env.ctx.principal.profile, table), b.fieldId)) {
+    return { status: 'denied', reason: 'field-no-access' };
+  }
+  const f = env.resolver.field(table, b.fieldId);
+  if (!f) return { status: 'unsupported', reason: 'field-missing' };
+  if (b.capability.status !== 'supported') return { status: 'unsupported', reason: b.capability.reason };
+  return guard(() => {
+    if (f.kind === 'summary') {
+      if (b.occurrenceId !== env.model.occurrenceId || !env.found) return { status: 'unsupported', reason: 'summary-outside-found-set-context' };
+      // The typed aggregate (or its refusal) is cached per field; each control applies its own format (CP2-7).
+      const key = `${table}:${f.id}`;
+      let s = env.summaries.get(key);
+      if (!s) {
+        const def = env.ctx.snapshot.fieldDefinitions().get(table)?.get(f.id)?.summary;
+        try {
+          s = def ? { value: summarize(env.resolver, table, def, env.found!) } : { refusal: { status: 'unsupported', reason: 'summary-definition-missing' } };
+        } catch (e) {
+          s = { refusal: guard(() => { throw e; }) };
+        }
+        env.summaries.set(key, s);
+      }
+      return s.refusal ?? cellOf(s.value!, obj, undefined, env.ctx.snapshot.catalog().dateOrder);
+    }
+    const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
+    const targets = f.global ? [undefined] : b.occurrenceId === contextOcc ? [rec] : env.resolver.related(contextOcc, rec, b.occurrenceId, env.ctx.cancellation, env.budget, b.path).filter((r) => !canView || canView(table, r));
+    const target = targets[0];
+    if (!f.global && !target) return { status: 'value', type: 'null', value: null, display: '' };
+    const valuesFor = (r: NativeRecord | undefined): NativeValue[] => {
+      if (f.kind === 'calculation' && !f.stored && !f.global) return [evaluateField(calcCtx(env, b.occurrenceId, r), b.occurrenceId, table, f.id, r!)];
+      return env.resolver.values(table, f.id, r);
+    };
+    const vals = valuesFor(target);
+    const stored = f.kind === 'normal' || (f.kind === 'calculation' && f.stored) ? env.resolver.storedText(table, f.id, target) : undefined;
+    const at = (i: number) => cellOf(vals[i] ?? { t: 'null' }, obj, stored?.[i], env.ctx.snapshot.catalog().dateOrder);
+    if (b.repetitions <= 1) return at(b.repetition - 1);
+    const reps = Array.from({ length: b.repetitions }, (_, i) => at(b.repetition - 1 + i));
+    const first = reps[0];
+    return first.status === 'value' ? { ...first, repetitions: reps } : first;
+  });
+}
+
+function isHidden(env: Env, obj: RenderObject, contextOcc: number, rec: NativeRecord, formula: string | undefined): boolean | Cell {
+  switch (obj.hide.kind) {
+    case 'none': return false;
+    case 'constant': return obj.hide.hidden;
+    case 'undecoded': return true;
+    case 'formula': {
+      if (!formula) return true;
+      try {
+        return truthy(evaluateText(calcCtx(env, contextOcc, rec), formula));
+      } catch (e) {
+        if (e instanceof CalcRefusal || (e instanceof ReadError && e.status === 501)) return true; // fail closed: suppress
+        throw e;
+      }
+    }
+  }
+}
+
+/** C1b B3: visible / hidden (condition true) / suppressed (condition undecidable: unknown form or refused formula). */
+function hideState(env: Env, obj: RenderObject, contextOcc: number, rec: NativeRecord, formula: string | undefined): ObjectPresentation['visibility'] {
+  switch (obj.hide.kind) {
+    case 'none': return 'visible';
+    case 'constant': return obj.hide.hidden ? 'hidden' : 'visible';
+    case 'undecoded': return 'suppressed';
+    case 'formula': {
+      if (!formula) return 'suppressed';
+      try {
+        return truthy(evaluateText(calcCtx(env, contextOcc, rec), formula)) ? 'hidden' : 'visible';
+      } catch (e) {
+        if (e instanceof CalcRefusal || (e instanceof ReadError && e.status === 501)) return 'suppressed';
+        throw e;
+      }
+    }
+  }
+}
+
+function ruleOutcome(env: Env, contextOcc: number, rec: NativeRecord, formula: string): RuleOutcome {
+  try {
+    return { kind: 'value', truthy: truthy(evaluateText(calcCtx(env, contextOcc, rec), formula)) };
+  } catch (e) {
+    if (e instanceof CalcRefusal) return { kind: 'unsupported', reason: e.reason };
+    if (e instanceof ReadError && e.status === 501) return { kind: 'error', reason: e.code.replace(/^unsupported:/, '') };
+    throw e;
+  }
+}
+
+function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: NativeRecord): RecordOut {
+  const design = env.ctx.snapshot.presentation(env.ctx.cancellation).design(env.model.layoutId, env.ctx.cancellation);
+  const formulas = design?.formulas;
+  const out: RecordOut = { recordId: rec.id, modId: rec.modId ?? 0, occurrenceId: contextOcc, cells: {}, hidden: [] };
+  const presentation: ObjectPresentation[] = [];
+  const visit = (o: RenderObject, hiddenAbove: boolean) => {
+    const own: ObjectPresentation['visibility'] = hiddenAbove ? 'hidden' : hideState(env, o, contextOcc, rec, formulas?.get(o.id)?.hide);
+    const hidden = own !== 'visible';
+    const cond = design?.conditions?.get(o.id);
+    if (o.hide.kind !== 'none' || cond || (hiddenAbove && (o.hide.kind !== 'none' || cond))) presentation.push(objectPresentation(o, own, cond, (f) => ruleOutcome(env, contextOcc, rec, f)));
+    if (hidden) out.hidden.push(o.id);
+    if (o.binding) out.cells[o.id] = hidden ? { status: 'hidden' } : fieldCell(env, o, contextOcc, rec);
+    if (o.portal) return; // portal rows come from readPortal
+    for (const c of o.children ?? []) visit(c, hidden);
+  };
+  for (const o of objects) visit(o, false);
+  if (presentation.length) out.presentation = presentation;
+  return out;
+}
+
+/** The object with `id` and its ancestor chain (root first, object last). */
+function findChain(objects: RenderObject[], id: number, above: RenderObject[] = []): RenderObject[] | undefined {
+  for (const o of objects) {
+    if (o.id === id) return [...above, o];
+    const c = findChain(o.children ?? [], id, [...above, o]);
+    if (c) return c;
+  }
+  return undefined;
+}
+
+export class ReadService {
+  private readonly store = new ViewStore();
+  readonly host: Host;
+
+  constructor(host: Host) {
+    this.host = host;
+  }
+
+  /**
+   * C1b B1: typed native theme (presentation-types ThemePresentation). Only themes referenced by a layout the
+   * principal may view; anything else is 404 so theme existence is not disclosed.
+   */
+  theme(ctx: ReadRequestContext, themeId: number): ThemePresentation {
+    const access = admit(ctx);
+    if (!listLayouts(ctx.snapshot, access, ctx.cancellation).some((l) => l.themeId === themeId && l.capability.status !== 'denied')) throw notFound('No such theme');
+    const t = ctx.snapshot.presentation(ctx.cancellation).themePresentation(themeId);
+    if (!t) throw notFound('No such theme');
+    ctx.cancellation.check();
+    return t;
+  }
+
+  describeLayout(ctx: ReadRequestContext, layoutId: number): RenderModel {
+    const r = renderModel(ctx.snapshot, admit(ctx), layoutId, ctx.cancellation);
+    if (!r.ok) throw r.status === 404 ? notFound('No such layout') : denied('This layout is not available to this account');
+    return r.model;
+  }
+
+  page(env: Env, view: View, offset: number) {
+    const ids = view.foundIds.slice(offset, offset + view.pageSize);
+    const table = env.model.tableId!;
+    env.found = view.foundIds.map((id) => env.resolver.record(table, id, env.ctx.cancellation)!);
+    bindView(env, view);
+    const records = ids.map((id) => recordOut(env, env.model.objects, env.model.occurrenceId!, env.resolver.record(table, id, env.ctx.cancellation)!));
+    const next = offset + view.pageSize < view.foundIds.length ? this.store.cursor(view, 'records', offset + view.pageSize) : undefined;
+    const prev = offset > 0 ? this.store.cursor(view, 'records', Math.max(0, offset - view.pageSize)) : undefined;
+    return {
+      viewId: view.id, revision: view.revision, layoutId: view.layoutId, generation: view.generation, ephemeral: true,
+      foundCount: view.foundIds.length, totalCount: view.totalCount, pageSize: view.pageSize, offset,
+      currentRecordId: view.currentRecordId, currentIndex: view.currentRecordId === null ? null : view.foundIds.indexOf(view.currentRecordId),
+      find: view.find ?? null, sort: view.sort, records,
+      ...(next ? { nextCursor: next } : {}), ...(prev ? { previousCursor: prev } : {}),
+    };
+  }
+
+  /**
+   * View commit contract (reviews CP2-1, CP2-fix3; matches src/client-api/read-adapter.ts `Pending`). `openView` and
+   * `updateView` compute and render a complete candidate (a new view, or the next revision) without changing any
+   * published state, and return `{page, commit(), rollback()}`:
+   * - The transport runs its publication checks on the serialized `page`, then calls `commit()` synchronously BEFORE
+   *   sending. If `commit()` returns false the transport answers 409 view-revision-conflict and never sends `page`.
+   * - `commit()` is a compare-and-swap against the revision the candidate was staged from: the first commit wins,
+   *   later candidates staged from the same base return false. False is side-effect free.
+   * - Cursors in `page` are bound to the candidate's own random revision id: before a successful commit, or for a
+   *   losing candidate, they answer 404 (new view) or 410 (revision), never another revision's data.
+   * - `rollback()` (or never committing) discards the candidate; it changes nothing. Calling `commit()` again returns
+   *   the first result. Read-only operations (records, portals, value lists) return plain results.
+   */
+  private pending(page: ReturnType<ReadService['page']>, publish: () => boolean): { page: ReturnType<ReadService['page']>; commit: () => boolean; rollback: () => void } {
+    let state: 'open' | 'committed' | 'discarded' = 'open';
+    return {
+      page,
+      commit: () => {
+        if (state !== 'open') return state === 'committed';
+        state = publish() ? 'committed' : 'discarded';
+        return state === 'committed';
+      },
+      rollback: () => { if (state === 'open') state = 'discarded'; },
+    };
+  }
+
+  openView(ctx: ReadRequestContext, request: unknown) {
+    const access = admit(ctx);
+    if (typeof request !== 'object' || request === null || Array.isArray(request)) throw invalid('view request must be an object');
+    const req = request as Record<string, unknown>;
+    if (Object.keys(req).some((k) => !VIEW_KEYS.has(k))) throw invalid('unknown key in view request');
+    if (typeof req.layoutId !== 'number' || !Number.isSafeInteger(req.layoutId) || req.layoutId <= 0) throw invalid('layoutId is required');
+    const pageSize = req.pageSize === undefined ? VIEW_LIMITS.defaultPageSize : req.pageSize;
+    if (typeof pageSize !== 'number' || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > VIEW_LIMITS.maxPageSize) throw invalid(`pageSize must be 1..${VIEW_LIMITS.maxPageSize}`);
+    const find = parseFind(req.find);
+    const sort = parseSort(req.sort);
+    const m = model(ctx, access, req.layoutId);
+    const env = envFor(ctx, access, m);
+    const { found, total } = computeFound(env, find, sort);
+    const view = this.store.stageNew({
+      scope: ctx.scope, database: ctx.snapshot.database, accountId: ctx.principal.accountId, generation: ctx.snapshot.generation.seq,
+      layoutId: m.layoutId, ...(find ? { find } : {}), sort, pageSize, foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
+    });
+    return this.pending(this.page(env, view, 0), () => this.store.commitNew(view));
+  }
+
+  updateView(ctx: ReadRequestContext, viewId: string, change: unknown) {
+    const access = admit(ctx);
+    const base = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    if (typeof change !== 'object' || change === null || Array.isArray(change)) throw invalid('view change must be an object');
+    const c = change as Record<string, unknown>;
+    if (Object.keys(c).some((k) => !CHANGE_KEYS.has(k))) throw invalid('unknown key in view change');
+    if ('pageSize' in c && (typeof c.pageSize !== 'number' || !Number.isSafeInteger(c.pageSize) || c.pageSize < 1 || c.pageSize > VIEW_LIMITS.maxPageSize)) throw invalid(`pageSize must be 1..${VIEW_LIMITS.maxPageSize}`);
+    if ('currentRecordId' in c && (typeof c.currentRecordId !== 'number' || !Number.isSafeInteger(c.currentRecordId))) throw invalid('currentRecordId must be a record id');
+    const find = 'find' in c ? parseFind(c.find) : base.find;
+    const sort = 'sort' in c ? parseSort(c.sort) : base.sort;
+    const m = model(ctx, access, base.layoutId);
+    const env = envFor(ctx, access, m);
+    // Everything below works on a candidate; `base` (the published revision) is never modified.
+    const next = this.store.stageRevision(base);
+    if ('pageSize' in c) next.pageSize = c.pageSize as number;
+    if ('find' in c || 'sort' in c) {
+      const { found, total } = computeFound(env, find, sort);
+      if (find) next.find = find; else delete next.find;
+      next.sort = sort;
+      next.foundIds = found.map((r) => r.id);
+      next.totalCount = total;
+      next.currentRecordId = found[0]?.id ?? null;
+    }
+    if ('currentRecordId' in c) {
+      if (!next.foundIds.includes(c.currentRecordId as number)) throw notFound('That record is not in this view');
+      next.currentRecordId = c.currentRecordId as number;
+    }
+    const index = next.currentRecordId === null ? 0 : next.foundIds.indexOf(next.currentRecordId);
+    return this.pending(this.page(env, next, Math.floor(index / next.pageSize) * next.pageSize), () => this.store.commitRevision(next));
+  }
+
+  readRecords(ctx: ReadRequestContext, viewId: string, cursor: string | undefined) {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const offset = this.store.readCursor(view, 'records', cursor);
+    const m = model(ctx, access, view.layoutId);
+    return this.page(envFor(ctx, access, m), view, offset);
+  }
+
+  readPortal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor: string | undefined) {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    if (!view.foundIds.includes(recordId)) throw notFound('That record is not in this view');
+    const m = model(ctx, access, view.layoutId);
+    const chain = findChain(m.objects, objectId);
+    const obj = chain?.at(-1);
+    const portal: PortalDescriptor | undefined = obj?.portal;
+    if (!obj || !portal) throw notFound('No such portal on this layout');
+    if (portal.capability.status === 'denied') throw denied('This portal is not available to this account');
+    if (portal.capability.status !== 'supported') throw unsupported('portal', `portal ${objectId}: ${portal.capability.reason}`);
+    const offset = this.store.readCursor(view, 'portal', cursor, { rid: recordId, oid: objectId });
+    const env = envFor(ctx, access, m);
+    bindView(env, view);
+    const parent = env.resolver.record(m.tableId!, recordId, ctx.cancellation)!;
+    // Hidden portals send no rows.
+    const formulas = ctx.snapshot.presentation(ctx.cancellation).design(m.layoutId, ctx.cancellation)?.formulas;
+    // Effective visibility in the parent-record context: the portal and every ancestor (group, panel, ...) use the
+    // record renderer's inherited-hide rule; unknown conditions suppress (CP2-4). Evaluated before any traversal.
+    if (chain!.some((o) => isHidden(env, o, m.occurrenceId!, parent, formulas?.get(o.id)?.hide) === true)) {
+      return { viewId: view.id, revision: view.revision, parentRecordId: recordId, objectId, hidden: true, total: null, offset: 0, rows: [] };
+    }
+    authorizeReach(env, m.occurrenceId!, portal.occurrenceId);
+    const canViewPortal = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    const portalTable = env.resolver.tableOf(portal.occurrenceId);
+    let rows = env.resolver.related(m.occurrenceId!, parent, portal.occurrenceId, ctx.cancellation, env.budget, portal.path).filter((r) => !canViewPortal || canViewPortal(portalTable, r));
+    if (portal.sort?.length) {
+      for (const s of portal.sort) checkQueryField({ ...env, model: { ...m, occurrenceId: portal.occurrenceId } }, s.occurrenceId, s.fieldId, 'sort');
+      const keys: SortKey[] = portal.sort.map((s) => ({ occurrenceId: s.occurrenceId, fieldId: s.fieldId, direction: s.descending ? 'descending' : 'ascending' }));
+      const penv = { ...env, model: { ...m, occurrenceId: portal.occurrenceId } };
+      rows = sortRecords(rows, keys, (r, k) => { const rv = reachValues(penv, r, k.occurrenceId, k.fieldId); return { table: rv.table, value: rv.values[0]?.[0] ?? { t: 'null' } }; }, ctx.cancellation);
+    }
+    const slice = rows.slice(offset, offset + view.pageSize);
+    const out = slice.map((r) => recordOut(env, obj.children ?? [], portal.occurrenceId, r));
+    const next = offset + view.pageSize < rows.length ? this.store.cursor(view, 'portal', offset + view.pageSize, { rid: recordId, oid: objectId }) : undefined;
+    return {
+      viewId: view.id, revision: view.revision, parentRecordId: recordId, objectId, occurrenceId: portal.occurrenceId,
+      total: rows.length, offset, pageSize: view.pageSize, rows: out, ...(next ? { nextCursor: next } : {}),
+    };
+  }
+
+  readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined) {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const m = model(ctx, access, view.layoutId);
+    if (!m.valueListIds.includes(listId)) throw notFound('This value list is not used on the view\'s layout');
+    const list = valueListFor(ctx.snapshot, access, listId, ctx.cancellation);
+    if (!list) throw notFound('No such value list');
+    if (list.capability.status === 'denied') throw denied('This value list is not available to this account');
+    if (list.capability.status !== 'supported') throw unsupported('value-list', `value list ${listId}: ${list.capability.reason}`);
+    const env = envFor(ctx, access, m);
+    if (list.field) authorizeReach(env, list.field.occurrenceId, list.field.occurrenceId);
+    const canViewList = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    const all = entries(env.resolver, list, ctx.cancellation, canViewList);
+    const offset = this.store.readCursor(view, 'value-list', cursor, { l: listId });
+    const next = offset + view.pageSize < all.length ? this.store.cursor(view, 'value-list', offset + view.pageSize, { l: listId }) : undefined;
+    return {
+      viewId: view.id, revision: view.revision, listId, name: list.name, source: list.source,
+      ...(list.field ? { showSecondOnly: list.field.showSecondOnly, sortBy: list.field.sortBy } : {}),
+      total: all.length, offset, entries: all.slice(offset, offset + view.pageSize), ...(next ? { nextCursor: next } : {}),
+    };
+  }
+
+  // Design inspection lives in src/read/inspect.ts (inspectDefinition), called by the adapter after admission.
+
+  discardScope(scope: string): void {
+    this.store.discardScope(scope);
+  }
+}
+
+export function createReadService(host: Host): ReadService {
+  return new ReadService(host);
+}

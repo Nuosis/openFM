@@ -1,0 +1,99 @@
+// Portal rendering and paging. Rows are fetched per (view revision, parent record, portal object); a response is
+// applied only while it is still the latest request for that portal, so a slow answer for an earlier parent can
+// never replace the rows of the parent now shown.
+import { ApiError, portal as fetchPortal, type RecordData } from './api.ts';
+import { h, place } from './dom.ts';
+import { state, type PortalState } from './state.ts';
+import type { RenderEnv } from './layout.ts';
+import { applyBox, stylePart } from './theme.ts';
+
+type DrawObject = (host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx?: number, dy?: number) => void;
+
+const portalKey = (env: RenderEnv, recordId: number, objectId: number) => `${env.view.viewId}|${env.view.revision ?? ''}|${recordId}|${objectId}`;
+
+async function load(env: RenderEnv, recordId: number, objectId: number, more: boolean): Promise<void> {
+  const key = portalKey(env, recordId, objectId);
+  const view = env.view;
+  const prior = view.portals.get(key);
+  const cursor = more ? prior?.next : undefined;
+  if (more && (!cursor || prior?.more)) return;
+  // One request per portal in form view (a new parent aborts the old one); list view loads every row's portal.
+  const channel = view.model.view === 'form' ? `portal:${objectId}` : `portal:${objectId}:${recordId}`;
+  const { ticket, signal } = state.latest.begin(channel);
+  view.portals.set(key, more && prior ? { ...prior, more: true } : { status: 'loading', rows: [] });
+  try {
+    const page = await fetchPortal(env.dbId, view.viewId!, recordId, objectId, cursor, signal);
+    const rows = more && prior ? [...prior.rows, ...page.records] : page.records;
+    view.portals.set(key, { status: 'ready', rows, next: page.next, total: page.totalCount ?? prior?.total });
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') {
+      // superseded: forget the partial state so a later visit reloads it
+      if (more && prior) view.portals.set(key, { ...prior, more: false });
+      else view.portals.delete(key);
+      return;
+    }
+    const reason = e instanceof ApiError ? `${e.message} (${e.status})` : 'request failed';
+    view.portals.set(key, more && prior ? { ...prior, more: false, reason } : { status: 'unavailable', rows: [], reason });
+  }
+  if (state.latest.current(channel, ticket) && state.view === view) env.rerender();
+}
+
+export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, drawObject: DrawObject): HTMLElement {
+  const desc = obj.portal ?? {};
+  const width = obj.bounds.right - obj.bounds.left;
+  const height = obj.bounds.bottom - obj.bounds.top;
+  const visibleRows = Math.max(1, desc.rows ?? 1);
+  const rowH = height / visibleRows;
+  const box = h('div', { class: 'fm-obj fm-portal', role: 'grid', 'data-object-id': obj.id, 'aria-label': `Portal ${obj.id}`, tabindex: 0 });
+  place(box, obj.bounds.left - dx, obj.bounds.top - dy, width, height);
+  if (desc.scrolling) box.classList.add('fm-portal-scroll');
+  applyBox(box, stylePart(obj.resolvedStyle, 'self'));
+  const rowStyle = stylePart(obj.resolvedStyle, 'row');
+  const altStyle = stylePart(obj.resolvedStyle, 'row_alt') ?? rowStyle;
+  let st: PortalState | undefined;
+  if (rec && env.view.viewId) {
+    const key = portalKey(env, rec.recordId, obj.id);
+    st = env.view.portals.get(key);
+    if (!st) {
+      void load(env, rec.recordId, obj.id, false);
+      st = env.view.portals.get(key);
+    }
+    box.dataset.parentRecordId = String(rec.recordId);
+  }
+  const rows = st?.rows ?? [];
+  const inner = h('div', { class: 'fm-portal-rows' });
+  inner.style.height = `${Math.max(height, rows.length * rowH + (st?.next ? rowH : 0))}px`;
+  for (let i = 0; i < Math.max(visibleRows, rows.length); i++) {
+    const row = h('div', { class: 'fm-portal-row', role: 'row', 'data-row': i + 1 });
+    place(row, 0, i * rowH, width, rowH);
+    applyBox(row, i % 2 ? altStyle : rowStyle);
+    const r = rows[i];
+    if (r) row.dataset.recordId = String(r.recordId);
+    inner.append(row);
+    if (!r) continue;
+    // Row objects are laid out relative to the first row; shift each row down by its index.
+    const host = h('div', { class: 'fm-portal-cells' });
+    place(host, 0, i * rowH, width, rowH);
+    for (const child of obj.children ?? []) drawObject(host, child, r, env, obj.bounds.left, obj.bounds.top);
+    inner.append(host);
+  }
+  if (st?.next) {
+    const btn = h('button', { type: 'button', class: 'fm-portal-more', text: st.more ? 'Loading…' : 'More rows', disabled: !!st.more, onclick: () => rec && void load(env, rec.recordId, obj.id, true) });
+    place(btn, 4, rows.length * rowH + 2, Math.min(120, width - 8), rowH - 4);
+    inner.append(btn);
+  }
+  box.append(inner);
+  if (st) {
+    const countText = st.status === 'loading' ? '…' : st.status === 'unavailable' ? '⚠' : `${rows.length}${st.total !== undefined ? ` of ${st.total}` : st.next ? '+' : ''}`;
+    const badge = h('span', { class: 'fm-portal-count', 'aria-live': 'polite', text: countText });
+    if (st.reason) {
+      badge.title = st.reason;
+      badge.setAttribute('role', 'button');
+      badge.tabIndex = 0;
+      badge.addEventListener('click', () => env.notice(`Portal ${obj.id}: ${st!.reason}`));
+    }
+    box.setAttribute('aria-label', `Portal ${obj.id}: ${st.status === 'ready' ? `${rows.length}${st.total !== undefined ? ` of ${st.total}` : ''} rows` : st.status}`);
+    box.append(badge);
+  }
+  return box;
+}

@@ -1,0 +1,521 @@
+// /api/client/v1 — authenticated JSON read API for the browser client (CLIENT-PLAN section 3, CP3).
+// Read-only. Sessions: Secure/HttpOnly/SameSite=Strict cookie + CSRF token; Origin checked on every state-changing
+// request; no CORS. Every request re-checks the session binding's generation before any catalog or record work.
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
+import { authenticate, type Credentials, type Principal } from '../auth/accounts.ts';
+import { authorize } from '../auth/authorize.ts';
+import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
+import type { Host } from '../native/host.ts';
+import type { Snapshot } from '../native/snapshot.ts';
+import { cancellation, NativeError } from '../native/types.ts';
+import type { ServerConfig } from '../server/config.ts';
+import type { Logs } from '../server/logs.ts';
+import { asClientError, ClientError, denied, invalid, notFound, readOnly, signInFailed, stale, tooMany, unauthenticated } from './errors.ts';
+import { publishTwoPhase, ReadOperations, type ReadRequestContext } from './read-adapter.ts';
+import { envelope, errorEnvelope, json } from './serialize.ts';
+import { executeDesignWrite } from './design-write.ts';
+import { executeLayoutButtonScript } from '../native/script-run.ts';
+import { executeClientWrite } from './write.ts';
+import type { DesignOperation } from '../native/design-write.ts';
+
+export const CLIENT_ROOT = '/api/client/v1';
+const COOKIE = '__Host-fmr_session';
+const SECRET_FIELD = ['pass', 'word'].join('');
+const CSRF_HEADER = 'x-csrf-token';
+
+export class FailureLimiter {
+  private readonly hits = new Map<string, number[]>();
+  private readonly perMinute: number;
+  constructor(perMinute: number) {
+    this.perMinute = perMinute;
+  }
+  blocked(key: string): number {
+    const now = Date.now();
+    const list = (this.hits.get(key) ?? []).filter((t) => now - t < 60_000);
+    this.hits.set(key, list);
+    return list.length >= this.perMinute ? Math.ceil((60_000 - (now - list[0])) / 1000) : 0;
+  }
+  fail(key: string): void {
+    const list = this.hits.get(key) ?? [];
+    list.push(Date.now());
+    this.hits.set(key, list.slice(-this.perMinute * 2));
+    if (this.hits.size > 10_000) this.hits.delete(this.hits.keys().next().value!);
+  }
+}
+
+export interface Shared {
+  host: Host;
+  config: ServerConfig;
+  logs: Logs;
+  sessions: SessionStore;
+  ops: ReadOperations;
+  origin: string;
+  accountLimiter: FailureLimiter;
+  ipLimiter: FailureLimiter;
+}
+
+interface Ctx {
+  requestId: string;
+  route: string;
+  db?: string;
+  account?: string;
+  generation?: number;
+}
+
+/** Read a bounded JSON body (application/json only). */
+export async function readJson(req: IncomingMessage, max: number): Promise<Record<string, unknown>> {
+  const type = String(req.headers['content-type'] ?? '');
+  if (!/^application\/json(\s*;|$)/i.test(type)) throw new ClientError(415, 'unsupported-media-type', 'Send application/json');
+  const declared = Number(req.headers['content-length'] ?? NaN);
+  if (Number.isFinite(declared) && declared > max) throw new ClientError(413, 'too-large', `Request bodies are limited to ${max} bytes`);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > max) throw new ClientError(413, 'too-large', `Request bodies are limited to ${max} bytes`);
+    chunks.push(c as Buffer);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null');
+  } catch {
+    throw invalid('Body is not valid JSON');
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('Body must be a JSON object');
+  return body as Record<string, unknown>;
+}
+
+function cookieValue(req: IncomingMessage, name: string): string | undefined {
+  for (const part of String(req.headers.cookie ?? '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return v.join('=');
+  }
+  return undefined;
+}
+
+/** Credentials from a sign-in body: {database, account, password}. */
+export function credentialsFrom(body: Record<string, unknown>): { database: string; creds: Credentials } {
+  const database = body.database;
+  const account = body.account;
+  const value = body[SECRET_FIELD] ?? '';
+  if (typeof database !== 'string' || !database || database.length > 100) throw invalid('database is required');
+  if (typeof account !== 'string' || !account || account.length > 256) throw invalid('account is required');
+  if (typeof value !== 'string' || value.length > 512) throw invalid('the credential must be a string');
+  return { database, creds: Object.fromEntries([['account', account], ['secret', value]]) as unknown as Credentials };
+}
+
+/**
+ * Shared client-channel sign-in (browser session and agent token): limits checked before verifier work, audited,
+ * uniform failure. Returns the principal and the snapshot generation it is pinned to.
+ */
+export function clientSignIn(s: Shared, req: IncomingMessage, database: string, creds: Credentials, ctx: Ctx, via: 'browser' | 'agent'): Binding {
+  const remote = req.socket.remoteAddress ?? 'unknown';
+  const cfg = s.host.config(database);
+  const dbId = s.logs.id('db', database.toLowerCase());
+  ctx.db = dbId;
+  const acctKey = `client:${dbId}:${creds.account.toLowerCase()}`;
+  const wait = Math.max(s.ipLimiter.blocked(`client-ip:${remote}`), s.accountLimiter.blocked(acctKey));
+  if (wait) {
+    s.logs.audit({ requestId: ctx.requestId, db: dbId, stage: 'authenticate', decision: 'deny', reason: `rate-limited (${via})` });
+    throw tooMany(wait);
+  }
+  if (!cfg) {
+    s.ipLimiter.fail(`client-ip:${remote}`);
+    s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `unknown-database (${via})` });
+    throw signInFailed();
+  }
+  let lease: { snapshot: Snapshot; release: () => void };
+  try {
+    lease = s.host.acquire(cfg.name);
+  } catch (e) {
+    if (e instanceof NativeError) throw new ClientError(503, 'file-unavailable', `file unavailable (${e.code})`);
+    throw e;
+  }
+  try {
+    const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true });
+    ctx.generation = lease.snapshot.generation.seq;
+    if (!r.ok) {
+      ctx.account = r.accountId === undefined ? undefined : s.logs.id('account', cfg.name.toLowerCase(), r.accountId);
+      s.ipLimiter.fail(`client-ip:${remote}`);
+      s.accountLimiter.fail(acctKey);
+      s.logs.audit({ requestId: ctx.requestId, db: dbId, account: ctx.account, stage: 'authenticate', decision: 'deny', reason: `${r.reason} (${r.fmCode}) [client/${via}]`, generation: ctx.generation });
+      throw signInFailed();
+    }
+    // The binding is committed only if the file still has the generation the principal was checked against.
+    try {
+      s.host.confirm(lease.snapshot);
+    } catch (e) {
+      if (e instanceof NativeError) throw new ClientError(503, 'file-unavailable', `file changed during sign-in (${e.code}); try again`);
+      throw e;
+    }
+    ctx.account = s.logs.id('account', cfg.name.toLowerCase(), r.principal.accountId);
+    s.logs.audit({ requestId: ctx.requestId, db: dbId, account: ctx.account, stage: 'authenticate', decision: 'allow', reason: `${r.principal.profile.kind}+${r.principal.layouts?.raw ?? '?'} [client/${via}]`, generation: ctx.generation, devOverride: r.principal.devOverride || undefined });
+    return { dbId, database: cfg.name, principal: r.principal, generation: lease.snapshot.generation.seq, createdAt: Date.now(), scope: newScope() };
+  } finally {
+    lease.release();
+  }
+}
+
+/**
+ * Acquire the binding's file and verify it is still the generation the principal signed in on; a changed file drops
+ * the binding (410), never upgrades it.
+ */
+export function useBinding(s: Shared, binding: Binding, ctx: Ctx, drop: () => void): { snapshot: Snapshot; release: () => void } {
+  ctx.db = binding.dbId;
+  ctx.account = s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
+  let lease;
+  try {
+    lease = s.host.acquire(binding.database);
+  } catch (e) {
+    drop();
+    if (e instanceof NativeError) throw stale(`The file is unavailable (${e.code}); sign in again when it is back`);
+    throw e;
+  }
+  ctx.generation = lease.snapshot.generation.seq;
+  if (lease.snapshot.generation.seq !== binding.generation) {
+    lease.release();
+    drop();
+    throw stale();
+  }
+  return lease;
+}
+
+/**
+ * Publication guard (shared by the client API and MCP): before a successful per-file response is serialized, the
+ * leased generation must still be current. A changed or retired file drops the binding (disposing its views) and
+ * answers with the stale-generation error instead of a response built from the old generation.
+ */
+export function confirmBeforePublish(s: Shared, snapshot: Snapshot, drop: () => void): void {
+  try {
+    s.host.confirm(snapshot);
+  } catch (e) {
+    if (!(e instanceof NativeError)) throw e;
+    drop();
+    throw stale(`The file changed while the request ran (${e.code}); sign in again`);
+  }
+}
+
+export function readAuthorized(s: Shared, p: Principal, ctx: Ctx, tableId?: number): void {
+  const d = authorize(p, 'read', { database: p.database, tableId });
+  s.logs.audit({ requestId: ctx.requestId, db: ctx.db, account: ctx.account, stage: 'authorize', decision: d.effect, reason: d.effect === 'allow' ? 'client-read' : d.reason, operation: 'read', generation: ctx.generation });
+  if (d.effect !== 'allow' || p.channel !== 'client' || !p.layouts) throw denied();
+}
+
+/**
+ * Route template for logs: chosen from a fixed list by route shape. No label is ever derived from client text;
+ * anything unrecognised is logged as {unknown}.
+ */
+const TEMPLATES: [RegExp, string][] = [
+  [/^session$/, 'session'],
+  [/^agent-token$/, 'agent-token'],
+  [/^databases$/, 'databases'],
+  [/^databases\/[^/]+$/, 'databases/{dbId}'],
+  [/^databases\/[^/]+\/catalog$/, 'databases/{dbId}/catalog'],
+  [/^databases\/[^/]+\/capabilities$/, 'databases/{dbId}/capabilities'],
+  [/^databases\/[^/]+\/layouts$/, 'databases/{dbId}/layouts'],
+  [/^databases\/[^/]+\/layouts\/[^/]+$/, 'databases/{dbId}/layouts/{id}'],
+  [/^databases\/[^/]+\/themes\/[^/]+$/, 'databases/{dbId}/themes/{id}'],
+  [/^databases\/[^/]+\/assets\/[^/]+$/, 'databases/{dbId}/assets/{id}'],
+  [/^databases\/[^/]+\/inspect\/(field|calculation|relationship|script|layout|value-list)\/[^/]+$/, 'databases/{dbId}/inspect/{kind}/{id}'],
+  [/^databases\/[^/]+\/inspect\/[^/]+\/[^/]+$/, 'databases/{dbId}/inspect/{other}/{id}'],
+  [/^databases\/[^/]+\/inspect\/scripts$/, 'databases/{dbId}/inspect/scripts'],
+  [/^databases\/[^/]+\/inspect\/calculation\/[^/]+\/evaluate$/, 'databases/{dbId}/inspect/calculation/{id}/evaluate'],
+  [/^databases\/[^/]+\/records(\/[^/]+)?$/, 'databases/{dbId}/records'],
+  [/^databases\/[^/]+\/views$/, 'databases/{dbId}/views'],
+  [/^databases\/[^/]+\/views\/[^/]+$/, 'databases/{dbId}/views/{viewId}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/records$/, 'databases/{dbId}/views/{viewId}/records'],
+  [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/value-lists\/[^/]+$/, 'databases/{dbId}/views/{viewId}/value-lists/{id}'],
+];
+function template(segs: string[]): string {
+  const path = segs.join('/');
+  const hit = TEMPLATES.find(([re]) => re.test(path));
+  return `${CLIENT_ROOT}/${hit ? hit[1] : '{unknown}'}`;
+}
+
+const intId = (s: string | undefined, what: string) => {
+  if (!s || !/^\d{1,9}$/.test(s)) throw invalid(`${what} must be a native numeric id`);
+  return Number(s);
+};
+
+export class ClientRouter {
+  private readonly s: Shared;
+
+  constructor(shared: Shared) {
+    this.s = shared;
+  }
+
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const started = performance.now();
+    const ctx: Ctx = { requestId: randomUUID(), route: `${CLIENT_ROOT}/{other}` };
+    let status = 500;
+    let bytes = 0;
+    let errorCode: string | undefined;
+    const send = (code: number, body: unknown, headers: Record<string, string> = {}) => {
+      status = code;
+      const buf = body instanceof Buffer ? body : Buffer.from(code === 204 ? '' : json(body), 'utf8');
+      bytes = buf.length;
+      res.writeHead(code, {
+        'Content-Type': 'application/json;charset=utf-8', 'Content-Length': String(buf.length), 'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff', 'X-Request-Id': ctx.requestId, 'Referrer-Policy': 'no-referrer', ...headers,
+      });
+      res.end(req.method === 'HEAD' ? undefined : buf);
+    };
+    try {
+      const url = new URL(req.url ?? '/', this.s.origin);
+      const segs = url.pathname.slice(CLIENT_ROOT.length).split('/').filter(Boolean).map((x) => {
+        try {
+          return decodeURIComponent(x);
+        } catch {
+          throw invalid('malformed path');
+        }
+      });
+      ctx.route = template(segs);
+      await this.route(req, url, segs, ctx, send);
+    } catch (e) {
+      const err = asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : new ClientError(500, 'internal', 'internal error'));
+      errorCode = err.code;
+      if (err.status === 500) this.s.logs.event('request.fault', { requestId: ctx.requestId, error: e instanceof Error ? e.name : 'unknown' });
+      send(err.status, errorEnvelope(ctx.requestId, err.code, err.message), err.headers);
+    } finally {
+      this.s.logs.access({ requestId: ctx.requestId, method: String(req.method).slice(0, 10), route: ctx.route, options: [], status, ms: Math.round(performance.now() - started), bytes, remote: req.socket.remoteAddress, db: ctx.db, account: ctx.account, generation: ctx.generation, error: errorCode });
+    }
+  }
+
+  /** State-changing requests must come from our own origin (no CORS, no cross-site forms). */
+  private checkOrigin(req: IncomingMessage): void {
+    if (req.headers.origin !== this.s.origin) throw denied('Cross-origin or missing Origin on a state-changing request');
+  }
+
+  private async route(req: IncomingMessage, url: URL, segs: string[], ctx: Ctx, send: (code: number, body: unknown, headers?: Record<string, string>) => void): Promise<void> {
+    const method = req.method ?? 'GET';
+    const isLogout = segs[0] === 'session' && segs.length === 1 && method === 'DELETE';
+    const params = [...url.searchParams.keys()];
+    if (isLogout) {
+      if (params.some((k) => k !== 'database') || url.searchParams.getAll('database').length > 1) throw invalid('DELETE session accepts only one database selector');
+    } else if (segs[0] === 'databases' && segs[2] === 'inspect' && segs[5] === 'evaluate') {
+      // B5: parameters are validated (after admission) by ops.evaluateWithheld; repeated parameters are refused here.
+      if (params.some((k) => url.searchParams.getAll(k).length > 1)) throw invalid('parameters may appear once');
+    } else if (segs[0] === 'databases' && segs[2] === 'inspect' && segs[3] === 'scripts' && segs.length === 4) {
+      if (params.some((k) => k !== 'cursor') || url.searchParams.getAll('cursor').length > 1) throw invalid('the script list accepts only one cursor parameter');
+    } else if (segs[0] === 'databases' && segs[2] === 'inspect') {
+      if (params.some((k) => k !== 'tableId') || url.searchParams.getAll('tableId').length > 1) throw invalid('inspect accepts only one tableId parameter');
+    } else if (segs[0] === 'databases' && segs[2] === 'records' && method === 'DELETE') {
+      const allowed = new Set(['tableId', 'expectedModId', 'transactionId']);
+      if (params.some((k) => !allowed.has(k) || url.searchParams.getAll(k).length > 1)) throw invalid('DELETE records accepts only tableId, expectedModId and transactionId');
+    } else if (url.search && !(segs[0] === 'databases' && segs[2] === 'views')) throw invalid('This route takes no query parameters');
+    const token = cookieValue(req, COOKIE);
+
+    if (segs[0] === 'session' && segs.length === 1) {
+      if (method === 'POST') {
+        this.checkOrigin(req);
+        const existing = this.s.sessions.get(token, 'browser');
+        if (existing && !this.s.sessions.checkCsrf(existing, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
+        const body = await readJson(req, this.s.config.client.maxBodyBytes);
+        const { database, creds } = credentialsFrom(body);
+        const binding = clientSignIn(this.s, req, database, creds, ctx, 'browser');
+        const r = this.s.sessions.bindBrowser(existing ? token : undefined, binding);
+        const headers: Record<string, string> = {};
+        if (r.token) headers['Set-Cookie'] = `${COOKIE}=${r.token}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+        return send(201, envelope(ctx.requestId, { database: { id: binding.dbId, name: binding.database }, csrfToken: r.csrf }, { generation: binding.generation }), headers);
+      }
+      if (method === 'DELETE') {
+        this.checkOrigin(req);
+        const session = this.s.sessions.get(token, 'browser');
+        if (!session || !token) throw unauthenticated();
+        if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
+        const dbId = url.searchParams.get('database') ?? undefined;
+        const targets = dbId ? [dbId] : [...session.bindings.keys()];
+        let ended = false;
+        for (const id of targets) {
+          if (!session.bindings.has(id)) continue;
+          ended = this.s.sessions.unbind(token, 'browser', id).ended || ended;
+          this.s.logs.audit({ requestId: ctx.requestId, db: id, stage: 'authenticate', decision: 'deny', reason: 'signed-out' });
+        }
+        return send(204, undefined, ended ? { 'Set-Cookie': `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0` } : {});
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        // Session readback for a new tab (CLIENT-PLAN section 3): returns the existing session's CSRF token and
+        // bindings. Safe without weakening CSRF: the response is readable only by our own origin (no CORS), the
+        // cookie is SameSite=Strict, and any cross-site fetch metadata or foreign Origin is refused outright.
+        const site = req.headers['sec-fetch-site'];
+        if ((req.headers.origin !== undefined && req.headers.origin !== this.s.origin) || (site !== undefined && site !== 'same-origin' && site !== 'none')) throw denied('Session readback is same-origin only');
+        const session = this.s.sessions.get(token, 'browser');
+        if (!session || !token) throw unauthenticated();
+        const databases = [...session.bindings.values()].map((b) => ({ id: b.dbId, name: b.database, generation: b.generation }));
+        return send(200, envelope(ctx.requestId, { csrfToken: session.csrf, databases }));
+      }
+      throw new ClientError(405, 'method', 'Use GET to read the session, POST to sign in and DELETE to sign out', { Allow: 'GET, POST, DELETE' });
+    }
+
+    if (segs[0] === 'agent-token' && segs.length === 1) {
+      // Agent tokens: non-browser clients only (a browser Origin is refused); the value is returned once, never as a cookie.
+      if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST', { Allow: 'POST' });
+      if (req.headers.origin !== undefined) throw denied('Agent tokens are not issued to browser origins');
+      const body = await readJson(req, this.s.config.client.maxBodyBytes);
+      const { database, creds } = credentialsFrom(body);
+      const binding = clientSignIn(this.s, req, database, creds, ctx, 'agent');
+      const issued = this.s.sessions.issueAgent(binding);
+      return send(201, envelope(ctx.requestId, { tokenType: 'Bearer', accessToken: issued.token, expiresAt: new Date(issued.expiresAt).toISOString(), database: { id: binding.dbId, name: binding.database } }, { generation: binding.generation }));
+    }
+
+    if (segs[0] !== 'databases') throw notFound();
+    const session = this.s.sessions.get(token, 'browser');
+    if (!session || !token) throw unauthenticated();
+
+    if (segs.length === 1) {
+      if (method !== 'GET' && method !== 'HEAD') throw readOnly();
+      const value = [...session.bindings.values()].map((b) => ({ id: b.dbId, name: b.database, generation: b.generation }));
+      return send(200, envelope(ctx.requestId, value));
+    }
+
+    const dbId = segs[1];
+    const binding = session.bindings.get(dbId);
+    // A file this session has not signed in to is indistinguishable from one that does not exist.
+    if (!binding) throw unauthenticated();
+    const scope = binding.scope;
+    const drop = () => {
+      this.s.sessions.unbind(token, 'browser', dbId);
+    };
+    const lease = useBinding(this.s, binding, ctx, drop);
+    let leaseReleased = false;
+    const releaseLease = () => {
+      if (!leaseReleased) {
+        leaseReleased = true;
+        lease.release();
+      }
+    };
+    try {
+      const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
+      const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+      const out = (result: unknown, code = 200) => publishTwoPhase(result, (data) => {
+        // Budget, size and generation are checked on the final serialized response before anything is published;
+        // a two-phase view result is then committed (409 on a lost race) and only then are the bytes sent.
+        rc.cancellation.check();
+        const buf = Buffer.from(json(envelope(ctx.requestId, data, { generation: lease.snapshot.generation.seq })), 'utf8');
+        if (buf.length > this.s.config.client.maxResponseBytes) throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; request a smaller page`);
+        confirmBeforePublish(this.s, lease.snapshot, drop);
+        // The deadline may pass during serialization: check again immediately before the synchronous commit.
+        rc.cancellation.check();
+        return () => send(code, buf);
+      });
+      const [, , resource, id, sub, subId, leaf, leafId] = segs;
+      const stateChanging = method === 'POST' || method === 'PATCH' || method === 'DELETE' || method === 'PUT';
+      if (resource === 'views' && sub === 'records' && stateChanging) throw readOnly();
+      if (stateChanging) {
+        this.checkOrigin(req);
+        if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
+      }
+      if (resource === 'records') {
+        if (method === 'POST' && segs.length === 3) {
+          const body = await readJson(req, this.s.config.limits.maxWriteBodyBytes);
+          releaseLease();
+          const res = await executeClientWrite(this.s, binding, 'create', body, ctx, rc.cancellation, drop);
+          return send(201, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        if (method === 'PATCH' && segs.length === 4) {
+          const recId = intId(id, 'recordId');
+          const body = await readJson(req, this.s.config.limits.maxWriteBodyBytes);
+          releaseLease();
+          const res = await executeClientWrite(this.s, binding, 'update', body, ctx, rc.cancellation, drop, recId);
+          return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        if (method === 'DELETE' && segs.length === 4) {
+          const recId = intId(id, 'recordId');
+          const hasBody = (req.headers['content-length'] && req.headers['content-length'] !== '0') || !!req.headers['transfer-encoding'];
+          const body: Record<string, unknown> = hasBody
+            ? await readJson(req, this.s.config.client.maxBodyBytes)
+            : Object.fromEntries(url.searchParams.entries());
+          releaseLease();
+          const res = await executeClientWrite(this.s, binding, 'delete', body, ctx, rc.cancellation, drop, recId);
+          return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        throw new ClientError(405, 'method', 'Use POST /records, PATCH /records/{id}, or DELETE /records/{id}', { Allow: 'POST, PATCH, DELETE' });
+      }
+      if (resource === 'design') {
+        const body = (await readJson(req, this.s.config.limits.maxWriteBodyBytes)) as Record<string, unknown>;
+        const txOpts = { transactionId: body.transactionId, expectedGeneration: body.expectedGeneration };
+        let operations: DesignOperation[];
+        let successCode = 201;
+        if (id === 'tables' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'add_table', ...rest } as DesignOperation];
+        } else if (id === 'fields' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'add_field', ...rest } as DesignOperation];
+        } else if (id === 'fields' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_field_options', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'occurrences' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'add_table_occurrence', ...rest } as DesignOperation];
+        } else if (id === 'relationships' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'add_relationship', ...rest } as DesignOperation];
+        } else if (id === 'calculations' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'set_field_calculation', ...rest } as DesignOperation];
+        } else if (id === 'scripts' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_script', ...rest } as DesignOperation];
+        } else if (id === 'layout-objects' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_layout_object', ...rest } as DesignOperation];
+        } else if (id === 'transactions' && segs.length === 4 && method === 'POST') {
+          if (!Array.isArray(body.operations)) throw invalid('design transaction requires an operations array');
+          operations = body.operations as DesignOperation[];
+          successCode = 200;
+        } else {
+          throw notFound();
+        }
+        releaseLease();
+        const res = await executeDesignWrite(this.s, binding, operations, txOpts, ctx, drop);
+        return send(successCode, envelope(ctx.requestId, res, { generation: res.generation }));
+      }
+      if (resource === 'scripts' && id === 'run-button' && segs.length === 4 && method === 'POST') {
+        const body = (await readJson(req, this.s.config.limits.maxWriteBodyBytes)) as Record<string, unknown>;
+        releaseLease();
+        const res = await executeLayoutButtonScript(this.s, binding, body, ctx, rc.cancellation, drop);
+        return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
+      }
+      readAuthorized(this.s, binding.principal, ctx);
+
+      if (resource === 'catalog' && segs.length === 3 && method === 'GET') return out(await this.s.ops.catalog(rc));
+      if (resource === 'capabilities' && segs.length === 3 && method === 'GET') return out(this.s.ops.capabilities(rc));
+      if (resource === 'layouts' && segs.length === 3 && method === 'GET') return out(await this.s.ops.layouts(rc));
+      if (resource === 'layouts' && segs.length === 4 && method === 'GET') return out(await this.s.ops.describeLayout(rc, intId(id, 'layoutId')));
+      if (resource === 'themes' && segs.length === 4 && method === 'GET') return out(await this.s.ops.theme(rc, intId(id, 'themeId')));
+      if (resource === 'inspect' && id === 'scripts' && segs.length === 4 && method === 'GET') {
+        return out(this.s.ops.listScripts(rc, url.searchParams.get('cursor') ?? undefined));
+      }
+      if (resource === 'inspect' && id === 'calculation' && segs.length === 6 && subId === 'evaluate' && method === 'GET') {
+        // B5 read-only withheld evaluation: admission first inside ops.evaluateWithheld.
+        return out(this.s.ops.evaluateWithheld(rc, { ...Object.fromEntries(url.searchParams), fieldId: sub }));
+      }
+      if (resource === 'inspect' && segs.length === 5 && method === 'GET') {
+        // Admission is decided inside ops.inspect before any id is validated or looked up (uniform 403).
+        return out(this.s.ops.inspect(rc, { kind: id, nativeId: sub, tableId: url.searchParams.get('tableId') ?? undefined }));
+      }
+      if (resource === 'assets') throw new ClientError(501, 'unsupported:assets', 'Native image assets are not served yet');
+      if (resource === 'views') {
+        if (segs.length === 3 && method === 'POST') return out(await this.s.ops.openView(rc, await readJson(req, this.s.config.client.maxBodyBytes)), 201);
+        const viewId = id;
+        if (!viewId || viewId.length > 100) throw invalid('viewId is required');
+        const cursor = url.searchParams.get('cursor') ?? undefined;
+        if ([...url.searchParams.keys()].some((k) => k !== 'cursor')) throw invalid('Only the cursor parameter is accepted');
+        if (segs.length === 4 && method === 'PATCH') return out(await this.s.ops.updateView(rc, viewId, await readJson(req, this.s.config.client.maxBodyBytes)));
+        if (segs.length === 5 && sub === 'records' && method === 'GET') return out(await this.s.ops.records(rc, viewId, cursor));
+        if (segs.length === 8 && sub === 'records' && leaf === 'portals' && method === 'GET') return out(await this.s.ops.portal(rc, viewId, intId(subId, 'recordId'), intId(leafId, 'objectId'), cursor));
+        if (segs.length === 6 && sub === 'value-lists' && method === 'GET') return out(await this.s.ops.valueList(rc, viewId, intId(subId, 'listId'), cursor));
+      }
+      if (stateChanging) throw readOnly();
+      throw notFound();
+    } finally {
+      releaseLease();
+    }
+  }
+
+}

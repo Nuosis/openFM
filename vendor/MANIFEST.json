@@ -1,0 +1,506 @@
+{
+ "schema": "fm-rebuild/vendor-manifest/1",
+ "vendored_at": "2026-12-10 PDT",
+ "vendored_by": "Opus 5.5 worker fmr-P1P3",
+ "packages": {
+  "fmp12-reader": {
+   "origin": "https://github.com/sitotisai/tabularius (handoff copy <upstream-reader>/engine)",
+   "commit": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+   "licence": "MIT (engine/LICENSE, Copyright (c) 2026 Tabularius contributors), copied in full as vendor/fmp12-reader/LICENSE; engine NOTICE copied in full as vendor/fmp12-reader/NOTICE.",
+   "third_party_in_closure": [
+    {
+     "what": "opcode table in chunks.ts and SCSU decoder in scsu.ts",
+     "source": "FMP Tools (Evan Miller), https://github.com/evanmiller/fmptools",
+     "licence": "MIT; notice reproduced in NOTICE"
+    },
+    {
+     "what": "BaseElements function-index table in calc.ts (function ids FileMaker stores for BaseElements plug-in functions)",
+     "source": "BaseElements Plug-in (Goya), https://github.com/GoyaPtyLtd/BaseElements-Plugin commit 46a1dd5930519dd4ce8370d46c1a0f05120c841e",
+     "licence": "3-clause BSD form, terms in Source/BEPlugin.cpp (the repository has no separate licence file); reproduced verbatim in vendor/fmp12-reader/BASEELEMENTS-LICENSE.txt. Redistribution of this source must retain that notice."
+    },
+    {
+     "what": "Generate Response from Model parameter layout (script-params.ts) and GetTableDDL entry (calc.ts)",
+     "source": "agentic-fm (Matt Petrowsky)",
+     "licence": "Apache-2.0; checked against only, no code copied (per NOTICE)"
+    },
+    {
+     "what": "layout object flags in layouts.ts",
+     "source": "FileMaker XML snippet specifications (Andrew Kear)",
+     "licence": "CC BY 4.0; code written from the specification, no text copied (per NOTICE)"
+    }
+   ],
+   "files": [
+    {
+     "path": "vendor/fmp12-reader/src/calc.ts",
+     "original": "engine/packages/fmp12/src/calc.ts",
+     "original_sha256": "5b41a990a8ccefbe7aac74f6fdc2da17f6eb4db1b277e162078441299ad5b026",
+     "local_sha256": "5b41a990a8ccefbe7aac74f6fdc2da17f6eb4db1b277e162078441299ad5b026",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/calc.ts",
+      "git_blob": "6782fd4cce1f9dfc1554066c477b2efe2f0ceb79",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/calc.ts"
+     },
+     "local_git_blob": "6782fd4cce1f9dfc1554066c477b2efe2f0ceb79",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/chunks.ts",
+     "original": "engine/packages/fmp12/src/chunks.ts",
+     "original_sha256": "325255700a853d7b2644a5e4eefe0800aac0d85682e2074df1a524e02a719b19",
+     "local_sha256": "325255700a853d7b2644a5e4eefe0800aac0d85682e2074df1a524e02a719b19",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/chunks.ts",
+      "git_blob": "171f7f4b2e6ccd91e8a7fad213434a1b30bfb50e",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/chunks.ts"
+     },
+     "local_git_blob": "171f7f4b2e6ccd91e8a7fad213434a1b30bfb50e",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/containers.ts",
+     "original": "engine/packages/fmp12/src/containers.ts",
+     "original_sha256": "8137b7aee88e8ae685ed22b0d302794a6791b9bcdef240a9128742efa80507a6",
+     "local_sha256": "8137b7aee88e8ae685ed22b0d302794a6791b9bcdef240a9128742efa80507a6",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/containers.ts",
+      "git_blob": "7c1b143bdbd66fc34cd56e2baa572a2456586a60",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/containers.ts"
+     },
+     "local_git_blob": "7c1b143bdbd66fc34cd56e2baa572a2456586a60",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/file.ts",
+     "original": "engine/packages/fmp12/src/file.ts",
+     "original_sha256": "a3114153a1b976f263456e692920c72ebf78df7b1de26dfa50cbb1d0b75e4bec",
+     "local_sha256": "a3114153a1b976f263456e692920c72ebf78df7b1de26dfa50cbb1d0b75e4bec",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/file.ts",
+      "git_blob": "e8435d85282937cc91f56c5dad241ec5fcab4061",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/file.ts"
+     },
+     "local_git_blob": "e8435d85282937cc91f56c5dad241ec5fcab4061",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/index.ts",
+     "original": "engine/packages/fmp12/src/index.ts",
+     "original_sha256": "d5df6c2b60142c173796839e3c20ee7a79a410cdbb11950056ddf31c068c1465",
+     "local_sha256": "cb5c3a9860f946de3924d17d82f22ab486bbae9d82d043f3a3ab40a654b77ec3",
+     "modified": true,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/index.ts",
+      "git_blob": "065502d213157449e44a60a584f24882174422a9",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/index.ts"
+     },
+     "local_git_blob": "bf900cf5695e84bdc82cd594a899a9822b923c8d",
+     "local_changes": "fm-rebuild CR1 (2026-12-11): also exports decodeTextExact.",
+     "modification": "fm-rebuild CR1 (2026-12-11): also exports decodeTextExact."
+    },
+    {
+     "path": "vendor/fmp12-reader/src/layouts.ts",
+     "original": "engine/packages/fmp12/src/layouts.ts",
+     "original_sha256": "5401fd6959b458649c67f59d358fe808175c5e8d8f875108e72dba7d2fab0116",
+     "local_sha256": "5401fd6959b458649c67f59d358fe808175c5e8d8f875108e72dba7d2fab0116",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/layouts.ts",
+      "git_blob": "450412353d50240e92b949715208d9a5f8a21428",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/layouts.ts"
+     },
+     "local_git_blob": "450412353d50240e92b949715208d9a5f8a21428",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/menus.ts",
+     "original": "engine/packages/fmp12/src/menus.ts",
+     "original_sha256": "48f537f161a408af186f4b2417adb461ecaf91d80ea6c75d123eedad3a38bf5f",
+     "local_sha256": "48f537f161a408af186f4b2417adb461ecaf91d80ea6c75d123eedad3a38bf5f",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/menus.ts",
+      "git_blob": "a1964649a00b0a44430d0ba522336df7b10633f9",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/menus.ts"
+     },
+     "local_git_blob": "a1964649a00b0a44430d0ba522336df7b10633f9",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/proto.ts",
+     "original": "engine/packages/fmp12/src/proto.ts",
+     "original_sha256": "4af18782f36269f70cc4cff90aaa7772928ef712823fe9e90e902c8d9aaa94df",
+     "local_sha256": "4af18782f36269f70cc4cff90aaa7772928ef712823fe9e90e902c8d9aaa94df",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/proto.ts",
+      "git_blob": "4dae9d5f7f707d8fb9d6cc3644e0e9e5db5955a8",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/proto.ts"
+     },
+     "local_git_blob": "4dae9d5f7f707d8fb9d6cc3644e0e9e5db5955a8",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/records.ts",
+     "original": "engine/packages/fmp12/src/records.ts",
+     "original_sha256": "f2f773ca5317e7c3991039a5b4839083ba91a2b82f91fe30f8855656aa960faf",
+     "local_sha256": "2f53e88e9733488e7ad5568d5287f616e7d9343d24b2dcb2b7b34a6cf1ff025e",
+     "modified": true,
+     "modification": "RawRecord gains `meta` (raw bytes of record key 252, previously skipped); its meaning is unverified, and the server serves ROWMODID from it only as FMS 21 does (records.ts in src/native). CR1 (2026-12-11): record and saved-global values decode with decodeTextExact, keeping stored CR/CRLF verbatim as FMS 21.1.1 returns them.",
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/records.ts",
+      "git_blob": "3e876ef3ba1f09124593b0e81472a59a1a7d8b8a",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/records.ts"
+     },
+     "local_git_blob": "f71a9d0b48139ffda62cdf8be694ac66348f84cd",
+     "local_changes": "RawRecord gains `meta` (raw bytes of record key 252, previously skipped); its meaning is unverified, and the server serves ROWMODID from it only as FMS 21 does (records.ts in src/native). CR1 (2026-12-11): record and saved-global values decode with decodeTextExact, keeping stored CR/CRLF verbatim as FMS 21.1.1 returns them."
+    },
+    {
+     "path": "vendor/fmp12-reader/src/schema.ts",
+     "original": "engine/packages/fmp12/src/schema.ts",
+     "original_sha256": "d5b7581d039ea2f5593852b8f81598b165d98b171097b463466030bebacd4a77",
+     "local_sha256": "d5b7581d039ea2f5593852b8f81598b165d98b171097b463466030bebacd4a77",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/schema.ts",
+      "git_blob": "b7335a5a208b76356270f4205871b2ee8c7a9466",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/schema.ts"
+     },
+     "local_git_blob": "b7335a5a208b76356270f4205871b2ee8c7a9466",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/script-params.ts",
+     "original": "engine/packages/fmp12/src/script-params.ts",
+     "original_sha256": "bede71ae942b34e90853ff63e685cf5e2cfb7b81f20e0322186b274cad257394",
+     "local_sha256": "bede71ae942b34e90853ff63e685cf5e2cfb7b81f20e0322186b274cad257394",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/script-params.ts",
+      "git_blob": "95937a6f7c320aee1317ba8147542a94d2ba1b10",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/script-params.ts"
+     },
+     "local_git_blob": "95937a6f7c320aee1317ba8147542a94d2ba1b10",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/script-steps.ts",
+     "original": "engine/packages/fmp12/src/script-steps.ts",
+     "original_sha256": "e80d05c0eaade7ae094d4b58bb8c6dcabe392dd87a3e500ceb4999c37b07b686",
+     "local_sha256": "e80d05c0eaade7ae094d4b58bb8c6dcabe392dd87a3e500ceb4999c37b07b686",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/script-steps.ts",
+      "git_blob": "be84f9613da7d0201a1193501081f8a87e35d1a8",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/script-steps.ts"
+     },
+     "local_git_blob": "be84f9613da7d0201a1193501081f8a87e35d1a8",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/scsu.ts",
+     "original": "engine/packages/fmp12/src/scsu.ts",
+     "original_sha256": "e2854365ad5135cc4b53c47b310570939420524aac002aab323ca126768b866b",
+     "local_sha256": "ac4e4bb5195acc6a128b68e8de3f932c06a3fa80b2143291ea3d0130fd9029fd",
+     "modified": true,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/scsu.ts",
+      "git_blob": "fe1eec3645abbd59b71818c355c84ac5d65f4ab0",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/scsu.ts"
+     },
+     "local_git_blob": "7acf25775464a734c479415cc88b616ce2d27a94",
+     "local_changes": "fm-rebuild CR1 (2026-12-11): adds decodeTextExact(), decodeText without the CR/CRLF->LF normalization, for stored record/global values. FMS 21.1.1 returns stored CR/CRLF verbatim (evidence/oracle/fms21; S1-03/S1-04 parity). decodeText itself is unchanged (catalog/design text).",
+     "modification": "fm-rebuild CR1 (2026-12-11): adds decodeTextExact(), decodeText without the CR/CRLF->LF normalization, for stored record/global values. FMS 21.1.1 returns stored CR/CRLF verbatim (evidence/oracle/fms21; S1-03/S1-04 parity). decodeText itself is unchanged (catalog/design text)."
+    },
+    {
+     "path": "vendor/fmp12-reader/src/styles.ts",
+     "original": "engine/packages/fmp12/src/styles.ts",
+     "original_sha256": "a13553360a6f1dff0408ccbff2a81b2c2ce5cec618ab9f0177e84683d6c847df",
+     "local_sha256": "a13553360a6f1dff0408ccbff2a81b2c2ce5cec618ab9f0177e84683d6c847df",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/styles.ts",
+      "git_blob": "fe0fb5a3b2bbbe78c5fd5ecc4e743a5dc15f9bb2",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/styles.ts"
+     },
+     "local_git_blob": "fe0fb5a3b2bbbe78c5fd5ecc4e743a5dc15f9bb2",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/tree.ts",
+     "original": "engine/packages/fmp12/src/tree.ts",
+     "original_sha256": "b1574756017afd301aaa74a7ded1172b0d380d7f80a426d326709f36612a8a81",
+     "local_sha256": "b1574756017afd301aaa74a7ded1172b0d380d7f80a426d326709f36612a8a81",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/tree.ts",
+      "git_blob": "76c9351678f588a61a3f720516dd21ee05125a85",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/tree.ts"
+     },
+     "local_git_blob": "76c9351678f588a61a3f720516dd21ee05125a85",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-reader/src/values.ts",
+     "original": "engine/packages/fmp12/src/values.ts",
+     "original_sha256": "83bc84598d56432fc860614dbce198e12dffa62a03e606b365d08ac4f7db86ea",
+     "local_sha256": "83bc84598d56432fc860614dbce198e12dffa62a03e606b365d08ac4f7db86ea",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/fmp12/src/values.ts",
+      "git_blob": "7c29bbf3b7064ef24387395e59607b2943b6d3d5",
+      "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/values.ts"
+     },
+     "local_git_blob": "7c29bbf3b7064ef24387395e59607b2943b6d3d5",
+     "local_changes": "none (byte-identical to upstream blob)"
+    }
+   ],
+   "excluded": [
+    "page-geometry.ts (not in the index.ts import closure)",
+    "tests"
+   ],
+   "licence_files": {
+    "LICENSE": {
+     "sha256": "4ed61d72fc0d70e8ee8b5fbb2ebeeb1dc9be6d561d996e2504dc01f10d2c5220",
+     "source": "<upstream-reader>/engine/LICENSE"
+    },
+    "BASEELEMENTS-LICENSE.txt": {
+     "sha256": "6e491d5d0b539ecc5c9b4066435e77ee516502df7550c34db3cfdef1a2707639",
+     "source": "GoyaPtyLtd/BaseElements-Plugin@46a1dd5:Source/BEPlugin.cpp header"
+    },
+    "NOTICE": {
+     "sha256": "5622d80b1479834c69271a0471c0c501c7d86513bfafc5d570adf29ac181ef62",
+     "source": "<upstream-reader>/engine/NOTICE"
+    }
+   },
+   "local_diff": "--- engine 907e8f9 packages/fmp12/src/records.ts\n+++ vendor/fmp12-reader/src/records.ts\n@@ RawRecord interface @@\n+  /** fm-rebuild modification: raw bytes of the one-byte key 252 (record bookkeeping; believed to be the\n+   * modification count). Exposed undecoded; its meaning is unverified against FileMaker. */\n+  meta?: Uint8Array;\n@@ readStoredValues @@\n-        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) continue;\n+        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) { current.meta = chunk.data; continue; }\n--- engine 907e8f9 packages/fmp12/src/scsu.ts\n+++ vendor/fmp12-reader/src/scsu.ts\n+export function decodeTextExact(raw: Uint8Array, xorMask = 0x5a): string { return scsu(raw, Infinity, xorMask).text; }\n--- packages/fmp12/src/records.ts (CR1)\n-import { decodeText } from './scsu.ts';   (and three setValue(..., decodeText(...)) calls)\n+import { decodeTextExact } from './scsu.ts';   (setValue(..., decodeTextExact(...)))\n--- packages/fmp12/src/index.ts\n-export { decodeScsu, decodeText, inspectText } from './scsu.ts';\n+export { decodeScsu, decodeText, decodeTextExact, inspectText } from './scsu.ts';\n"
+  },
+  "fmp12-calc": {
+   "origin": "tabularius packages/calc (parser closure only: parser.ts and its imports)",
+   "commit": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+   "licence": "MIT; LICENSE and NOTICE copied in full. The BaseElements-ported functions live in packages/calc/src/functions.ts, which is NOT vendored.",
+   "files": [
+    {
+     "path": "vendor/fmp12-calc/src/parser.ts",
+     "original": "engine/packages/calc/src/parser.ts",
+     "original_sha256": "92bbd91aa2bf870eb4e4170f83800d6a04031ce448b8fb7063a550d25ec4de12",
+     "local_sha256": "92bbd91aa2bf870eb4e4170f83800d6a04031ce448b8fb7063a550d25ec4de12",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/calc/src/parser.ts",
+      "git_blob": "fec9e267bb2877647965a20594410238a3304dc8",
+      "handoff_copy": "<upstream-reader>/engine/packages/calc/src/parser.ts"
+     },
+     "local_git_blob": "fec9e267bb2877647965a20594410238a3304dc8",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-calc/src/styled.ts",
+     "original": "engine/packages/calc/src/styled.ts",
+     "original_sha256": "d8d572165df0f72f1ff977e21d04d511bbb108b41712100b9d9824f1404853dc",
+     "local_sha256": "d8d572165df0f72f1ff977e21d04d511bbb108b41712100b9d9824f1404853dc",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/calc/src/styled.ts",
+      "git_blob": "f55310aa2da1a10b2cd14a3826297d1bbaab9cd8",
+      "handoff_copy": "<upstream-reader>/engine/packages/calc/src/styled.ts"
+     },
+     "local_git_blob": "f55310aa2da1a10b2cd14a3826297d1bbaab9cd8",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-calc/src/unknown.ts",
+     "original": "engine/packages/calc/src/unknown.ts",
+     "original_sha256": "e3c6943980f5a13d71ee55c1b428c375dd3ae430910f715475d3e4596b7b1729",
+     "local_sha256": "e3c6943980f5a13d71ee55c1b428c375dd3ae430910f715475d3e4596b7b1729",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/calc/src/unknown.ts",
+      "git_blob": "a00c06368246bd81f31c78bcd2a9b5be72101993",
+      "handoff_copy": "<upstream-reader>/engine/packages/calc/src/unknown.ts"
+     },
+     "local_git_blob": "a00c06368246bd81f31c78bcd2a9b5be72101993",
+     "local_changes": "none (byte-identical to upstream blob)"
+    },
+    {
+     "path": "vendor/fmp12-calc/src/values.ts",
+     "original": "engine/packages/calc/src/values.ts",
+     "original_sha256": "1b015475b39ef26e79350c78c11d819fca4512ec9b3745120fbcc25d3f550ed1",
+     "local_sha256": "1b015475b39ef26e79350c78c11d819fca4512ec9b3745120fbcc25d3f550ed1",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/sitotisai/tabularius",
+      "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
+      "path": "packages/calc/src/values.ts",
+      "git_blob": "5a791b5677295275f6dab40631b3e5096bc609aa",
+      "handoff_copy": "<upstream-reader>/engine/packages/calc/src/values.ts"
+     },
+     "local_git_blob": "5a791b5677295275f6dab40631b3e5096bc609aa",
+     "local_changes": "none (byte-identical to upstream blob)"
+    }
+   ],
+   "used_by": "src/calc/capabilities.ts (parse + name binding via parser.ts NameTable/parse; CP2). The upstream evaluator (evaluate.ts) and function registry (functions.ts) are NOT vendored: evaluate.ts imports the whole registry, including plugin, JavaScript, network/file and SQL surfaces. CP2 evaluates an explicit allowlist in src/calc/evaluate.ts (own code over the vendored AST).",
+   "licence_files": {
+    "LICENSE": {
+     "sha256": "4ed61d72fc0d70e8ee8b5fbb2ebeeb1dc9be6d561d996e2504dc01f10d2c5220",
+     "source": "<upstream-reader>/engine/LICENSE"
+    },
+    "NOTICE": {
+     "sha256": "5622d80b1479834c69271a0471c0c501c7d86513bfafc5d570adf29ac181ef62",
+     "source": "<upstream-reader>/engine/NOTICE"
+    }
+   }
+  },
+  "fm-auth": {
+   "origin": "<upstream-reader> server/ (root repository, origin github.com/Nuosis/filemaker-reader)",
+   "commit": "a91f509b1761ffa9942d0365d30c687bdd0cdea3 (+ working-copy account-status.mjs, identical to the preserved unreviewed-authentication.patch)",
+   "licence": "NOT covered by the engine's MIT grant. These modules are Marcus's own prior work in his private filemaker-reader repository, which has no LICENSE file; they are reused internally in his project. Do not redistribute under MIT.",
+   "files": [
+    {
+     "path": "vendor/fm-auth/account-lowercase.json",
+     "original": "server/account-lowercase.json",
+     "original_sha256": "9d0cb824a95dcf13b30637921600e8aa056dcb8140f82b5f91019ef7eda0ec50",
+     "local_sha256": "9d0cb824a95dcf13b30637921600e8aa056dcb8140f82b5f91019ef7eda0ec50",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/Nuosis/filemaker-reader (private)",
+      "revision": "a91f509b1761ffa9942d0365d30c687bdd0cdea3",
+      "path": "server/account-lowercase.json",
+      "git_blob": "75bbf1b7cb7c131e9cbe3a9113aca4fcd7d251e4"
+     },
+     "local_git_blob": "75bbf1b7cb7c131e9cbe3a9113aca4fcd7d251e4",
+     "local_changes": "none"
+    },
+    {
+     "path": "vendor/fm-auth/account-names.mjs",
+     "original": "server/account-names.mjs",
+     "original_sha256": "07b925d3b48d3dcb639b6395f545cd7fb688faf7898e3ed5770859f3269638b9",
+     "local_sha256": "07b925d3b48d3dcb639b6395f545cd7fb688faf7898e3ed5770859f3269638b9",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/Nuosis/filemaker-reader (private)",
+      "revision": "a91f509b1761ffa9942d0365d30c687bdd0cdea3",
+      "path": "server/account-names.mjs",
+      "git_blob": "72ff3bd2acff39a234d25ea1a980ca254f512da7"
+     },
+     "local_git_blob": "72ff3bd2acff39a234d25ea1a980ca254f512da7",
+     "local_changes": "none"
+    },
+    {
+     "path": "vendor/fm-auth/account-status.mjs",
+     "original": "server/account-status.mjs",
+     "original_sha256": "331971ca2e0f852e31826289716d5513baf4a5966875ae1f4d838f93dfe69309",
+     "local_sha256": "331971ca2e0f852e31826289716d5513baf4a5966875ae1f4d838f93dfe69309",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/Nuosis/filemaker-reader (private)",
+      "revision": "a91f509b1761ffa9942d0365d30c687bdd0cdea3 + evidence/handoff-20261102/unreviewed-authentication.patch (sha256 0600cc9a1dc16ec89ee9336767d6f5ef18bd20c9c0170b1fae15dcd980b53a9e); the file is untracked at that HEAD",
+      "path": "server/account-status.mjs",
+      "git_blob": "7daa72e9d4646e79234d4111dabe5e43a362af19 (blob id the patch creates)"
+     },
+     "local_git_blob": "7daa72e9d4646e79234d4111dabe5e43a362af19",
+     "local_changes": "none"
+    },
+    {
+     "path": "vendor/fm-auth/password-decomposition.json",
+     "original": "server/password-decomposition.json",
+     "original_sha256": "e5cb57f4561dc7d736718cc15afea69925e142df9b03168d10f00f28019ed926",
+     "local_sha256": "e5cb57f4561dc7d736718cc15afea69925e142df9b03168d10f00f28019ed926",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/Nuosis/filemaker-reader (private)",
+      "revision": "a91f509b1761ffa9942d0365d30c687bdd0cdea3",
+      "path": "server/password-decomposition.json",
+      "git_blob": "1f51f08b6f99111a63f01ab33363205d48506876"
+     },
+     "local_git_blob": "1f51f08b6f99111a63f01ab33363205d48506876",
+     "local_changes": "none"
+    },
+    {
+     "path": "vendor/fm-auth/password.mjs",
+     "original": "server/password.mjs",
+     "original_sha256": "659e2ede936f86cbec9ef02584b2408cf492e26aa92f5ac032e2feb298ed8f38",
+     "local_sha256": "659e2ede936f86cbec9ef02584b2408cf492e26aa92f5ac032e2feb298ed8f38",
+     "modified": false,
+     "upstream": {
+      "repository": "https://github.com/Nuosis/filemaker-reader (private)",
+      "revision": "a91f509b1761ffa9942d0365d30c687bdd0cdea3",
+      "path": "server/password.mjs",
+      "git_blob": "e6b9820d2fa1d313b31648b2bde8d930a6996774"
+     },
+     "local_git_blob": "e6b9820d2fa1d313b31648b2bde8d930a6996774",
+     "local_changes": "none"
+    }
+   ],
+   "review": "password.mjs and account-names.mjs: reviewed primitives (E3). account-status.mjs: from the unreviewed patch; reconciled for R1 in src/auth/account-status.ts (agrees with every observed account and with FMDeveloperTool (210))."
+  }
+ },
+ "not_vendored": {
+  "odata": "engine/packages/server/src/odata.ts: pure pieces re-implemented by hand in src/odata/metadata.ts (identifier, CSDL writer) and src/query/parse.ts (tokenizer/grammar of filterSql, orderBy, selected, topLevel, expansions); line ranges cited in those files. No node:sqlite, zod or Store dependency."
+ },
+ "runtime_prerequisites": {
+  "node": "26.14.0 exactly (.nvmrc, package.json engines); vendored TypeScript runs through Node's built-in type stripping (erasable syntax only), no transpiler",
+  "npm_dependencies": "none: no package install step; vendored code imports only node:fs and node:crypto and its own relative modules",
+  "platform": "macOS (the server's hosting-root and per-file ownership locks use the O_EXLOCK open flag)",
+  "not_in_git": [
+   "fixtures/ (synthetic originals, public inputs, private credentials; rebuild with ops/fixtures/build_native_fixtures.py, copy Charts/Flicks from the handoff evidence/inputs whose digests are in evidence/fixture-manifest.json and the handoff input-manifest)",
+   "runtime/ (dev CA, config, logs, hosting copies, FileMaker tool copies; ops/dev/prepare-runtime.sh)"
+  ],
+  "clean_checkout": "git clone; use Node 26.14.0; vendor/ is committed, so every import of vendor/fmp12-reader resolves without network access. Verify with the per-file sha256/git_blob values in this manifest."
+ },
+ "consumers": {
+  "S1 (P1-P3)": [
+   "src/native/{snapshot,catalog,records,values}.ts",
+   "src/auth/{policy,accounts}.ts (Node type only)"
+  ],
+  "P5 (owned by another worker; pinned here, not modified)": {
+   "src/native/btree.ts": "decodePayload, type Chunk from vendor/fmp12-reader/src/chunks.ts",
+   "src/native/encode.ts": "decodeText from vendor/fmp12-reader/src/scsu.ts",
+   "src/native/validate.ts": "decodePayload from chunks.ts; FmpDatabase, bufferSource from index.ts",
+   "src/native/record-write.ts": "FmpDatabase, bufferSource from index.ts",
+   "evals/native-reopen.mjs": "FmpDatabase from index.ts; decodePayload from chunks.ts (dynamic import)"
+  },
+  "pin": "The vendored files are committed in this repository. Every consumer resolves to the exact local blobs and hashes above; a change to any vendored file must update this manifest."
+ }
+}

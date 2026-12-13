@@ -1,0 +1,166 @@
+// Shell theme (dark by default) persisted per browser profile; it styles only the app chrome. Native layout themes
+// are applied inside the layout canvas from the server's allowlisted style data, independent of the shell theme.
+
+const KEY = 'fmr.shellTheme';
+export type ShellTheme = 'dark' | 'light';
+
+export function shellTheme(): ShellTheme {
+  try {
+    return localStorage.getItem(KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+export function applyShellTheme(t: ShellTheme): void {
+  document.documentElement.dataset.shellTheme = t;
+}
+
+export function setShellTheme(t: ShellTheme): void {
+  try {
+    localStorage.setItem(KEY, t);
+  } catch {
+    // storage unavailable: the choice lasts for this page only
+  }
+  applyShellTheme(t);
+}
+
+// ---- native layout styles (ResolvedStyle from the render model) ----
+// Each allowlisted, typed property is validated and set as one style property through the CSSOM. No CSS text,
+// selectors, class names or URLs from the server are ever applied. Lengths are FileMaker points (= CSS px).
+
+// Domains are exactly the server's TypedStyle unit contract (src/native/styles.ts STYLE_LIMITS; docs/client-c1b-
+// compatibility.md §6 "Unit contract"): lineHeight.multiple is the CSS multiplier applied unchanged (0.1–10),
+// lineHeight.points 1–400, fontSize 1–400, border width 0–50, radius 0–500 (tab radius included), point padding
+// 0–200, pt/em lengths −200..200, integer color channels 0–255 with alpha 0–1. Nothing is rescaled here.
+const int255 = (x: unknown) => (typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 255 ? x : undefined);
+const num = (x: unknown, min: number, max: number) => (typeof x === 'number' && Number.isFinite(x) && x >= min && x <= max ? x : undefined);
+const FONT_NAME = /^[A-Za-z0-9 ._-]{1,64}$/;
+const GENERIC = new Set(['serif', 'sans-serif', 'monospace', 'system-ui']);
+const LINES = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
+const ALIGN = new Set(['left', 'center', 'right', 'justify']);
+const SIDES = [['top', 'Top'], ['right', 'Right'], ['bottom', 'Bottom'], ['left', 'Left']] as const;
+const CORNERS = [['topLeft', 'top-left'], ['topRight', 'top-right'], ['bottomRight', 'bottom-right'], ['bottomLeft', 'bottom-left']] as const;
+
+function color(c: any): string | undefined {
+  if (!c || typeof c !== 'object') return undefined;
+  const r = int255(c.r), g = int255(c.g), b = int255(c.b), a = num(c.alpha, 0, 1);
+  return r === undefined || g === undefined || b === undefined || a === undefined ? undefined : `rgba(${r}, ${g}, ${b}, ${a})`;
+}
+
+function set(el: HTMLElement, prop: string, value: string | undefined): void {
+  if (value !== undefined) el.style.setProperty(prop, value);
+}
+
+/** Background color only (table cells keep the grid's own borders and spacing). */
+export function applyFill(el: HTMLElement, s: any): void {
+  if (s && typeof s === 'object') set(el, 'background-color', color(s.backgroundColor));
+}
+
+/** Box properties: background, borders, corner radii, padding. */
+export function applyBox(el: HTMLElement, s: any): void {
+  if (!s || typeof s !== 'object') return;
+  set(el, 'background-color', color(s.backgroundColor));
+  for (const [k, css] of SIDES) {
+    const side = s.border?.[k];
+    if (!side || typeof side !== 'object') continue;
+    const w = num(side.width, 0, 50);
+    set(el, `border-${css.toLowerCase()}-width`, w === undefined ? undefined : `${w}px`);
+    set(el, `border-${css.toLowerCase()}-style`, LINES.has(side.style) ? side.style : undefined);
+    set(el, `border-${css.toLowerCase()}-color`, color(side.color));
+  }
+  for (const [k, css] of CORNERS) {
+    const r = num(s.radius?.[k], 0, 500);
+    set(el, `border-${css}-radius`, r === undefined ? undefined : `${r}px`);
+  }
+  for (const [k] of SIDES) {
+    const v = num(s.padding?.[k], 0, 200);
+    set(el, `padding-${k}`, v === undefined ? undefined : `${v}px`);
+  }
+}
+
+/** A validated length: points (= px) or em. */
+function length(l: any): string | undefined {
+  if (!l || typeof l !== 'object') return undefined;
+  const v = num(l.value, -200, 200);
+  if (v === undefined) return undefined;
+  return l.unit === 'pt' ? `${v}px` : l.unit === 'em' ? `${v}em` : undefined;
+}
+
+/**
+ * Padding of the text area: the object's padding (point sides, or stored lengths) plus its text inset, per side.
+ * Both are validated lengths, combined with calc() only from those values.
+ */
+function applyInsets(el: HTMLElement, s: any): void {
+  for (const [k] of SIDES) {
+    const pad = length(s.paddingLength?.[k]) ?? (num(s.padding?.[k], 0, 200) !== undefined ? `${s.padding[k]}px` : undefined);
+    const inset = length(s.textInset?.[k]);
+    if (pad === undefined && inset === undefined) continue;
+    set(el, `padding-${k}`, pad && inset ? `calc(${pad} + ${inset})` : pad ?? inset);
+  }
+}
+
+/** Line height and vertical placement of text. */
+function applyLines(el: HTMLElement, s: any): void {
+  const lh = s.lineHeight;
+  if (lh && typeof lh === 'object') {
+    const m = num(lh.multiple, 0.1, 10), p = num(lh.points, 1, 400);
+    set(el, 'line-height', m !== undefined ? String(m) : p !== undefined ? `${p}px` : undefined);
+  }
+  const va = s.verticalAlign;
+  if ((va === 'top' || va === 'center' || va === 'bottom') && el.tagName === 'TD') {
+    // Table cells keep table layout; the cell's own vertical-align places the text.
+    set(el, 'vertical-align', va === 'center' ? 'middle' : va);
+  } else if ((va === 'top' || va === 'center' || va === 'bottom') && !el.classList.contains('fm-choices')) {
+    set(el, 'display', 'flex');
+    set(el, 'flex-direction', 'column');
+    set(el, 'justify-content', va === 'top' ? 'flex-start' : va === 'center' ? 'center' : 'flex-end');
+  }
+}
+
+/** Text properties: color, font, alignment, decoration, line height, vertical placement. */
+export function applyText(el: HTMLElement, s: any): void {
+  if (!s || typeof s !== 'object') return;
+  set(el, 'color', color(s.color));
+  const f = s.fontFamily;
+  if (f && typeof f === 'object' && GENERIC.has(f.generic)) set(el, 'font-family', typeof f.native === 'string' && FONT_NAME.test(f.native) ? `"${f.native}", ${f.generic}` : f.generic);
+  const size = num(s.fontSize, 1, 400);
+  set(el, 'font-size', size === undefined ? undefined : `${size}px`);
+  set(el, 'font-weight', s.fontWeight === 'bold' || s.fontWeight === 'normal' ? s.fontWeight : undefined);
+  set(el, 'font-style', s.fontStyle === 'italic' || s.fontStyle === 'normal' ? s.fontStyle : undefined);
+  set(el, 'text-align', ALIGN.has(s.textAlign) ? s.textAlign : undefined);
+  if (Array.isArray(s.textDecoration)) {
+    const d = s.textDecoration.filter((x: unknown) => x === 'underline' || x === 'line-through');
+    set(el, 'text-decoration-line', d.length ? d.join(' ') : 'none');
+  }
+  applyLines(el, s);
+}
+
+/** One object part of a resolved style (e.g. 'self', 'text', 'row', 'tab'). */
+export function stylePart(resolved: any, part: string): any {
+  const p = resolved?.parts?.[part];
+  return p && typeof p === 'object' ? p : undefined;
+}
+
+/** Apply a resolved style's 'self' part (box and text) and its 'text' part (text) to one element. */
+export function applyResolved(el: HTMLElement, resolved: any, box = true): void {
+  const self = stylePart(resolved, 'self');
+  const text = stylePart(resolved, 'text');
+  if (box) applyBox(el, self);
+  applyText(el, self);
+  applyText(el, text);
+  if (box) applyInsets(el, { padding: self?.padding, paddingLength: self?.paddingLength, textInset: text?.textInset ?? self?.textInset });
+}
+
+/** Unsupported native style properties on a layout, aggregated by reason (empty when fidelity is complete). */
+export function styleGaps(model: any, walk: (o: any[]) => any[]): Map<string, number> {
+  const out = new Map<string, number>();
+  const add = (r: any) => {
+    if (!r || r.fidelity !== 'partial') return;
+    for (const u of Array.isArray(r.unsupported) ? r.unsupported : []) out.set(String(u.reason), (out.get(String(u.reason)) ?? 0) + 1);
+  };
+  add(model.resolvedStyle);
+  for (const p of model.parts ?? []) add(p.resolvedStyle);
+  for (const o of walk(model.objects ?? [])) add(o.resolvedStyle);
+  return out;
+}

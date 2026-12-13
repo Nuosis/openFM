@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openfm"
+version = "0.1.0"
+description = "CLI for openFM — query, edit, run scripts, and author native .fmp12 schema, calculations, scripts, and layouts over HTTPS"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+  { name = "Nuosis" },
+]
+keywords = ["filemaker", "fmp12", "odata", "mcp", "cli", "database", "openfm"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+]
+
+[project.urls]
+Homepage = "https://github.com/Nuosis/openFM"
+Repository = "https://github.com/Nuosis/openFM"
+Documentation = "https://github.com/Nuosis/openFM#readme"
+Issues = "https://github.com/Nuosis/openFM/issues"
+
+[project.scripts]
+openfm = "openfm_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

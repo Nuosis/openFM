@@ -1,0 +1,205 @@
+// /mcp — MCP Streamable HTTP endpoint (JSON responses; no server-initiated SSE stream). Authenticated per request by
+// a bearer agent token from POST /api/client/v1/agent-token, which binds one native file principal through the same
+// verifier and client policy as the browser. Tokens are never accepted in URLs. Browser origins are refused (DNS
+// rebinding protection); there is no service-wide superuser.
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { asClientError, ClientError, unauthenticated } from '../client-api/errors.ts';
+import { confirmBeforePublish, readAuthorized, readJson, useBinding, type Shared } from '../client-api/router.ts';
+import { publishTwoPhase } from '../client-api/read-adapter.ts';
+import type { ReadRequestContext } from '../client-api/read-adapter.ts';
+import { executeDesignWrite } from '../client-api/design-write.ts';
+import { executeClientWrite } from '../client-api/write.ts';
+import type { DesignOperation } from '../native/design-write.ts';
+import { API_VERSION, json } from '../client-api/serialize.ts';
+import { cancellation, NativeError } from '../native/types.ts';
+import {
+  callTool,
+  DESIGN_WRITE_NAMES,
+  DESIGN_WRITE_TOOL_DEFS,
+  INSPECT_TOOL_DEFS,
+  MUTATE_NAMES,
+  MUTATE_TOOL_DEFS,
+  TOOLS,
+} from './tools.ts';
+
+const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26'];
+
+interface RpcRequest {
+  jsonrpc?: unknown;
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
+}
+
+const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data !== undefined ? { data } : {}) } });
+
+export class AgentRouter {
+  private readonly s: Shared;
+
+  constructor(shared: Shared) {
+    this.s = shared;
+  }
+
+  private bearer(req: IncomingMessage): string | undefined {
+    const h = String(req.headers.authorization ?? '');
+    const m = /^Bearer ([A-Za-z0-9_-]{20,200})$/.exec(h);
+    return m?.[1];
+  }
+
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const started = performance.now();
+    const ctx = { requestId: randomUUID(), route: '/mcp', db: undefined as string | undefined, account: undefined as string | undefined, generation: undefined as number | undefined };
+    let status = 500;
+    let bytes = 0;
+    let errorCode: string | undefined;
+    const send = (code: number, body: unknown, headers: Record<string, string> = {}) => {
+      status = code;
+      const buf = body instanceof Buffer ? body : Buffer.from(body === undefined ? '' : json(body), 'utf8');
+      bytes = buf.length;
+      res.writeHead(code, { 'Content-Type': 'application/json;charset=utf-8', 'Content-Length': String(buf.length), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Request-Id': ctx.requestId, ...headers });
+      res.end(buf);
+    };
+    try {
+      const url = new URL(req.url ?? '/', this.s.origin);
+      if (url.pathname !== '/mcp') throw new ClientError(404, 'not-found', 'Not found');
+      if (url.search) throw new ClientError(400, 'invalid-request', '/mcp takes no query parameters (tokens are never accepted in URLs)');
+      if (req.headers.origin !== undefined) throw new ClientError(403, 'denied', 'Browser origins may not call /mcp');
+      if (req.method !== 'POST') throw new ClientError(405, 'method', 'Use POST (this server does not open server-initiated streams)', { Allow: 'POST' });
+      const token = this.bearer(req);
+      const session = this.s.sessions.get(token, 'agent');
+      if (!session || !token) throw new ClientError(401, 'unauthenticated', 'A valid bearer agent token is required', { 'WWW-Authenticate': 'Bearer realm="fm-rebuild mcp"' });
+      const binding = [...session.bindings.values()][0];
+      const body = (await readJson(req, this.s.config.client.maxBodyBytes)) as RpcRequest;
+      if (body.jsonrpc !== '2.0' || typeof body.method !== 'string') return send(400, rpcError(body.id, -32600, 'Invalid JSON-RPC request'));
+      const isNotification = body.id === undefined;
+      if (isNotification) return send(202, undefined);
+
+      const scope = binding.scope;
+      const drop = () => this.s.sessions.revoke(token, 'stale');
+      switch (body.method) {
+        case 'initialize': {
+          const asked = (body.params as { protocolVersion?: string } | undefined)?.protocolVersion;
+          const version = asked && PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
+          return send(200, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'fm-rebuild', version: '0.1.0' }, instructions: 'Authenticated native FileMaker access (browse, inspect, and record create/update/delete where authorized).' } });
+        }
+        case 'ping':
+          return send(200, { jsonrpc: '2.0', id: body.id, result: {} });
+        case 'tools/list': {
+          // Inspection and mutation tools are listed only for a principal that holds those admissions now.
+          const lease = useBinding(this.s, binding, ctx, drop);
+          try {
+            const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+            const canWrite = this.s.ops.writeAdmitted(rc);
+            const canDesign = this.s.ops.designAdmitted(rc);
+            const tools = [
+              ...TOOLS,
+              ...(canDesign ? INSPECT_TOOL_DEFS : []),
+              ...(canWrite ? MUTATE_TOOL_DEFS : []),
+              ...(canDesign && !isReadOnly ? DESIGN_WRITE_TOOL_DEFS : []),
+            ];
+            // Policy-dependent discovery goes through the same publication guards as tool results: serialize once,
+            // UTF-8 byte bound, cancellation, then the generation check, before anything is sent.
+            rc.cancellation.check();
+            const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { tools } }), 'utf8');
+            if (buf.length > this.s.config.client.maxResponseBytes) return send(200, rpcError(body.id, -32603, `The response exceeds ${this.s.config.client.maxResponseBytes} bytes`, { status: 429, code: 'resource-limit' }));
+            confirmBeforePublish(this.s, lease.snapshot, drop);
+            rc.cancellation.check();
+            return send(200, buf);
+          } finally {
+            lease.release();
+          }
+        }
+        case 'tools/call': {
+          const p = body.params as { name?: unknown; arguments?: unknown } | undefined;
+          if (typeof p?.name !== 'string') return send(200, rpcError(body.id, -32602, 'tools/call needs a tool name'));
+          const args = p.arguments === undefined ? {} : p.arguments;
+          if (!args || typeof args !== 'object' || Array.isArray(args)) return send(200, rpcError(body.id, -32602, 'arguments must be an object'));
+          const lease = useBinding(this.s, binding, ctx, drop);
+          let leaseReleased = false;
+          const releaseLease = () => {
+            if (!leaseReleased) {
+              leaseReleased = true;
+              lease.release();
+            }
+          };
+          try {
+            if (DESIGN_WRITE_NAMES.has(p.name)) {
+              const def = DESIGN_WRITE_TOOL_DEFS.find((t) => t.name === p.name)!;
+              const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
+              const rawArgs = args as Record<string, unknown>;
+              const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
+              if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
+              const txOpts = { transactionId: rawArgs.transactionId, expectedGeneration: rawArgs.expectedGeneration };
+              let operations: DesignOperation[];
+              if (p.name === 'apply_design_transaction') {
+                if (!Array.isArray(rawArgs.operations)) {
+                  throw new ClientError(400, 'invalid-request', 'apply_design_transaction requires an operations array');
+                }
+                operations = rawArgs.operations as DesignOperation[];
+              } else {
+                const { transactionId: _t, expectedGeneration: _g, ...rest } = rawArgs;
+                operations = [{ op: p.name, ...rest } as DesignOperation];
+              }
+              releaseLease();
+              const data = await executeDesignWrite(this.s, binding, operations, txOpts, ctx, drop);
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: data.generation, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              return send(200, buf);
+            }
+            if (MUTATE_NAMES.has(p.name)) {
+              const op = p.name === 'create_record' ? 'create' : p.name === 'update_record' ? 'update' : 'delete';
+              const def = MUTATE_TOOL_DEFS.find((t) => t.name === p.name)!;
+              const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
+              const extra = Object.keys(args as Record<string, unknown>).filter((k) => !allowedKeys.includes(k));
+              if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
+              const cancel = cancellation(this.s.config.limits.requestMs);
+              releaseLease();
+              const data = await executeClientWrite(this.s, binding, op, args as Record<string, unknown>, ctx, cancel, drop);
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: data.generation, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              return send(200, buf);
+            }
+            readAuthorized(this.s, binding.principal, ctx);
+            const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+            const outcome = await callTool(this.s.ops, rc, binding, p.name, args as Record<string, unknown>);
+            // The whole JSON-RPC response (text content + structuredContent + envelope) is serialized once, measured
+            // in UTF-8 bytes and checked before commit; a two-phase view result is committed before these bytes are sent
+            // and a lost revision race becomes the explicit view-revision-conflict tool error.
+            return publishTwoPhase(outcome, (data) => {
+              rc.cancellation.check();
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: lease.snapshot.generation.seq, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              if (buf.length > this.s.config.client.maxResponseBytes) throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; request a smaller page`);
+              confirmBeforePublish(this.s, lease.snapshot, drop);
+              // The deadline may pass during serialization: check again immediately before the synchronous commit.
+              rc.cancellation.check();
+              return () => send(200, buf);
+            });
+          } catch (e) {
+            const err = asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : undefined);
+            if (!err) throw e;
+            errorCode = err.code;
+            const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+            return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+          } finally {
+            releaseLease();
+          }
+        }
+        default:
+          return send(200, rpcError(body.id, -32601, 'Method not found'));
+      }
+    } catch (e) {
+      const err = asClientError(e) ?? (e instanceof NativeError ? new ClientError(503, 'file-unavailable', `file unavailable (${e.code})`) : new ClientError(500, 'internal', 'internal error'));
+      errorCode = err.code;
+      if (err.status === 500) this.s.logs.event('request.fault', { requestId: ctx.requestId, error: e instanceof Error ? e.name : 'unknown' });
+      send(err.status, { apiVersion: API_VERSION, requestId: ctx.requestId, error: { code: err.code, message: err.message } }, err.headers);
+    } finally {
+      this.s.logs.access({ requestId: ctx.requestId, method: String(req.method).slice(0, 10), route: ctx.route, options: [], status, ms: Math.round(performance.now() - started), bytes, remote: req.socket.remoteAddress, db: ctx.db, account: ctx.account, generation: ctx.generation, error: errorCode });
+    }
+  }
+}
+
+void unauthenticated;

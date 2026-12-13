@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="openFM">
+<title>openFM</title>
+<link rel="icon" type="image/svg+xml" href="openfm-mark.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<header class="bar">
+  <span class="brand" aria-label="openFM"><img src="openfm-mark.svg" alt="" width="24" height="24"><span class="brand-name">open<strong>FM</strong></span></span>
+  <div id="workbar" class="workbar" hidden>
+    <select id="file" aria-label="File"></select>
+    <button id="add-file" type="button" aria-label="Sign in to another file">+</button>
+    <select id="layout" aria-label="Layout"></select>
+    <div class="browse" role="group" aria-label="Records">
+      <button id="first" type="button" aria-label="First record">⇤</button>
+      <button id="prev" type="button" aria-label="Previous record">‹</button>
+      <span id="pos" class="pos" aria-live="polite">– / –</span>
+      <button id="next" type="button" aria-label="Next record">›</button>
+      <span id="set-info" class="set-info"></span>
+    </div>
+    <button id="find-btn" type="button" aria-expanded="false" aria-controls="panel">Find</button>
+    <button id="sort-btn" type="button" aria-expanded="false" aria-controls="panel">Sort</button>
+    <button id="new-rec-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>New</button>
+    <button id="save-rec-btn" type="button" class="primary" hidden>Save</button>
+    <button id="revert-rec-btn" type="button" hidden>Revert</button>
+    <button id="del-rec-btn" type="button" class="danger" aria-expanded="false" aria-controls="panel" hidden>Delete</button>
+    <button id="design-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>Schema</button>
+    <button id="inspect-btn" type="button" aria-expanded="false" aria-controls="inspector" hidden>Inspect</button>
+  </div>
+  <span class="grow"></span>
+  <button id="theme-btn" type="button">Light</button>
+  <button id="signout" type="button" class="workonly">Sign out</button>
+</header>
+<main>
+  <section id="signin" class="signin" hidden>
+    <form id="signin-form" autocomplete="on">
+      <div class="signin-brand"><img src="openfm-mark.svg" alt="openFM" width="44" height="44"><h1>open<strong>FM</strong></h1></div>
+      <label>File <input name="database" type="text" required maxlength="100" autocomplete="off" spellcheck="false"></label>
+      <label>Account <input name="account" type="text" required maxlength="256" autocomplete="username" spellcheck="false"></label>
+      <label>Password <input name="credential" type="password" maxlength="512" autocomplete="current-password"></label>
+      <p id="signin-error" class="error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="signin-cancel" type="button" hidden>Cancel</button>
+        <button type="submit" class="primary">Sign in</button>
+      </div>
+    </form>
+  </section>
+  <section id="work" class="work" hidden>
+    <div id="panel" class="panel-host" hidden></div>
+    <div id="status" class="status"></div>
+    <div class="work-body">
+      <div id="stage" class="stage"></div>
+      <aside id="inspector" class="inspector" aria-label="Inspector" hidden></aside>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

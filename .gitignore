@@ -1,0 +1,26 @@
+# Native files, run copies and private credentials never enter Git
+/fixtures/
+/runtime/
+*.fmp12
+*.fp7
+*.dmg
+*.tar.gz
+*.zip
+*.pem
+*.key
+*.p12
+.env
+.env.*
+# local tooling noise
+node_modules/
+.DS_Store
+*.log
+!evidence/oracle/*.log
+# run routing metadata (session ids)
+runs/**/.vault_route.json
+# client build output (node ops/client/build.mjs)
+/build/
+__pycache__/
+/cli/dist/
+/cli/build/
+*.egg-info/
