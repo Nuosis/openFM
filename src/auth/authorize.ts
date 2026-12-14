@@ -1,5 +1,5 @@
 // authorize(principal, operation, resource) -> Allow | Deny | UnsupportedPolicy. Required on every route.
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import type { Principal } from './accounts.ts';
 import { extendedPrivilege, recordProfile } from './policy.ts';
 import { prepareOpCalc, tablePolicyOf } from './record-policy.ts';

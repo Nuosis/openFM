@@ -12,7 +12,7 @@
 // Refusal reasons are fixed codes: no formula text, names, literals or parser diagnostics (formula source is design
 // data reserved for design inspection; review CP2-2).
 import { NameTable, parse, type Node } from '../../vendor/fmp12-calc/src/parser.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import { pathBetween } from '../native/layouts.ts';
 
 export const FUNCTIONS = new Set(['Sum', 'Count', 'If', 'Case', 'IsEmpty', 'Abs', 'Int', 'Length', 'Upper', 'Lower', 'Trim', 'List', 'StDev']);

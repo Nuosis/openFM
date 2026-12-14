@@ -24,6 +24,12 @@ export interface Binding {
    * new scope, so views of a previous account/generation can never be reached through the replacement.
    */
   scope: string;
+  /** Source kind: local hosted .fmp12 (default) or remote FileMaker Server native wire ('fms-wire'). */
+  sourceKind?: 'local' | 'fms-wire';
+  /** Human-readable remote host label when sourceKind === 'fms-wire'. */
+  sourceLabel?: string;
+  /** True when the binding is strictly read-only (Phase 1 remote FMS wire bindings). */
+  readOnly?: boolean;
 }
 
 interface Session {
@@ -67,8 +73,20 @@ export class SessionStore {
     s.bindings.clear();
   }
 
-  private sweep(now: number): void {
-    for (const [k, s] of this.sessions) if (this.expired(s, now)) this.drop(k, s, 'expired');
+  private sweep(now: number): number {
+    let dropped = 0;
+    for (const [k, s] of this.sessions) {
+      if (this.expired(s, now)) {
+        this.drop(k, s, 'expired');
+        dropped++;
+      }
+    }
+    return dropped;
+  }
+
+  /** Proactively expire idle/past-deadline sessions and dispose their bindings. */
+  sweepExpired(): number {
+    return this.sweep(Date.now());
   }
 
   private expired(s: Session, now: number): boolean {

@@ -1322,7 +1322,10 @@ export function metadataTree(file: FmpFile): Node {
 }
 
 export function readSchema(file: FmpFile): Schema {
-  const root = metadataTree(file);
+  return readSchemaFromTree(metadataTree(file), file.header);
+}
+
+export function readSchemaFromTree(root: Node, header: Header): Schema {
   const layoutOrder = readOrder(root.child(4, 1, 7));
   const scriptOrder = readOrder(root.child(17, 1, 7));
   const tables: Table[] = [];
@@ -1380,7 +1383,7 @@ export function readSchema(file: FmpFile): Schema {
   const fileOptions = readFileOptions(root.child(2)?.kv.get(24), scripts, layouts);
   const pageSetup = readPageSetup(root.child(2, 135));
   return {
-    header: file.header,
+    header,
     tables,
     tableOccurrences,
     relationships: readRelationships(root.child(3, 251, 5), tableOccurrences, tables),

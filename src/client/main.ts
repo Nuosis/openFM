@@ -48,6 +48,18 @@ const ui = {
   signinForm: $<HTMLFormElement>('signin-form'),
   signinError: $('signin-error'),
   signinCancel: $<HTMLButtonElement>('signin-cancel'),
+  srcLocal: $<HTMLButtonElement>('src-local'),
+  srcFms: $<HTMLButtonElement>('src-fms'),
+  localFields: $('local-fields'),
+  fmsFields: $('fms-fields'),
+  fmsChips: $('fms-chips'),
+  fmsHost: $<HTMLInputElement>('fms-host'),
+  fmsConnect: $<HTMLButtonElement>('fms-connect'),
+  fmsTlsWrap: $('fms-tls-wrap'),
+  fmsUntrusted: $<HTMLInputElement>('fms-untrusted'),
+  fmsStatus: $('fms-status'),
+  fmsFileWrap: $('fms-file-wrap'),
+  fmsFile: $<HTMLSelectElement>('fms-file'),
   work: $('work'),
   panel: $('panel'),
   status: $('status'),
@@ -79,6 +91,130 @@ ui.themeBtn.addEventListener('click', () => {
 
 // ---------- sign-in ----------
 
+let signInSource: 'local' | 'fms-wire' = 'local';
+let activeFmsConnId: string | undefined;
+let remoteHostOptions: api.RemoteHostOption[] = [];
+
+function clearFmsDiscovery(): void {
+  if (activeFmsConnId) {
+    const id = activeFmsConnId;
+    activeFmsConnId = undefined;
+    void api.deleteFmsConnection(id).catch(() => undefined);
+  }
+  ui.fmsFile.innerHTML = '';
+  ui.fmsFileWrap.hidden = true;
+  ui.fmsStatus.textContent = '';
+  ui.fmsStatus.hidden = true;
+}
+
+function setSignInSource(mode: 'local' | 'fms-wire'): void {
+  signInSource = mode;
+  const isFms = mode === 'fms-wire';
+  ui.srcLocal.classList.toggle('active', !isFms);
+  ui.srcLocal.setAttribute('aria-selected', String(!isFms));
+  ui.srcFms.classList.toggle('active', isFms);
+  ui.srcFms.setAttribute('aria-selected', String(isFms));
+  ui.localFields.hidden = isFms;
+  ui.fmsFields.hidden = !isFms;
+  const dbInput = ui.signinForm.elements.namedItem('database') as HTMLInputElement;
+  dbInput.required = !isFms;
+  ui.signinError.hidden = true;
+  if (!isFms) clearFmsDiscovery();
+}
+
+function syncTlsOptInVisibility(): void {
+  const raw = ui.fmsHost.value.trim().toLowerCase();
+  const hostOnly = raw.replace(/:\d+$/, '');
+  const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
+  ui.fmsTlsWrap.hidden = !(matched?.allowInsecureTlsOptIn);
+  if (ui.fmsTlsWrap.hidden) ui.fmsUntrusted.checked = false;
+}
+
+async function refreshSources(): Promise<void> {
+  try {
+    const r = await api.sources();
+    remoteHostOptions = r.data.remoteHosts ?? [];
+    ui.fmsChips.innerHTML = '';
+    if (remoteHostOptions.length > 0) {
+      for (const h of remoteHostOptions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fms-chip';
+        btn.textContent = h.label;
+        btn.addEventListener('click', () => {
+          ui.fmsHost.value = `${h.host}:${h.port}`;
+          syncTlsOptInVisibility();
+          ui.fmsConnect.click();
+        });
+        ui.fmsChips.appendChild(btn);
+      }
+      ui.fmsChips.hidden = false;
+      if (!ui.fmsHost.value.trim()) {
+        ui.fmsHost.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
+      }
+      syncTlsOptInVisibility();
+    } else {
+      ui.fmsChips.hidden = true;
+    }
+  } catch {
+    // non-fatal: manual host entry still works
+  }
+}
+
+ui.srcLocal.addEventListener('click', () => setSignInSource('local'));
+ui.srcFms.addEventListener('click', () => {
+  setSignInSource('fms-wire');
+  void refreshSources();
+  ui.fmsHost.focus();
+});
+ui.fmsHost.addEventListener('input', syncTlsOptInVisibility);
+
+ui.fmsConnect.addEventListener('click', async () => {
+  const host = ui.fmsHost.value.trim();
+  if (!host) {
+    ui.signinError.textContent = 'Enter a FileMaker Server host';
+    ui.signinError.hidden = false;
+    return;
+  }
+  clearFmsDiscovery();
+  ui.signinError.hidden = true;
+  ui.fmsConnect.disabled = true;
+  ui.fmsStatus.textContent = 'Connecting...';
+  ui.fmsStatus.hidden = false;
+  try {
+    const conn = await api.createFmsConnection(host, ui.fmsUntrusted.checked);
+    activeFmsConnId = conn.data.connectionId;
+    const listed = await api.listFmsFiles(conn.data.connectionId);
+    const files = listed.data.files ?? [];
+    ui.fmsFile.innerHTML = '';
+    for (const f of files) {
+      const opt = document.createElement('option');
+      opt.value = f.name;
+      opt.textContent = f.name;
+      ui.fmsFile.appendChild(opt);
+    }
+    ui.fmsFileWrap.hidden = files.length === 0;
+    const tlsNote = conn.data.tlsAuthorized ? '' : ' · Unverified TLS';
+    ui.fmsStatus.textContent = `${conn.data.serverHost} (${conn.data.serverVersion})${tlsNote} · ${files.length} file${files.length === 1 ? '' : 's'}`;
+    ui.fmsStatus.hidden = false;
+    if (files.length === 0) {
+      ui.signinError.textContent = 'No hosted files returned by FileMaker Server';
+      ui.signinError.hidden = false;
+    }
+  } catch (err) {
+    clearFmsDiscovery();
+    if (err instanceof ApiError && err.code === 'tls-untrusted') {
+      const raw = host.toLowerCase().replace(/:\d+$/, '');
+      const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === raw);
+      if (matched?.allowInsecureTlsOptIn) ui.fmsTlsWrap.hidden = false;
+    }
+    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Could not connect to FileMaker Server';
+    ui.signinError.hidden = false;
+  } finally {
+    ui.fmsConnect.disabled = false;
+  }
+});
+
 function showSignIn(file?: string, message?: string): void {
   closePanel();
   ui.work.hidden = true;
@@ -92,7 +228,12 @@ function showSignIn(file?: string, message?: string): void {
   const p = ui.signinForm.elements.namedItem('credential') as HTMLInputElement;
   p.value = '';
   if (file !== undefined) f.value = file;
-  (f.value ? (a.value ? p : a) : f).focus();
+  void refreshSources();
+  if (signInSource === 'local') {
+    (f.value ? (a.value ? p : a) : f).focus();
+  } else {
+    ui.fmsHost.focus();
+  }
 }
 
 function showWork(): void {
@@ -102,6 +243,7 @@ function showWork(): void {
 }
 
 ui.signinCancel.addEventListener('click', () => {
+  clearFmsDiscovery();
   if (state.files.size) showWork();
 });
 
@@ -115,10 +257,22 @@ ui.signinForm.addEventListener('submit', async (e) => {
   submit.disabled = true;
   ui.signinError.hidden = true;
   try {
-    const r = await api.signIn(f, a, pw.value);
+    let r: api.Result<api.Signed>;
+    if (signInSource === 'fms-wire') {
+      const selectedFile = ui.fmsFile.value;
+      if (!activeFmsConnId || !selectedFile) {
+        throw new ApiError(400, 'invalid', 'Connect to a FileMaker Server and select a hosted file first');
+      }
+      r = await api.signInRemote(activeFmsConnId, selectedFile, a, pw.value);
+      clearFmsDiscovery();
+    } else {
+      r = await api.signIn(f, a, pw.value);
+    }
     pw.value = '';
-    await addFile({ id: r.data.database.id, name: r.data.database.name, generation: r.generation ?? 0 });
-    await selectFile(r.data.database.id);
+    const d = r.data.database;
+    const displayName = d.sourceKind === 'fms-wire' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
+    await addFile({ id: d.id, name: displayName, generation: r.generation ?? 0, sourceKind: d.sourceKind, sourceLabel: d.sourceLabel, readOnly: d.readOnly });
+    await selectFile(d.id);
   } catch (err) {
     pw.value = '';
     ui.signinError.textContent = err instanceof ApiError ? err.message : 'Sign-in failed';

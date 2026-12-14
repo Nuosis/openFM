@@ -1,5 +1,5 @@
 // Record scans over the vendored reader, typed into NativeValues.
-import type { FmpDatabase, DateStyle } from '../../vendor/fmp12-reader/src/index.ts';
+import type { FmpDatabase, DateStyle, RawRecord } from '../../vendor/fmp12-reader/src/index.ts';
 import type { Cancellation, CatalogTable, NativeRecord } from './types.ts';
 import { typeValue } from './values.ts';
 import { decodeSerialKey } from './encode.ts';
@@ -7,10 +7,19 @@ import { decodeSerialKey } from './encode.ts';
 const CHECK_EVERY = 256;
 
 export function* scanTable(db: FmpDatabase, table: CatalogTable, order: DateStyle, cancel: Cancellation): Generator<NativeRecord> {
+  yield* scanRawRecords(db.rawRecords(table.id), table, order, cancel);
+}
+
+export function* scanRawRecords(
+  raws: Iterable<RawRecord>,
+  table: CatalogTable,
+  order: DateStyle,
+  cancel: Cancellation,
+): Generator<NativeRecord> {
   const byId = new Map(table.fields.map((f) => [f.id, f]));
   let n = 0;
   cancel.check();
-  for (const raw of db.rawRecords(table.id)) {
+  for (const raw of raws) {
     if (++n % CHECK_EVERY === 0) cancel.check();
     const values: NativeRecord['values'] = new Map();
     for (const [fieldId, reps] of raw.values) {

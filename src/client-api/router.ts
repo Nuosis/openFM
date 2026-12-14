@@ -7,8 +7,11 @@ import { authenticate, type Credentials, type Principal } from '../auth/accounts
 import { authorize } from '../auth/authorize.ts';
 import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
 import type { Host } from '../native/host.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
+import { FmsWireError } from '../fms-wire/errors.ts';
+import type { FmsWireSource } from '../fms-wire/read-source.ts';
+import { acquireBindingSnapshot, isRemoteBinding } from './source.ts';
 import type { ServerConfig } from '../server/config.ts';
 import type { Logs } from '../server/logs.ts';
 import { asClientError, ClientError, denied, invalid, notFound, readOnly, signInFailed, stale, tooMany, unauthenticated } from './errors.ts';
@@ -46,6 +49,7 @@ export class FailureLimiter {
 
 export interface Shared {
   host: Host;
+  fmsWire?: FmsWireSource;
   config: ServerConfig;
   logs: Logs;
   sessions: SessionStore;
@@ -125,7 +129,7 @@ export function clientSignIn(s: Shared, req: IncomingMessage, database: string, 
     s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `unknown-database (${via})` });
     throw signInFailed();
   }
-  let lease: { snapshot: Snapshot; release: () => void };
+  let lease: { snapshot: ReadSnapshot; release: () => void };
   try {
     lease = s.host.acquire(cfg.name);
   } catch (e) {
@@ -161,16 +165,20 @@ export function clientSignIn(s: Shared, req: IncomingMessage, database: string, 
  * Acquire the binding's file and verify it is still the generation the principal signed in on; a changed file drops
  * the binding (410), never upgrades it.
  */
-export function useBinding(s: Shared, binding: Binding, ctx: Ctx, drop: () => void): { snapshot: Snapshot; release: () => void } {
+export function useBinding(s: Shared, binding: Binding, ctx: Ctx, drop: () => void): { snapshot: ReadSnapshot; release: () => void } {
   ctx.db = binding.dbId;
   ctx.account = s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
-  let lease;
+  let lease: { snapshot: ReadSnapshot; release: () => void } | undefined;
   try {
-    lease = s.host.acquire(binding.database);
+    lease = acquireBindingSnapshot(s.host, s.fmsWire, binding);
   } catch (e) {
     drop();
     if (e instanceof NativeError) throw stale(`The file is unavailable (${e.code}); sign in again when it is back`);
     throw e;
+  }
+  if (!lease) {
+    drop();
+    throw stale('The remote FileMaker Server session is no longer active; sign in again');
   }
   ctx.generation = lease.snapshot.generation.seq;
   if (lease.snapshot.generation.seq !== binding.generation) {
@@ -186,9 +194,16 @@ export function useBinding(s: Shared, binding: Binding, ctx: Ctx, drop: () => vo
  * leased generation must still be current. A changed or retired file drops the binding (disposing its views) and
  * answers with the stale-generation error instead of a response built from the old generation.
  */
-export function confirmBeforePublish(s: Shared, snapshot: Snapshot, drop: () => void): void {
+export function confirmBeforePublish(s: Shared, snapshot: ReadSnapshot, drop: () => void, binding?: Binding): void {
+  if (binding && isRemoteBinding(binding)) {
+    if (snapshot.isRetired) {
+      drop();
+      throw stale('The remote FileMaker Server session ended while the request ran; sign in again');
+    }
+    return;
+  }
   try {
-    s.host.confirm(snapshot);
+    s.host.confirm(snapshot as import('../native/snapshot.ts').Snapshot);
   } catch (e) {
     if (!(e instanceof NativeError)) throw e;
     drop();
@@ -207,6 +222,10 @@ export function readAuthorized(s: Shared, p: Principal, ctx: Ctx, tableId?: numb
  * anything unrecognised is logged as {unknown}.
  */
 const TEMPLATES: [RegExp, string][] = [
+  [/^sources$/, 'sources'],
+  [/^connections$/, 'connections'],
+  [/^connections\/[^/]+$/, 'connections/{id}'],
+  [/^connections\/[^/]+\/files$/, 'connections/{id}/files'],
   [/^session$/, 'session'],
   [/^agent-token$/, 'agent-token'],
   [/^databases$/, 'databases'],
@@ -239,6 +258,29 @@ const intId = (s: string | undefined, what: string) => {
   if (!s || !/^\d{1,9}$/.test(s)) throw invalid(`${what} must be a native numeric id`);
   return Number(s);
 };
+
+function mapFmsWireError(e: FmsWireError): ClientError {
+  switch (e.code) {
+    case 'host-not-allowed':
+      return new ClientError(403, 'host-not-allowed', e.message);
+    case 'tls-untrusted':
+      return new ClientError(502, 'tls-untrusted', e.message);
+    case 'fms-unreachable':
+      return new ClientError(502, 'fms-unreachable', e.message);
+    case 'protocol-unsupported':
+    case 'protocol-malformed':
+    case 'corba-exception':
+      return new ClientError(502, 'protocol-unsupported', e.message);
+    case 'sign-in-failed':
+      return new ClientError(401, 'sign-in-failed', 'FileMaker Server rejected the account or password [PII:PASSWORD:37]');
+    case 'resource-limit':
+      return new ClientError(429, 'resource-limit', e.message);
+    case 'disconnected':
+      return new ClientError(410, 'stale-generation', e.message);
+    case 'capability-unsupported':
+      return new ClientError(403, 'capability-unsupported', e.message);
+  }
+}
 
 export class ClientRouter {
   private readonly s: Shared;
@@ -275,7 +317,8 @@ export class ClientRouter {
       ctx.route = template(segs);
       await this.route(req, url, segs, ctx, send);
     } catch (e) {
-      const err = asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : new ClientError(500, 'internal', 'internal error'));
+      const fmsErr = e instanceof FmsWireError ? mapFmsWireError(e) : undefined;
+      const err = fmsErr ?? asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : new ClientError(500, 'internal', 'internal error'));
       errorCode = err.code;
       if (err.status === 500) this.s.logs.event('request.fault', { requestId: ctx.requestId, error: e instanceof Error ? e.name : 'unknown' });
       send(err.status, errorEnvelope(ctx.requestId, err.code, err.message), err.headers);
@@ -308,18 +351,88 @@ export class ClientRouter {
     } else if (url.search && !(segs[0] === 'databases' && segs[2] === 'views')) throw invalid('This route takes no query parameters');
     const token = cookieValue(req, COOKIE);
 
+    if (segs[0] === 'sources' && segs.length === 1) {
+      if (method !== 'GET' && method !== 'HEAD') throw new ClientError(405, 'method', 'Use GET', { Allow: 'GET' });
+      const site = req.headers['sec-fetch-site'];
+      if ((req.headers.origin !== undefined && req.headers.origin !== this.s.origin) || (site !== undefined && site !== 'same-origin' && site !== 'none')) throw denied('Sources readback is same-origin only');
+      const local = this.s.host.status().filter((d) => !d.refused).map((d) => ({ name: d.name }));
+      const remoteHosts = this.s.fmsWire?.allowedHostsSummary() ?? [];
+      return send(200, envelope(ctx.requestId, { local, remoteHosts }));
+    }
+
+    if (segs[0] === 'connections') {
+      if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+      if (segs.length === 1 && method === 'POST') {
+        this.checkOrigin(req);
+        const body = await readJson(req, this.s.config.client.maxBodyBytes);
+        if (body.kind !== 'fms-wire') throw invalid('kind must be "fms-wire"');
+        if (typeof body.host !== 'string' || !body.host.trim() || body.host.length > 255) throw invalid('host is required');
+        const acceptUntrustedTls = body.acceptUntrustedTls === true;
+        const conn = await this.s.fmsWire.createConnection(body.host, acceptUntrustedTls);
+        this.s.logs.event('fms-wire.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
+        return send(201, envelope(ctx.requestId, conn));
+      }
+      if (segs.length === 3 && segs[2] === 'files' && method === 'POST') {
+        this.checkOrigin(req);
+        const res = await this.s.fmsWire.listFiles(segs[1]);
+        return send(200, envelope(ctx.requestId, res));
+      }
+      if (segs.length === 2 && method === 'DELETE') {
+        this.checkOrigin(req);
+        this.s.fmsWire.deleteConnection(segs[1]);
+        return send(204, undefined);
+      }
+      throw new ClientError(405, 'method', 'Unsupported connections route or method');
+    }
+
     if (segs[0] === 'session' && segs.length === 1) {
       if (method === 'POST') {
         this.checkOrigin(req);
         const existing = this.s.sessions.get(token, 'browser');
         if (existing && !this.s.sessions.checkCsrf(existing, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
         const body = await readJson(req, this.s.config.client.maxBodyBytes);
-        const { database, creds } = credentialsFrom(body);
-        const binding = clientSignIn(this.s, req, database, creds, ctx, 'browser');
+        let binding: Binding;
+        if (body.kind === 'fms-wire') {
+          if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+          const connectionId = body.connectionId;
+          const file = body.file;
+          const account = body.account;
+          const secret = body[SECRET_FIELD] ?? '';
+          if (typeof connectionId !== 'string' || !connectionId || connectionId.length > 100) throw invalid('connectionId is required');
+          if (typeof file !== 'string' || !file || file.length > 255) throw invalid('file is required');
+          if (typeof account !== 'string' || !account || account.length > 256) throw invalid('account is required');
+          if (typeof secret !== 'string' || secret.length > 512) throw invalid('the credential must be a string');
+          const remote = req.socket.remoteAddress ?? 'unknown';
+          const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+          if (wait) throw tooMany(wait);
+          try {
+            const opened = await this.s.fmsWire.openFileBinding({ connectionId, file, account, secret });
+            binding = opened.binding;
+            ctx.db = binding.dbId;
+            ctx.generation = binding.generation;
+            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/browser]`, generation: binding.generation });
+          } catch (e) {
+            this.s.ipLimiter.fail(`client-ip:${remote}`);
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/browser]` });
+            throw e;
+          }
+        } else {
+          const { database, creds } = credentialsFrom(body);
+          binding = clientSignIn(this.s, req, database, creds, ctx, 'browser');
+        }
         const r = this.s.sessions.bindBrowser(existing ? token : undefined, binding);
         const headers: Record<string, string> = {};
         if (r.token) headers['Set-Cookie'] = `${COOKIE}=${r.token}; Path=/; Secure; HttpOnly; SameSite=Strict`;
-        return send(201, envelope(ctx.requestId, { database: { id: binding.dbId, name: binding.database }, csrfToken: r.csrf }, { generation: binding.generation }), headers);
+        return send(201, envelope(ctx.requestId, {
+          database: {
+            id: binding.dbId,
+            name: binding.database,
+            sourceKind: binding.sourceKind ?? 'local',
+            ...(binding.sourceLabel ? { sourceLabel: binding.sourceLabel } : {}),
+            readOnly: binding.readOnly === true,
+          },
+          csrfToken: r.csrf,
+        }, { generation: binding.generation }), headers);
       }
       if (method === 'DELETE') {
         this.checkOrigin(req);
@@ -344,7 +457,14 @@ export class ClientRouter {
         if ((req.headers.origin !== undefined && req.headers.origin !== this.s.origin) || (site !== undefined && site !== 'same-origin' && site !== 'none')) throw denied('Session readback is same-origin only');
         const session = this.s.sessions.get(token, 'browser');
         if (!session || !token) throw unauthenticated();
-        const databases = [...session.bindings.values()].map((b) => ({ id: b.dbId, name: b.database, generation: b.generation }));
+        const databases = [...session.bindings.values()].map((b) => ({
+          id: b.dbId,
+          name: b.database,
+          generation: b.generation,
+          sourceKind: b.sourceKind ?? 'local',
+          ...(b.sourceLabel ? { sourceLabel: b.sourceLabel } : {}),
+          readOnly: b.readOnly === true,
+        }));
         return send(200, envelope(ctx.requestId, { csrfToken: session.csrf, databases }));
       }
       throw new ClientError(405, 'method', 'Use GET to read the session, POST to sign in and DELETE to sign out', { Allow: 'GET, POST, DELETE' });
@@ -367,7 +487,14 @@ export class ClientRouter {
 
     if (segs.length === 1) {
       if (method !== 'GET' && method !== 'HEAD') throw readOnly();
-      const value = [...session.bindings.values()].map((b) => ({ id: b.dbId, name: b.database, generation: b.generation }));
+      const value = [...session.bindings.values()].map((b) => ({
+        id: b.dbId,
+        name: b.database,
+        generation: b.generation,
+        sourceKind: b.sourceKind ?? 'local',
+        ...(b.sourceLabel ? { sourceLabel: b.sourceLabel } : {}),
+        readOnly: b.readOnly === true,
+      }));
       return send(200, envelope(ctx.requestId, value));
     }
 
@@ -388,7 +515,7 @@ export class ClientRouter {
       }
     };
     try {
-      const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
+      const isReadOnly = isRemoteBinding(binding) || this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
       const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
       const out = (result: unknown, code = 200) => publishTwoPhase(result, (data) => {
         // Budget, size and generation are checked on the final serialized response before anything is published;
@@ -396,7 +523,7 @@ export class ClientRouter {
         rc.cancellation.check();
         const buf = Buffer.from(json(envelope(ctx.requestId, data, { generation: lease.snapshot.generation.seq })), 'utf8');
         if (buf.length > this.s.config.client.maxResponseBytes) throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; request a smaller page`);
-        confirmBeforePublish(this.s, lease.snapshot, drop);
+        confirmBeforePublish(this.s, lease.snapshot, drop, binding);
         // The deadline may pass during serialization: check again immediately before the synchronous commit.
         rc.cancellation.check();
         return () => send(code, buf);
@@ -407,6 +534,9 @@ export class ClientRouter {
       if (stateChanging) {
         this.checkOrigin(req);
         if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
+      }
+      if (isRemoteBinding(binding) && (resource === 'records' || resource === 'design' || resource === 'scripts')) {
+        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server connections are read-only in Phase 1');
       }
       if (resource === 'records') {
         if (method === 'POST' && segs.length === 3) {
@@ -501,7 +631,14 @@ export class ClientRouter {
       }
       if (resource === 'assets') throw new ClientError(501, 'unsupported:assets', 'Native image assets are not served yet');
       if (resource === 'views') {
-        if (segs.length === 3 && method === 'POST') return out(await this.s.ops.openView(rc, await readJson(req, this.s.config.client.maxBodyBytes)), 201);
+        if (segs.length === 3 && method === 'POST') {
+          const viewReq = await readJson(req, this.s.config.client.maxBodyBytes);
+          if (lease.snapshot.prepareForLayout && typeof viewReq.layoutId === 'number') {
+            const changed = await lease.snapshot.prepareForLayout(viewReq.layoutId);
+            if (changed) this.s.ops.discardScope(binding.scope);
+          }
+          return out(await this.s.ops.openView(rc, viewReq), 201);
+        }
         const viewId = id;
         if (!viewId || viewId.length > 100) throw invalid('viewId is required');
         const cursor = url.searchParams.get('cursor') ?? undefined;

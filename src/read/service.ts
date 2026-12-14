@@ -7,7 +7,7 @@
 //      denied / error state. Nothing is coerced through JS Number and nothing failed is shown as empty.
 // Views are ephemeral and never write the file. Design inspection is served by src/read/inspect.ts.
 import type { Host } from '../native/host.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import type { Cancellation, NativeRecord, NativeValue } from '../native/types.ts';
 import type { ObjectPresentation, PortalDescriptor, RenderModel, RenderObject, ThemePresentation } from '../native/presentation-types.ts';
 import { objectPresentation, type RuleOutcome } from '../calc/presentation.ts';

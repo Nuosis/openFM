@@ -8,7 +8,7 @@ import { NameTable, parse, type Node as Ast } from '../../vendor/fmp12-calc/src/
 import type { Schema, Field } from '../../vendor/fmp12-reader/src/index.ts';
 import type { PresentationAccess } from '../auth/presentation-policy.ts';
 import type { RenderObject } from '../native/presentation-types.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import { notFound } from './errors.ts';
 import type { ReadRequestContext } from './service.ts';
 

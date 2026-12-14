@@ -1,0 +1,31 @@
+// Shared read-only snapshot interface implemented by both local Snapshot (src/native/snapshot.ts)
+// and remote FmsWireSnapshot (src/fms-wire/snapshot.ts). Disk writer paths stay on local Snapshot/Host only.
+import type { Schema } from '../../vendor/fmp12-reader/src/index.ts';
+import type { SavedGlobals } from './globals.ts';
+import type { Presentation } from './layouts.ts';
+import type { FieldDefinition, SecurityNodes } from './snapshot.ts';
+import type { Cancellation, Catalog, CatalogTable, Generation, NativeRecord } from './types.ts';
+
+export interface ReadSnapshot {
+  readonly database: string;
+  readonly generation: Generation;
+  readonly isRetired: boolean;
+
+  catalog(): Catalog;
+  presentation(cancel?: Cancellation): Presentation;
+  savedGlobals(): SavedGlobals;
+  fieldDefinitions(): Map<number, Map<number, FieldDefinition>>;
+  designSchema(): Schema;
+  security(): SecurityNodes;
+  table(tableId: number): CatalogTable;
+  scan(tableId: number, cancel: Cancellation): Generator<NativeRecord>;
+  scanText(tableId: number, cancel: Cancellation): Generator<{ id: number; values: Map<number, string[]> }>;
+  record(tableId: number, id: number, cancel: Cancellation): NativeRecord | undefined;
+  lease(): () => void;
+  retire(): void;
+
+  /** Optional async pre-materialization hooks for remote wire snapshots (called before sync publishTwoPhase). */
+  prepareTable?(tableId: number): Promise<boolean | void>;
+  prepareForLayout?(layoutId: number): Promise<boolean | void>;
+  onMaterializationChanged?(fn: () => void): () => void;
+}

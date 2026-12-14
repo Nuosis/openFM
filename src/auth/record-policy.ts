@@ -3,7 +3,7 @@
 import { prepare, type Prepared } from '../calc/capabilities.ts';
 import { LIMITS, type CalcContext } from '../calc/context.ts';
 import { CalcRefusal, evaluate, truthy } from '../calc/evaluate.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import { cancellation, type Cancellation, type NativeRecord } from '../native/types.ts';
 import { Resolver } from '../read/relationships.ts';
 import type { Principal } from './accounts.ts';

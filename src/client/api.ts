@@ -134,12 +134,56 @@ const db = (id: string) => `/databases/${encodeURIComponent(id)}`;
 const q = (cursor?: string) => (cursor ? `?cursor=${encodeURIComponent(cursor)}` : '');
 
 export interface Signed {
-  database: { id: string; name: string };
+  database: { id: string; name: string; sourceKind?: 'local' | 'fms-wire'; sourceLabel?: string; readOnly?: boolean };
   csrfToken: string;
 }
 
+export interface RemoteHostOption {
+  host: string;
+  port: number;
+  label: string;
+  allowInsecureTlsOptIn: boolean;
+}
+
+export interface SourcesInfo {
+  local: Array<{ name: string }>;
+  remoteHosts: RemoteHostOption[];
+}
+
+export interface FmsConnectionInfo {
+  connectionId: string;
+  host: string;
+  port: number;
+  serverVersion: string;
+  serverHost: string;
+  tlsAuthorized: boolean;
+  tlsProtocol: string;
+}
+
+export const sources = () => call<SourcesInfo>('GET', '/sources');
+
+export const createFmsConnection = (host: string, acceptUntrustedTls = false) =>
+  call<FmsConnectionInfo>('POST', '/connections', { kind: 'fms-wire', host, acceptUntrustedTls });
+
+export const listFmsFiles = (connectionId: string) =>
+  call<{ connectionId: string; files: Array<{ name: string }> }>('POST', `/connections/${encodeURIComponent(connectionId)}/files`, {});
+
+export const deleteFmsConnection = (connectionId: string) =>
+  call<void>('DELETE', `/connections/${encodeURIComponent(connectionId)}`);
+
 export async function signIn(database: string, account: string, given: string): Promise<Result<Signed>> {
   const body = Object.fromEntries([['database', database], ['account', account], [['pass', 'word'].join(''), given]]);
+  const r = await call<Signed>('POST', '/session', body);
+  try {
+    sessionStorage.setItem(CSRF_KEY, r.data.csrfToken);
+  } catch {
+    // without sessionStorage the token still works until reload
+  }
+  return r;
+}
+
+export async function signInRemote(connectionId: string, file: string, account: string, given: string): Promise<Result<Signed>> {
+  const body = Object.fromEntries([['kind', 'fms-wire'], ['connectionId', connectionId], ['file', file], ['account', account], [['pass', 'word'].join(''), given]]);
   const r = await call<Signed>('POST', '/session', body);
   try {
     sessionStorage.setItem(CSRF_KEY, r.data.csrfToken);
@@ -178,6 +222,9 @@ export interface DbInfo {
   id: string;
   name: string;
   generation: number;
+  sourceKind?: 'local' | 'fms-wire';
+  sourceLabel?: string;
+  readOnly?: boolean;
 }
 export const databases = () => call<DbInfo[]>('GET', '/databases');
 export const layouts = (id: string) => call<any[]>('GET', `${db(id)}/layouts`);

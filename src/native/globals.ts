@@ -21,19 +21,35 @@ export interface SavedGlobal {
 export type SavedGlobals = Map<number, Map<number, SavedGlobal>>;
 
 export function readSavedGlobals(db: FmpDatabase, catalog: Catalog, order: DateStyle): SavedGlobals {
+  const byTable = new Map<number, Map<number, string[]> | Error>();
+  for (const table of catalog.tables) {
+    if (!table.fields.some((f) => f.global)) continue;
+    try {
+      byTable.set(table.id, db.rawGlobals(table.id));
+    } catch (e) {
+      byTable.set(table.id, e as Error);
+    }
+  }
+  return readSavedGlobalsFromMap(byTable, catalog, order);
+}
+
+export function readSavedGlobalsFromMap(
+  rawByTable: Map<number, Map<number, string[]> | Error>,
+  catalog: Catalog,
+  order: DateStyle,
+): SavedGlobals {
   const out: SavedGlobals = new Map();
   for (const table of catalog.tables) {
     const globals = table.fields.filter((f) => f.global);
     if (!globals.length) continue;
     const byField = new Map<number, SavedGlobal>();
-    let raw: Map<number, string[]>;
-    try {
-      raw = db.rawGlobals(table.id);
-    } catch (e) {
-      for (const f of globals) byField.set(f.id, { tableId: table.id, fieldId: f.id, values: [], capability: unsupported(`global-storage-undecoded:${(e as Error).message.slice(0, 80)}`) });
+    const entry = rawByTable.get(table.id);
+    if (entry instanceof Error) {
+      for (const f of globals) byField.set(f.id, { tableId: table.id, fieldId: f.id, values: [], capability: unsupported(`global-storage-undecoded:${entry.message.slice(0, 80)}`) });
       out.set(table.id, byField);
       continue;
     }
+    const raw = entry ?? new Map<number, string[]>();
     for (const f of globals) {
       if (f.type === 'container') {
         byField.set(f.id, { tableId: table.id, fieldId: f.id, values: [], capability: unsupported('global-container') });

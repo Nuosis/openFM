@@ -1,6 +1,6 @@
 // openFM PWA service worker — caches ONLY static /app/ shell assets.
 // Never caches authenticated /api/, /fmi/, or /mcp responses or any non-GET request.
-const CACHE = 'openfm-shell-v1';
+const CACHE = 'openfm-shell-v2';
 const SHELL = [
   './',
   './index.html',

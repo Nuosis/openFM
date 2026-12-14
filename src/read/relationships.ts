@@ -8,7 +8,7 @@
 // - A global on the left side reads the session's saved global (C1a never edits globals). A global, unstored
 //   calculation, summary or container used as a match key on the right side is refused (FileMaker cannot index it).
 // - Stored text that cannot be typed as its field type is a decode error for any join that needs it.
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import type { Cancellation, CatalogField, NativeRecord, NativeValue } from '../native/types.ts';
 import type { RelationshipSupport } from '../native/layouts.ts';
 import { pathBetween } from '../native/layouts.ts';
@@ -31,6 +31,11 @@ export function resolverFor(snapshot: Snapshot): Resolver {
   let r = caches.get(snapshot);
   if (!r) caches.set(snapshot, (r = new Resolver(snapshot)));
   return r;
+}
+
+/** Invalidate any cached Resolver for a snapshot whose underlying materialized tables were refreshed. */
+export function invalidateResolver(snapshot: Snapshot): void {
+  caches.delete(snapshot);
 }
 
 export function decodeError(table: number, field: number, recordId: number): ReadError {

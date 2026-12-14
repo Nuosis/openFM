@@ -7,6 +7,7 @@ import { readSavedGlobals, type SavedGlobals } from './globals.ts';
 import { Presentation } from './layouts.ts';
 import { scanTable } from './records.ts';
 import { NativeError, type Cancellation, type Catalog, type CatalogTable, type Generation, type NativeRecord } from './types.ts';
+import type { ReadSnapshot } from './read-snapshot.ts';
 import { buildWriteCatalog, type WriteCatalog } from './write-catalog.ts';
 
 /** Calculation and summary definitions of one field (server side only). */
@@ -35,7 +36,7 @@ function fdSource(fd: number, size: number): BlockSource {
   };
 }
 
-export class Snapshot {
+export class Snapshot implements ReadSnapshot {
   readonly database: string;
   readonly generation: Generation;
   private readonly fd: number;

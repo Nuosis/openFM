@@ -5,7 +5,7 @@
 // parts keyed 1, 2, ... (key 0 holds rich-text formatting). Repetitions of a
 // repeating field use a two-byte key: field id, then repetition number (2+).
 
-import { pathInt, pathValue } from './chunks.ts';
+import { pathInt, pathValue, type Chunk } from './chunks.ts';
 import { decodeTextExact } from './scsu.ts';
 import type { FmpFile } from './file.ts';
 
@@ -34,16 +34,38 @@ export function decodeFieldKey(key: number, wide: boolean, fieldIds: Set<number>
 }
 
 export function* readRecords(file: FmpFile, tableId: number, fieldIds: Set<number>): Generator<RawRecord> {
-  yield* readStoredValues(file, tableId, fieldIds, 5);
+  yield* readStoredValuesFromChunks(file.chunks(undefined, [tableId, 5]), tableId, fieldIds, 5);
+}
+
+export function* readRecordsFromChunks(
+  chunks: Iterable<{ path: Uint8Array[]; chunk: Chunk }>,
+  tableId: number,
+  fieldIds: Set<number>,
+): Generator<RawRecord> {
+  yield* readStoredValuesFromChunks(chunks, tableId, fieldIds, 5);
 }
 
 /** Saved global values use the same field encoding at [table].8, without a record id. */
 export function readGlobals(file: FmpFile, tableId: number, fieldIds: Set<number>): Map<number, string[]> {
   if (!fieldIds.size) return new Map();
-  return readStoredValues(file, tableId, fieldIds, 8).next().value?.values ?? new Map();
+  return readStoredValuesFromChunks(file.chunks(undefined, [tableId, 8]), tableId, fieldIds, 8).next().value?.values ?? new Map();
 }
 
-function* readStoredValues(file: FmpFile, tableId: number, fieldIds: Set<number>, section: 5 | 8): Generator<RawRecord> {
+export function readGlobalsFromChunks(
+  chunks: Iterable<{ path: Uint8Array[]; chunk: Chunk }>,
+  tableId: number,
+  fieldIds: Set<number>,
+): Map<number, string[]> {
+  if (!fieldIds.size) return new Map();
+  return readStoredValuesFromChunks(chunks, tableId, fieldIds, 8).next().value?.values ?? new Map();
+}
+
+function* readStoredValuesFromChunks(
+  chunks: Iterable<{ path: Uint8Array[]; chunk: Chunk }>,
+  tableId: number,
+  fieldIds: Set<number>,
+  section: 5 | 8,
+): Generator<RawRecord> {
   const depth = section === 5 ? 3 : 2;
   let current: RawRecord | undefined;
   // Long value being assembled: parts by ordinal.
@@ -76,7 +98,7 @@ function* readStoredValues(file: FmpFile, tableId: number, fieldIds: Set<number>
     longParts = new Map();
   };
 
-  for (const { path, chunk } of file.chunks(undefined, [tableId, section])) {
+  for (const { path, chunk } of chunks) {
     const top = path.length ? pathValue(path[0]) : undefined;
     if (top !== tableId) {
       if (seenTable && top !== undefined && top > tableId) break;

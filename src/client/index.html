@@ -46,7 +46,29 @@
   <section id="signin" class="signin" hidden>
     <form id="signin-form" autocomplete="on">
       <div class="signin-brand"><img src="openfm-mark.svg" alt="openFM" width="44" height="44"><h1>open<strong>FM</strong></h1></div>
-      <label>File <input name="database" type="text" required maxlength="100" autocomplete="off" spellcheck="false"></label>
+      <div class="source-tabs" role="tablist" aria-label="Source">
+        <button id="src-local" type="button" role="tab" aria-selected="true" class="active">openFM</button>
+        <button id="src-fms" type="button" role="tab" aria-selected="false">FileMaker Server</button>
+      </div>
+      <div id="local-fields">
+        <label>File <input name="database" type="text" required maxlength="100" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <div id="fms-fields" hidden>
+        <div id="fms-chips" class="fms-chips" hidden></div>
+        <label>Host
+          <div class="fms-host-row">
+            <input id="fms-host" name="fmsHost" type="text" maxlength="255" placeholder="host:5003" autocomplete="off" spellcheck="false">
+            <button id="fms-connect" type="button">Connect</button>
+          </div>
+        </label>
+        <label id="fms-tls-wrap" class="fms-tls-opt" hidden>
+          <input id="fms-untrusted" type="checkbox"> Allow unverified certificate
+        </label>
+        <p id="fms-status" class="fms-status" hidden></p>
+        <label id="fms-file-wrap" hidden>Hosted file
+          <select id="fms-file" name="fmsFile"></select>
+        </label>
+      </div>
       <label>Account <input name="account" type="text" required maxlength="256" autocomplete="username" spellcheck="false"></label>
       <label>Password <input name="credential" type="password" maxlength="512" autocomplete="current-password"></label>
       <p id="signin-error" class="error" role="alert" hidden></p>

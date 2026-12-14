@@ -3,7 +3,7 @@
 // UnsupportedPolicy and denies fail-closed. Decisions come from raw native bytes, never from privilege-set names.
 import { createHash } from 'node:crypto';
 import { calcTokens, decodeCalc, pathValue, schemaFieldNamer, type Node } from '../../vendor/fmp12-reader/src/index.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 
 export type FieldAccess = 'modifiable' | 'viewable' | 'no-access';
 

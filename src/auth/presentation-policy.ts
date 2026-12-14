@@ -13,7 +13,7 @@
 // Client channel admission (fmwebdirect/fmapp, coordinator decision B7) happens at sign-in in accounts.ts; this module
 // re-derives the layout grant from bytes on every use, so a principal can never carry a stale or widened grant.
 import type { Node } from '../../vendor/fmp12-reader/src/index.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import type { Cancellation } from '../native/types.ts';
 import { denied, type CapabilityState, type FieldBinding, type LayoutSummary, type PortalDescriptor, type RenderModel, type RenderObject, type ValueListDescriptor } from '../native/presentation-types.ts';
 import type { Principal } from './accounts.ts';

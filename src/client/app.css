@@ -176,3 +176,62 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .signin-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .signin-brand h1 { margin: 0; font-size: 24px; letter-spacing: -0.03em; font-weight: 500; }
 .signin-brand h1 strong { font-weight: 800; color: var(--accent, #38bdf8); }
+
+/* FileMaker Server native wire source selector */
+.source-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.14));
+  margin-bottom: 12px;
+}
+.source-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.source-tabs button.active {
+  background: var(--surface, #1e293b);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+.fms-host-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.fms-host-row input {
+  flex: 1;
+}
+.fms-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.fms-chip {
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.fms-tls-opt {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-top: 6px;
+}
+.fms-tls-opt input {
+  width: auto !important;
+}
+.fms-status {
+  font-size: 12px;
+  opacity: 0.85;
+  margin: 6px 0 8px;
+}

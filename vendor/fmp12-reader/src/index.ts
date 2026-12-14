@@ -10,7 +10,7 @@ export { FmpFile, FmpError, BLOCK_SIZE, bufferSource, fileSource, type Header, t
 export { decodePayload, pathValue, pathInt, type Chunk } from './chunks.ts';
 export { decodeScsu, decodeText, decodeTextExact, inspectText } from './scsu.ts';
 export { buildTree, Node, segmentOf, type Segment } from './tree.ts';
-export { readRecords, readGlobals, decodeFieldKey, type RawRecord } from './records.ts';
+export { readRecords, readRecordsFromChunks, readGlobals, readGlobalsFromChunks, decodeFieldKey, type RawRecord } from './records.ts';
 export { typedValue, parseDate, parseTime, parseTimestamp, inferDateOrder, inferDatePadding, dateOrderOf, type DateStyle, type DateOrder, type Value } from './values.ts';
 export { scriptStepName, scriptStepId, SCRIPT_STEP_NAMES } from './script-steps.ts';
 export * from './script-params.ts';
@@ -150,6 +150,6 @@ export class FmpDatabase {
     }
   }
 }
-export { readLayoutDesigns, decodeMergeFields, readThemes, readFonts, type LayoutDesign, type LayoutDesigns, type LayoutComponent, type LayoutView, readLayoutView, readViewsAllowed, readTabOrder, type LayoutObject, type LayoutPart, type PartOptions, type ObjectKind, type ObjectStyle, type FieldRef as LayoutFieldRef, type Condition, type DataFormat, type ContainerFormat, CONTAINER_FORMAT_CODES, type NumberFormat, type DateFormat, type TimeFormat, type FieldDisplay, type FieldBehavior, type FieldEntry, readFieldBehavior, buttonFile, type PartKind, type Bounds, type ButtonAction, type IconDisplay, type ScriptTrigger, type TriggerMode, type WebViewerOptions, webViewerOptions, webViewerFlags, WEB_VIEWER_DEFAULTS, ROTATABLE_KINDS, quarterTurn } from './layouts.ts';
+export { readLayoutDesigns, readLayoutDesignsFromTree, decodeMergeFields, readThemes, readThemesFromTree, readFonts, readFontsFromTree, type LayoutDesign, type LayoutDesigns, type LayoutComponent, type LayoutView, readLayoutView, readViewsAllowed, readTabOrder, type LayoutObject, type LayoutPart, type PartOptions, type ObjectKind, type ObjectStyle, type FieldRef as LayoutFieldRef, type Condition, type DataFormat, type ContainerFormat, CONTAINER_FORMAT_CODES, type NumberFormat, type DateFormat, type TimeFormat, type FieldDisplay, type FieldBehavior, type FieldEntry, readFieldBehavior, buttonFile, type PartKind, type Bounds, type ButtonAction, type IconDisplay, type ScriptTrigger, type TriggerMode, type WebViewerOptions, webViewerOptions, webViewerFlags, WEB_VIEWER_DEFAULTS, ROTATABLE_KINDS, quarterTurn } from './layouts.ts';
 export { readTheme, readRules, withStyleGaps, withStyleProbe, type StyleGap, fontStack, cssText, STYLE_ELEMENTS, STYLE_PARTS, STYLE_STATES, type Theme, type ThemeStyle, type StyleRule, type FontTable } from './styles.ts';
 export { Pb, pbParse, type PbField } from './proto.ts';

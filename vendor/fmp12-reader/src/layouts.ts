@@ -1315,8 +1315,7 @@ function readTableView(design: Node | undefined, schema: Schema | undefined, fon
   return cols.sort((a, b) => a.left - b.left).map(({ field, width }) => ({ field, width }));
 }
 
-export function readFonts(file: FmpFile): FontTable {
-  const root = buildTree(file, () => true, file.chunks(undefined, [25, 5]));
+export function readFontsFromTree(root: Node): FontTable {
   const fonts: FontTable = new Map();
   for (const [id, f] of root.child(25, 5)?.numbered() ?? []) {
     const name = f.text(16);
@@ -1325,8 +1324,12 @@ export function readFonts(file: FmpFile): FontTable {
   return fonts;
 }
 
-export function readThemes(file: FmpFile, fonts: FontTable = readFonts(file)): Theme[] {
-  const root = buildTree(file, () => true, file.chunks(undefined, [6, 5]));
+export function readFonts(file: FmpFile): FontTable {
+  const root = buildTree(file, () => true, file.chunks(undefined, [25, 5]));
+  return readFontsFromTree(root);
+}
+
+export function readThemesFromTree(root: Node, fonts: FontTable = readFontsFromTree(root)): Theme[] {
   const themes: Theme[] = [];
   for (const [id, t] of root.child(6, 5)?.numbered() ?? []) {
     const theme = readTheme(id, t.text(10) ?? t.name ?? '', t.child(22)?.longBytes() ?? blob(t, 22), fonts);
@@ -1337,15 +1340,37 @@ export function readThemes(file: FmpFile, fonts: FontTable = readFonts(file)): T
   return themes;
 }
 
+export function readThemes(file: FmpFile, fonts: FontTable = readFonts(file)): Theme[] {
+  const root = buildTree(file, () => true, file.chunks(undefined, [6, 5]));
+  return readThemesFromTree(root, fonts);
+}
+
+/** Decodes every layout's design from a materialized metadata/layout tree. */
+export function readLayoutDesignsFromTree(root: Node, schema?: Schema, only?: Set<number>): LayoutDesigns {
+  const fonts = readFontsFromTree(root);
+  const themes = readThemesFromTree(root, fonts);
+  return readLayoutDesignsInternal(root, fonts, themes, schema, only);
+}
+
 /** Decodes every layout's design. Pass the schema to resolve names. */
 export function readLayoutDesigns(file: FmpFile, schema?: Schema, only?: Set<number>): LayoutDesigns {
   const fonts = readFonts(file);
   const themes = readThemes(file, fonts);
+  const root = buildTree(file, () => true, file.chunks(undefined, [4, 5]));
+  return readLayoutDesignsInternal(root, fonts, themes, schema, only);
+}
+
+function readLayoutDesignsInternal(
+  root: Node,
+  fonts: FontTable,
+  themes: Theme[],
+  schema?: Schema,
+  only?: Set<number>,
+): LayoutDesigns {
   const formula = formulaReader(schema);
   const index = schema && schemaIndex(schema);
   const ids = only ?? (schema ? new Set(schema.layouts.map((l) => l.id)) : undefined);
   const layouts: LayoutDesign[] = [];
-  const root = buildTree(file, () => true, file.chunks(undefined, [4, 5]));
   for (const [id, l] of root.child(4, 5)?.numbered() ?? []) {
     if (ids && !ids.has(id)) continue;
     const settings = Pb.parse(blob(l, 2));

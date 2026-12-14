@@ -15,7 +15,7 @@
 //   those two whole forms are admitted, with the observed tail 02 01 00 02 01 00 01 7a; anything else refuses.
 // - Relationship joins. Raw predicate operator bytes 00 (FileMaker XML "Equal") and 06 ("CartesianProduct") are
 //   labelled; others are unsupported. Sorted relationships are unsupported (their sort spec is not decoded).
-import { buildTree, metadataTree, pathValue, readLayoutDesigns, withStyleProbe, type FmpDatabase, type FmpFile, type Theme, type LayoutDesign as ReaderDesign, type LayoutObject as ReaderObject, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
+import { buildTree, metadataTree, pathValue, readLayoutDesigns, readLayoutDesignsFromTree, withStyleProbe, type FmpDatabase, type FmpFile, type Theme, type LayoutDesign as ReaderDesign, type LayoutObject as ReaderObject, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import {
   SUPPORTED, unsupported,
   type CapabilityState, type ConditionRule, type FieldBinding, type HideState, type LayoutDesign, type LayoutSummary, type ObjectFormulas,
@@ -166,7 +166,8 @@ export class Presentation {
   private readonly layoutNodes: Node | undefined;
   private readonly readerDesigns: Map<number, ReaderDesign>;
   private readonly catalogRef: Catalog;
-  private readonly file: FmpFile;
+  private readonly file?: FmpFile;
+  private readonly treeRoot?: Node;
   private readonly schema: Schema;
   private readonly themes: Map<number, Theme>;
   private themeGapCache?: Map<number, { byPath: ThemeGaps; counts: Map<number, number> }>;
@@ -178,19 +179,27 @@ export class Presentation {
    * all layout designs in one call that cannot be interrupted; when that call finishes past the deadline the caller
    * still caches this instance (the work is reusable) and the request fails with the explicit cancellation error.
    */
-  constructor(db: FmpDatabase, catalog: Catalog, cancel?: Cancellation) {
+  constructor(db: FmpDatabase, catalog: Catalog, cancel?: Cancellation);
+  constructor(tree: { root: Node; schema: Schema }, catalog: Catalog, cancel?: Cancellation);
+  constructor(source: FmpDatabase | { root: Node; schema: Schema }, catalog: Catalog, cancel?: Cancellation) {
     this.catalogRef = catalog;
-    const schema = db.schema;
-    const meta = metadataTree(db.file);
+    const isTree = 'root' in source;
+    const schema = source.schema;
+    const meta = isTree ? source.root : metadataTree(source.file);
     this.relationships = relationshipSupport(meta, schema, catalog);
     const lists = valueLists(meta, catalog);
     cancel?.check();
-    const decoded = readLayoutDesigns(db.file, schema);
+    const decoded = isTree ? readLayoutDesignsFromTree(source.root, schema) : readLayoutDesigns(source.file, schema);
     this.readerDesigns = new Map(decoded.layouts.map((l) => [l.id, l]));
-    this.file = db.file;
+    if (isTree) {
+      this.treeRoot = source.root;
+      this.layoutNodes = source.root.child(4, 5);
+    } else {
+      this.file = source.file;
+      this.layoutNodes = buildTree(source.file, () => true, source.file.chunks(undefined, [4, 5])).child(4, 5);
+    }
     this.schema = schema;
     this.themes = new Map(decoded.themes.map((t) => [t.id, t]));
-    this.layoutNodes = buildTree(db.file, () => true, db.file.chunks(undefined, [4, 5])).child(4, 5);
     const themes: ThemeSummary[] = decoded.themes.map((t) => ({ id: t.id, name: t.internalName ?? t.name, ...(t.name ? { displayName: t.name } : {}) }));
     const occ = new Map(catalog.occurrences.map((o) => [o.id, o]));
     const layouts: LayoutSummary[] = schema.layouts.map((l) => {
@@ -200,6 +209,10 @@ export class Presentation {
       return { id: l.id, name: l.name, ...(o ? { occurrenceId: o.id, tableId: o.tableId } : {}), view: d?.view ?? 'form', ...(d?.themeId !== undefined ? { themeId: d.themeId } : {}), capability };
     });
     this.summary = { layouts, valueLists: lists, themes };
+  }
+
+  static fromTree(root: Node, schema: Schema, catalog: Catalog, cancel?: Cancellation): Presentation {
+    return new Presentation({ root, schema }, catalog, cancel);
   }
 
   catalog(): PresentationCatalog {
@@ -216,7 +229,7 @@ export class Presentation {
     if (!this.themeGapCache) {
       // Scan each compiled theme sheet directly (B1c): named-style gaps are kept apart from element defaults.
       const out = new Map<number, { byPath: ThemeGaps; counts: Map<number, number> }>();
-      const root = buildTree(this.file, () => true, this.file.chunks(undefined, [6, 5]));
+      const root = this.treeRoot ?? buildTree(this.file!, () => true, this.file!.chunks(undefined, [6, 5]));
       for (const [id, t] of root.child(6, 5)?.numbered() ?? []) {
         const sheet = t.segments.get(22) ?? t.kv.get(22) ?? t.child(22)?.longBytes();
         const { gaps, counts } = scanThemeSheet(sheet);
@@ -233,7 +246,7 @@ export class Presentation {
     if (!g) {
       const found = { objects: new Map<number, GapEntry[]>(), layout: [] as GapEntry[] };
       const seen = new Set<string>();
-      withStyleProbe(() => readLayoutDesigns(this.file, this.schema, new Set([layoutId])), (x) => {
+      withStyleProbe(() => (this.treeRoot ? readLayoutDesignsFromTree(this.treeRoot, this.schema, new Set([layoutId])) : readLayoutDesigns(this.file!, this.schema, new Set([layoutId]))), (x) => {
         if (x.known || x.theme !== undefined) return;
         // The table view decodes objects a second time: keep one entry per object/property/part/state/value.
         const key = `${x.object}|${x.id}|${x.part}|${x.state}|${JSON.stringify(x.value)}`;

@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Host } from '../native/host.ts';
-import type { Snapshot } from '../native/snapshot.ts';
+import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import type { Cancellation } from '../native/types.ts';
 import type { Principal } from '../auth/accounts.ts';
 import { authorize, authorizeWritePolicy } from '../auth/authorize.ts';
@@ -29,7 +29,7 @@ import { ClientError, denied, invalid, notFound, unsupported } from './errors.ts
 import { designAdmission, listLayouts, presentationAccess, renderModel, valueListFor, type InspectKind, type PresentationAccess } from '../auth/presentation-policy.ts';
 
 export interface ReadRequestContext {
-  snapshot: Snapshot;
+  snapshot: ReadSnapshot;
   principal: Principal;
   requestId: string;
   cancellation: Cancellation;
