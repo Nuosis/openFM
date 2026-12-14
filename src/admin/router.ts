@@ -940,11 +940,26 @@ export class AdminRouter {
           if (!currentDb) {
             throw new AdminHttpError(409, 'database-changed', `Database ${name} was removed while uploading`, '301');
           }
+          const priorCfg = this.deps.host.databases().find((d) => d.name.toLowerCase() === currentDb.name.toLowerCase());
           const prior = {
             name: currentDb.name,
             file: currentDb.file,
             wasOpen: currentDb.isOpen,
             readOnly: currentDb.readOnly,
+            ...(priorCfg?.devGrantFmodataToFullAccess !== undefined
+              ? { devGrantFmodataToFullAccess: priorCfg.devGrantFmodataToFullAccess }
+              : {}),
+            ...(priorCfg?.devGrantClientToFullAccess !== undefined
+              ? { devGrantClientToFullAccess: priorCfg.devGrantClientToFullAccess }
+              : {}),
+          };
+          const preservedDevGrants = {
+            ...(prior.devGrantFmodataToFullAccess !== undefined
+              ? { devGrantFmodataToFullAccess: prior.devGrantFmodataToFullAccess }
+              : {}),
+            ...(prior.devGrantClientToFullAccess !== undefined
+              ? { devGrantClientToFullAccess: prior.devGrantClientToFullAccess }
+              : {}),
           };
           const oldTargetPath = join(this.deps.host.root, ...prior.file.split('/'));
           const samePath = prior.file.toLowerCase() === relPath.toLowerCase();
@@ -971,7 +986,7 @@ export class AdminRouter {
             syncDirectory(parentDir);
 
             const dbStatus = await this.deps.host.addDatabase(
-              { name, file: relPath, readOnly, closed: !shouldOpen },
+              { name, file: relPath, readOnly, closed: !shouldOpen, ...preservedDevGrants },
               { open: shouldOpen, rollbackOnOpenFailure: true },
             );
             addedNew = true;
@@ -1023,7 +1038,7 @@ export class AdminRouter {
             }
             try {
               await this.deps.host.addDatabase(
-                { name: prior.name, file: prior.file, readOnly: prior.readOnly, closed: !prior.wasOpen },
+                { name: prior.name, file: prior.file, readOnly: prior.readOnly, closed: !prior.wasOpen, ...preservedDevGrants },
                 { open: prior.wasOpen, rollbackOnOpenFailure: false },
               );
               await this.persistConfig();
