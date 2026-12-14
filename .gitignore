@@ -18,6 +18,8 @@ node_modules/
 !evidence/oracle/*.log
 # run routing metadata (session ids)
 runs/**/.vault_route.json
+# Private assessment outputs and disposable probes; see docs/assessment-artifacts.md.
+/runs/
 # client build output (node ops/client/build.mjs)
 /build/
 __pycache__/
