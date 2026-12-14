@@ -331,18 +331,22 @@ class OpenFMAdminClient:
         file_name: str | None = None,
         open_db: bool = True,
         read_only: bool = False,
+        replace: bool = False,
     ) -> dict[str, Any]:
         p = Path(local_path).resolve()
         if not p.is_file():
             raise OpenFMError(400, f"Local file not found: {p}")
         db_name = name or p.stem
         remote_file = file_name or p.name
-        qs = urllib.parse.urlencode({
+        params = {
             "name": db_name,
             "file": remote_file,
             "open": "true" if open_db else "false",
             "readOnly": "true" if read_only else "false",
-        })
+        }
+        if replace:
+            params["replace"] = "true"
+        qs = urllib.parse.urlencode(params)
         size = p.stat().st_size
         headers = {
             **self._auth_header(),
@@ -351,6 +355,28 @@ class OpenFMAdminClient:
         }
         with p.open("rb") as fh:
             _, _, payload = self._request("POST", f"/databases/upload?{qs}", headers=headers, body=fh)
+        resp = (payload or {}).get("response") or {}
+        return dict(resp.get("database") or resp)
+
+    def register_database(
+        self,
+        *,
+        name: str,
+        file_name: str,
+        open_db: bool = True,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _, _, payload = self._request(
+            "POST",
+            "/databases/register",
+            headers=self._auth_header(),
+            body={
+                "name": name,
+                "file": file_name,
+                "open": bool(open_db),
+                "readOnly": bool(read_only),
+            },
+        )
         resp = (payload or {}).get("response") or {}
         return dict(resp.get("database") or resp)
 

@@ -155,6 +155,16 @@ def _cmd_admin(args: argparse.Namespace) -> int:
                         file_name=args.remote_file,
                         open_db=not args.closed,
                         read_only=bool(args.read_only),
+                        replace=bool(args.replace),
+                    )
+                )
+            elif args.admin_cmd == "register":
+                _emit(
+                    client.register_database(
+                        name=args.name,
+                        file_name=args.remote_file,
+                        open_db=not args.closed,
+                        read_only=bool(args.read_only),
                     )
                 )
             elif args.admin_cmd == "open":
@@ -324,9 +334,16 @@ def build_parser() -> argparse.ArgumentParser:
     a_up = adm_sub.add_parser("upload", help="Upload a local .fmp12 file to the server and optionally host it")
     a_up.add_argument("file", help="Path to local .fmp12 file")
     a_up.add_argument("--name", help="Database name on the server (defaults to local filename stem)")
-    a_up.add_argument("--file", dest="remote_file", help="Remote filename in hostingRoot (defaults to local basename)")
+    a_up.add_argument("--file", dest="remote_file", help="Remote filename or <subdir>/<name>.fmp12 in hostingRoot (defaults to local basename)")
     a_up.add_argument("--closed", action="store_true", help="Upload in CLOSED state without opening immediately")
     a_up.add_argument("--read-only", action="store_true", help="Mark the uploaded database read-only")
+    a_up.add_argument("--replace", action="store_true", help="Replace an existing database after validating the uploaded file")
+
+    a_reg = adm_sub.add_parser("register", help="Register an .fmp12 file already placed in hostingRoot (e.g. via SSH/rsync)")
+    a_reg.add_argument("--name", required=True, help="Database name on the server")
+    a_reg.add_argument("--file", dest="remote_file", required=True, help="Relative .fmp12 path (<name>.fmp12 or <subdir>/<name>.fmp12) inside hostingRoot")
+    a_reg.add_argument("--closed", action="store_true", help="Register in CLOSED state without opening immediately")
+    a_reg.add_argument("--read-only", action="store_true", help="Mark the registered database read-only")
 
     a_open = adm_sub.add_parser("open", help="Open/host a closed database")
     a_open.add_argument("name", help="Database name")

@@ -15,12 +15,16 @@ import {
   fsyncSync,
   linkSync,
   lstatSync,
+  mkdirSync,
+  openSync,
   readSync,
+  realpathSync,
+  renameSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { FmpDatabase, FmpError, encryptionInfo, type BlockSource } from '../../vendor/fmp12-reader/src/index.ts';
 import type { SessionStore } from '../auth/sessions.ts';
 import type { Host } from '../native/host.ts';
@@ -40,8 +44,35 @@ export const ADMIN_ROOT = '/fmi/admin/api/v2';
 
 const SERVER_VERSION = '0.1.0';
 const DB_NAME_RE = /^[^/\\\x00-\x1f]{1,100}$/;
+const SAFE_SUBDIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_UPLOAD_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,119}\.fmp12$/i;
 const MAX_ADMIN_JSON_BYTES = 16_384;
+
+function parseSafeRelativeDbFile(raw: string): { relPath: string; subdir?: string; fileName: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.includes('..')) {
+    throw new AdminHttpError(400, 'invalid-parameter', 'file must be a relative .fmp12 path (optional single subdirectory) with no traversal');
+  }
+  const parts = trimmed.split('/');
+  if (parts.length < 1 || parts.length > 2) {
+    throw new AdminHttpError(400, 'invalid-parameter', 'file must be <name>.fmp12 or <subdir>/<name>.fmp12');
+  }
+  let subdir: string | undefined;
+  let fileName: string;
+  if (parts.length === 2) {
+    subdir = parts[0];
+    fileName = parts[1];
+    if (!SAFE_SUBDIR_RE.test(subdir) || subdir.startsWith('.') || subdir.toLowerCase().startsWith('.fmr-')) {
+      throw new AdminHttpError(400, 'invalid-parameter', 'subdirectory name contains invalid characters or reserved prefix');
+    }
+  } else {
+    fileName = parts[0];
+  }
+  if (!SAFE_UPLOAD_FILE_RE.test(fileName) || fileName.startsWith('.') || fileName.toLowerCase().startsWith('.fmr-')) {
+    throw new AdminHttpError(400, 'invalid-parameter', 'file must be a plain .fmp12 filename with no path traversal or reserved prefix');
+  }
+  return { relPath: subdir ? `${subdir}/${fileName}` : fileName, subdir, fileName };
+}
 
 class AdminHttpError extends Error {
   readonly status: number;
@@ -222,6 +253,25 @@ export class AdminRouter {
   private readonly tokens: AdminTokenStore;
   private readonly limiter: AdminAuthLimiter;
   private configWriteChain: Promise<void> = Promise.resolve();
+  private readonly dbMutationChains = new Map<string, Promise<void>>();
+
+  private async withDbMutationLock<T>(dbName: string, fn: () => Promise<T>): Promise<T> {
+    const key = dbName.toLowerCase();
+    const prev = this.dbMutationChains.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const next = prev.then(() => gate);
+    this.dbMutationChains.set(key, next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.dbMutationChains.get(key) === next) {
+        this.dbMutationChains.delete(key);
+      }
+    }
+  }
 
   constructor(deps: AdminRouterDeps) {
     this.deps = deps;
@@ -396,6 +446,14 @@ export class AdminRouter {
       // ---- POST /databases/upload ----
       if (subpath === '/databases/upload' && method === 'POST') {
         const result = await this.handleUpload(req, url, requestId, adminAccountId);
+        status = 201;
+        bytes = sendAdminJson(res, 201, okBody({ database: result }));
+        return;
+      }
+
+      // ---- POST /databases/register ----
+      if (subpath === '/databases/register' && method === 'POST') {
+        const result = await this.handleRegister(req, requestId, adminAccountId);
         status = 201;
         bytes = sendAdminJson(res, 201, okBody({ database: result }));
         return;
@@ -625,6 +683,147 @@ export class AdminRouter {
     }
   }
 
+  private resolveHostingParentDir(subdir: string | undefined, createIfMissing: boolean): { dirPath: string; rootId: { dev: number; ino: number } } {
+    const rootId = this.deps.host.verifyHostingRootIntact();
+    if (!subdir) {
+      return { dirPath: this.deps.host.root, rootId };
+    }
+    const dirPath = join(this.deps.host.root, subdir);
+    try {
+      const st = lstatSync(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new AdminHttpError(400, 'invalid-path', `Subdirectory ${subdir} is not a real directory`);
+      }
+      if (realpathSync(dirPath) !== dirPath || st.dev !== rootId.dev) {
+        throw new AdminHttpError(400, 'invalid-path', `Subdirectory ${subdir} escapes hostingRoot`);
+      }
+      return { dirPath, rootId };
+    } catch (e) {
+      if (e instanceof AdminHttpError) throw e;
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw new AdminHttpError(500, 'stat-failed', 'Unable to inspect target subdirectory');
+      }
+      if (!createIfMissing) {
+        throw new AdminHttpError(404, 'not-found', `Subdirectory ${subdir} does not exist in hostingRoot`, '105');
+      }
+      mkdirSync(dirPath, { mode: 0o700 });
+      const st = lstatSync(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory() || realpathSync(dirPath) !== dirPath || st.dev !== rootId.dev) {
+        throw new AdminHttpError(400, 'invalid-path', `Created subdirectory ${subdir} failed confinement verification`);
+      }
+      syncDirectory(this.deps.host.root);
+      return { dirPath, rootId };
+    }
+  }
+
+  private async handleRegister(
+    req: IncomingMessage,
+    requestId: string,
+    adminAccountId: string,
+  ) {
+    const body = await readAdminJson(req);
+    const allowedKeys = new Set(['name', 'file', 'open', 'readOnly']);
+    for (const k of Object.keys(body)) {
+      if (!allowedKeys.has(k)) {
+        throw new AdminHttpError(400, 'invalid-parameter', `Unknown field: ${k}`);
+      }
+    }
+    if (typeof body.name !== 'string') {
+      throw new AdminHttpError(400, 'invalid-parameter', 'name is required and must be a string');
+    }
+    const name = body.name.trim();
+    if (!name || !DB_NAME_RE.test(name) || name.startsWith('.') || name.startsWith('$')) {
+      throw new AdminHttpError(400, 'invalid-parameter', 'name must be a valid database name');
+    }
+    if (typeof body.file !== 'string' || !body.file.trim()) {
+      throw new AdminHttpError(400, 'invalid-parameter', 'file is required and must be a relative .fmp12 path');
+    }
+    const { relPath, subdir, fileName } = parseSafeRelativeDbFile(body.file);
+    if ('open' in body && typeof body.open !== 'boolean') {
+      throw new AdminHttpError(400, 'invalid-parameter', 'open must be a boolean');
+    }
+    if ('readOnly' in body && typeof body.readOnly !== 'boolean') {
+      throw new AdminHttpError(400, 'invalid-parameter', 'readOnly must be a boolean');
+    }
+    const shouldOpen = body.open !== false;
+    const readOnly = body.readOnly === true;
+
+    if (this.deps.host.adminDatabaseStatus(name)) {
+      throw new AdminHttpError(409, 'duplicate-database', `Database ${name} already exists`, '301');
+    }
+    for (const existing of this.deps.host.databases()) {
+      if (existing.file.toLowerCase() === relPath.toLowerCase()) {
+        throw new AdminHttpError(409, 'duplicate-file', `File ${relPath} is already registered as ${existing.name}`, '301');
+      }
+    }
+
+    const { dirPath, rootId } = this.resolveHostingParentDir(subdir, false);
+    const targetPath = join(dirPath, fileName);
+    let st;
+    try {
+      st = lstatSync(targetPath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new AdminHttpError(404, 'not-found', `File ${relPath} does not exist in hostingRoot`, '105');
+      }
+      throw new AdminHttpError(500, 'stat-failed', 'Unable to inspect local database file');
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new AdminHttpError(400, 'invalid-path', `File ${relPath} must be a regular non-symlink file`);
+    }
+    if (realpathSync(targetPath) !== targetPath || st.dev !== rootId.dev) {
+      throw new AdminHttpError(400, 'invalid-path', `File ${relPath} escapes hostingRoot`);
+    }
+    if (st.nlink !== 1) {
+      throw new AdminHttpError(400, 'invalid-path', `File ${relPath} must not have multiple hard links`);
+    }
+    const maxBytes = this.deps.config.admin.maxUploadBytes;
+    if (st.size > maxBytes) {
+      throw new AdminHttpError(413, 'too-large', `File exceeds maximum size of ${maxBytes} bytes`);
+    }
+
+    let fd: number | undefined;
+    try {
+      const noFollow = (constants as Record<string, number>).O_NOFOLLOW ?? 0;
+      fd = openSync(targetPath, constants.O_RDONLY | noFollow);
+      const fst = fstatSync(fd);
+      if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || fst.size !== st.size) {
+        throw new AdminHttpError(409, 'changed-during-open', 'File changed while validating');
+      }
+      validateStagedFmp12(fd, fst.size);
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+
+    return await this.withDbMutationLock(name, async () => {
+      const dbStatus = await this.deps.host.addDatabase(
+        { name, file: relPath, readOnly, closed: !shouldOpen },
+        { open: shouldOpen, rollbackOnOpenFailure: true },
+      );
+      try {
+        await this.persistConfig();
+      } catch (e) {
+        try {
+          await this.deps.host.removeDatabase(name, { force: true, keepFile: true });
+        } catch { /* ignore */ }
+        throw e;
+      }
+
+      this.deps.logs.audit({
+        requestId,
+        db: this.deps.logs.id('db', dbStatus.name.toLowerCase()),
+        account: adminAccountId,
+        stage: 'authorize',
+        decision: 'allow',
+        operation: 'admin.register-database',
+        reason: `open=${shouldOpen},readOnly=${readOnly},bytes=${st.size}`,
+      });
+      return dbStatus;
+    });
+  }
+
   private async handleUpload(
     req: IncomingMessage,
     url: URL,
@@ -641,27 +840,22 @@ export class AdminRouter {
       throw new AdminHttpError(400, 'invalid-parameter', 'name query parameter is required and must be a valid database name');
     }
 
-    const rawFile = (url.searchParams.get('file') ?? `${name}.fmp12`).trim();
-    if (
-      !SAFE_UPLOAD_FILE_RE.test(rawFile) ||
-      rawFile.includes('/') ||
-      rawFile.includes('\\') ||
-      rawFile.includes('..') ||
-      rawFile.startsWith('.') ||
-      rawFile.toLowerCase().startsWith('.fmr-')
-    ) {
-      throw new AdminHttpError(400, 'invalid-parameter', 'file must be a plain .fmp12 filename with no path separators or traversal');
-    }
+    const rawFileParam = (url.searchParams.get('file') ?? `${name}.fmp12`).trim();
+    const { relPath, subdir, fileName } = parseSafeRelativeDbFile(rawFileParam);
 
     const shouldOpen = parseBoolParam(url.searchParams.get('open'), true, 'open');
     const readOnly = parseBoolParam(url.searchParams.get('readOnly'), false, 'readOnly');
+    const replace = parseBoolParam(url.searchParams.get('replace'), false, 'replace');
 
-    if (this.deps.host.adminDatabaseStatus(name)) {
+    const existingDb = this.deps.host.adminDatabaseStatus(name);
+    if (existingDb && !replace) {
       throw new AdminHttpError(409, 'duplicate-database', `Database ${name} already exists`, '301');
     }
     for (const existing of this.deps.host.databases()) {
-      if (existing.file.toLowerCase() === rawFile.toLowerCase()) {
-        throw new AdminHttpError(409, 'duplicate-file', `File ${rawFile} is already registered as ${existing.name}`, '301');
+      if (existing.file.toLowerCase() === relPath.toLowerCase()) {
+        if (!replace || !existingDb || existing.name.toLowerCase() !== existingDb.name.toLowerCase()) {
+          throw new AdminHttpError(409, 'duplicate-file', `File ${relPath} is already registered as ${existing.name}`, '301');
+        }
       }
     }
 
@@ -671,20 +865,23 @@ export class AdminRouter {
       throw new AdminHttpError(413, 'too-large', `Upload exceeds maximum size of ${maxBytes} bytes`);
     }
 
-    const rootId = this.deps.host.verifyHostingRootIntact();
-    const targetPath = join(this.deps.host.root, rawFile);
-    try {
-      lstatSync(targetPath);
-      throw new AdminHttpError(409, 'file-exists', `File ${rawFile} already exists in hostingRoot`, '301');
-    } catch (e) {
-      if (e instanceof AdminHttpError) throw e;
-      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw new AdminHttpError(500, 'stat-failed', 'Unable to inspect target file path');
+    const { dirPath: parentDir, rootId } = this.resolveHostingParentDir(subdir, true);
+    const targetPath = join(parentDir, fileName);
+    const replacingSamePath = Boolean(existingDb && existingDb.file.toLowerCase() === relPath.toLowerCase());
+    if (!replacingSamePath) {
+      try {
+        lstatSync(targetPath);
+        throw new AdminHttpError(409, 'file-exists', `File ${relPath} already exists in hostingRoot`, '301');
+      } catch (e) {
+        if (e instanceof AdminHttpError) throw e;
+        if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw new AdminHttpError(500, 'stat-failed', 'Unable to inspect target file path');
+        }
       }
     }
 
     const stageName = `.fmr-upload-${randomBytes(16).toString('hex')}.tmp`;
-    const stagePath = join(this.deps.host.root, stageName);
+    const stagePath = join(parentDir, stageName);
     let stageFd: number | undefined;
     let stageIno: { dev: number; ino: number } | undefined;
     let placed = false;
@@ -720,7 +917,7 @@ export class AdminRouter {
       fsyncSync(stageFd);
       validateStagedFmp12(stageFd, totalBytes);
 
-      // Re-verify staging inode and hosting root before atomic no-overwrite link.
+      // Re-verify staging inode and hosting root before atomic placement (existing live DB is still untouched until here).
       this.deps.host.verifyHostingRootIntact();
       const stEnd = fstatSync(stageFd);
       const diskSt = lstatSync(stagePath);
@@ -737,49 +934,157 @@ export class AdminRouter {
         throw new AdminHttpError(500, 'stage-identity-mismatch', 'Staged upload changed unexpectedly');
       }
 
-      try {
-        linkSync(stagePath, targetPath);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException)?.code === 'EEXIST') {
-          throw new AdminHttpError(409, 'file-exists', `File ${rawFile} already exists in hostingRoot`, '301');
-        }
-        throw new AdminHttpError(500, 'place-failed', 'Failed to place uploaded file into hostingRoot');
-      }
-      placed = true;
-      unlinkSync(stagePath);
-      closeSync(stageFd);
-      stageFd = undefined;
-      syncDirectory(this.deps.host.root);
-
-      let status;
-      try {
-        status = await this.deps.host.addDatabase(
-          { name, file: rawFile, readOnly, closed: !shouldOpen },
-          { open: shouldOpen, rollbackOnOpenFailure: true },
-        );
-        await this.persistConfig();
-      } catch (e) {
-        // Roll back the newly placed file if Host admission or config save fails.
-        try {
-          const tSt = lstatSync(targetPath);
-          if (!tSt.isSymbolicLink() && tSt.isFile() && tSt.nlink === 1 && tSt.dev === stageIno.dev && tSt.ino === stageIno.ino) {
-            unlinkSync(targetPath);
-            syncDirectory(this.deps.host.root);
+      if (existingDb && replace) {
+        return await this.withDbMutationLock(name, async () => {
+          const currentDb = this.deps.host.adminDatabaseStatus(name);
+          if (!currentDb) {
+            throw new AdminHttpError(409, 'database-changed', `Database ${name} was removed while uploading`, '301');
           }
-        } catch { /* ignore */ }
-        throw e;
+          const prior = {
+            name: currentDb.name,
+            file: currentDb.file,
+            wasOpen: currentDb.isOpen,
+            readOnly: currentDb.readOnly,
+          };
+          const oldTargetPath = join(this.deps.host.root, ...prior.file.split('/'));
+          const samePath = prior.file.toLowerCase() === relPath.toLowerCase();
+          const backupPath = samePath
+            ? join(parentDir, `.fmr-backup-${randomBytes(16).toString('hex')}.tmp`)
+            : undefined;
+          let backedUp = false;
+          let addedNew = false;
+
+          // Close & unregister prior mount while keeping its physical file intact until swap succeeds.
+          await this.deps.host.removeDatabase(prior.name, { force: true, keepFile: true });
+          this.deps.sessions.revokeDatabase(prior.name, 'database-replaced');
+
+          try {
+            if (backupPath) {
+              renameSync(oldTargetPath, backupPath);
+              backedUp = true;
+            }
+            linkSync(stagePath, targetPath);
+            placed = true;
+            unlinkSync(stagePath);
+            closeSync(stageFd!);
+            stageFd = undefined;
+            syncDirectory(parentDir);
+
+            const dbStatus = await this.deps.host.addDatabase(
+              { name, file: relPath, readOnly, closed: !shouldOpen },
+              { open: shouldOpen, rollbackOnOpenFailure: true },
+            );
+            addedNew = true;
+            await this.persistConfig();
+
+            // Replacement succeeded: clean up backup or previous file at a different path.
+            if (backupPath && backedUp) {
+              try { unlinkSync(backupPath); syncDirectory(parentDir); } catch { /* ignore */ }
+            } else if (!samePath) {
+              try {
+                const oldSt = lstatSync(oldTargetPath);
+                if (!oldSt.isSymbolicLink() && oldSt.isFile() && oldSt.nlink === 1) {
+                  unlinkSync(oldTargetPath);
+                  syncDirectory(dirname(oldTargetPath));
+                }
+              } catch { /* ignore */ }
+            }
+
+            this.deps.logs.audit({
+              requestId,
+              db: this.deps.logs.id('db', dbStatus.name.toLowerCase()),
+              account: adminAccountId,
+              stage: 'authorize',
+              decision: 'allow',
+              operation: 'admin.replace-database',
+              reason: `open=${shouldOpen},readOnly=${readOnly},bytes=${totalBytes}`,
+            });
+            return dbStatus;
+          } catch (e) {
+            // Roll back: remove failed replacement registration/file, restore exact prior inode, and restore prior DB mount.
+            if (addedNew) {
+              try {
+                await this.deps.host.removeDatabase(name, { force: true, keepFile: true });
+              } catch { /* ignore */ }
+            }
+            if (placed) {
+              try {
+                const tSt = lstatSync(targetPath);
+                if (!tSt.isSymbolicLink() && tSt.isFile() && tSt.nlink === 1 && tSt.dev === stageIno!.dev && tSt.ino === stageIno!.ino) {
+                  unlinkSync(targetPath);
+                }
+              } catch { /* ignore */ }
+            }
+            if (backupPath && backedUp) {
+              try {
+                renameSync(backupPath, oldTargetPath);
+                syncDirectory(parentDir);
+              } catch { /* ignore */ }
+            }
+            try {
+              await this.deps.host.addDatabase(
+                { name: prior.name, file: prior.file, readOnly: prior.readOnly, closed: !prior.wasOpen },
+                { open: prior.wasOpen, rollbackOnOpenFailure: false },
+              );
+              await this.persistConfig();
+            } catch { /* ignore */ }
+            throw e;
+          }
+        });
       }
 
-      this.deps.logs.audit({
-        requestId,
-        db: this.deps.logs.id('db', status.name.toLowerCase()),
-        account: adminAccountId,
-        stage: 'authorize',
-        decision: 'allow',
-        operation: 'admin.upload-database',
-        reason: `open=${shouldOpen},readOnly=${readOnly},bytes=${totalBytes}`,
+      return await this.withDbMutationLock(name, async () => {
+        try {
+          linkSync(stagePath, targetPath);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException)?.code === 'EEXIST') {
+            throw new AdminHttpError(409, 'file-exists', `File ${relPath} already exists in hostingRoot`, '301');
+          }
+          throw new AdminHttpError(500, 'place-failed', 'Failed to place uploaded file into hostingRoot');
+        }
+        placed = true;
+        unlinkSync(stagePath);
+        closeSync(stageFd!);
+        stageFd = undefined;
+        syncDirectory(parentDir);
+
+        let dbStatus;
+        let added = false;
+        try {
+          dbStatus = await this.deps.host.addDatabase(
+            { name, file: relPath, readOnly, closed: !shouldOpen },
+            { open: shouldOpen, rollbackOnOpenFailure: true },
+          );
+          added = true;
+          await this.persistConfig();
+        } catch (e) {
+          if (added) {
+            try {
+              await this.deps.host.removeDatabase(name, { force: true, keepFile: true });
+            } catch { /* ignore */ }
+          }
+          // Roll back the newly placed file if Host admission or config save fails.
+          try {
+            const tSt = lstatSync(targetPath);
+            if (!tSt.isSymbolicLink() && tSt.isFile() && tSt.nlink === 1 && tSt.dev === stageIno!.dev && tSt.ino === stageIno!.ino) {
+              unlinkSync(targetPath);
+              syncDirectory(parentDir);
+            }
+          } catch { /* ignore */ }
+          throw e;
+        }
+
+        this.deps.logs.audit({
+          requestId,
+          db: this.deps.logs.id('db', dbStatus.name.toLowerCase()),
+          account: adminAccountId,
+          stage: 'authorize',
+          decision: 'allow',
+          operation: 'admin.upload-database',
+          reason: `open=${shouldOpen},readOnly=${readOnly},bytes=${totalBytes}`,
+        });
+        return dbStatus;
       });
-      return status;
     } finally {
       if (stageFd !== undefined) {
         try { closeSync(stageFd); } catch { /* ignore */ }

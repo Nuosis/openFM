@@ -11,6 +11,7 @@ import { loadAdminCredentialsFile } from '../admin/auth.ts';
 import { ReadOperations } from '../client-api/read-adapter.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { serveShell } from './shell.ts';
+import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
 import { loadConfig } from './config.ts';
 import { Logs } from './logs.ts';
 import { tlsOptions } from './tls.ts';
@@ -69,10 +70,13 @@ const startedAtMs = Date.now();
 const admin = new AdminRouter({ host, config, configPath, logs, sessions: shared.sessions, origin, startedAtMs });
 const adminInit = loadAdminCredentialsFile(config.admin.credentialsFile!);
 logs.event('admin.status', { initialized: adminInit.ok, ...(adminInit.ok ? {} : { reason: adminInit.reason }) });
-// One HTTPS listener: OData stays on its own router unchanged; Admin API, Client API, MCP and app shell are separate.
+// One HTTPS listener: OData stays on its own router unchanged; public status/landing, Admin API, Client API, MCP and app shell are separate.
 const server = createServer({ ...tlsOptions(config.tls), requestTimeout: 300_000, headersTimeout: 10_000, maxHeaderSize: 16_384 }, (req, res) => {
   const path = (req.url ?? '/').split('?')[0];
-  const handler = path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + '/') ? admin.handle(req, res)
+  const handler = path === '/health' ? serveHealth(req, res, logs, startedAtMs)
+    : path === '/' ? serveLanding(req, res, logs, startedAtMs)
+    : isBrandAssetPath(path) ? serveBrandAsset(req, res, logs)
+    : path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + '/') ? admin.handle(req, res)
     : path === CLIENT_ROOT || path.startsWith(CLIENT_ROOT + '/') ? client.handle(req, res)
     : path === '/mcp' ? agent.handle(req, res)
     : path === '/app' || path.startsWith('/app/') ? serveShell(req, res, logs)

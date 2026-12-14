@@ -7,12 +7,15 @@
 //   node --no-warnings evals/admin-api.mjs --fixture /path/to/Charts.fmp12 [--out /tmp/admin-eval-out] [--skip-cli]
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -367,6 +370,112 @@ async function main() {
     check('PATCH status=OPENED re-opens database cleanly', rOpen.status === 200 && rOpen.json?.response?.database?.status === 'NORMAL' && rOpen.json?.response?.database?.isOpen === true, rOpen.json);
     check('OS exclusive lock is re-acquired when database re-opens', probeLock(join(hostingDir, 'Charts.fmp12')) === 'locked');
 
+    // 10. Public /health, dark-mode / landing, and brand assets (while Charts is hosted — zero DB leak)
+    const rHealth = await httpCall({ port, ca, method: 'GET', path: '/health' });
+    check(
+      'GET /health returns 200 JSON without leaking hosted DB names',
+      rHealth.status === 200 && rHealth.json?.status === 'ok' && rHealth.json?.service === 'openfm' && !rHealth.raw.toLowerCase().includes('charts'),
+      { status: rHealth.status, json: rHealth.json },
+    );
+
+    const rLanding = await httpCall({ port, ca, method: 'GET', path: '/' });
+    check(
+      'GET / returns 200 dark-mode landing with /app/ link and zero DB leaks',
+      rLanding.status === 200
+        && rLanding.raw.includes('name="color-scheme" content="dark"')
+        && rLanding.raw.includes('href="/app/"')
+        && rLanding.raw.includes('Online')
+        && !rLanding.raw.toLowerCase().includes('charts'),
+      { status: rLanding.status, len: rLanding.raw.length },
+    );
+
+    const rLogo = await httpCall({ port, ca, method: 'GET', path: '/assets/openfm-logo-dark.svg' });
+    check('GET /assets/openfm-logo-dark.svg returns 200 SVG', rLogo.status === 200 && rLogo.raw.includes('<svg'), { status: rLogo.status });
+
+    // 10b. Upload with replace=true (invalid replacement leaves live DB intact; valid replacement succeeds)
+    const rBadReplace = await httpCall({
+      port,
+      ca,
+      method: 'POST',
+      path: '/fmi/admin/api/v2/databases/upload?name=Charts&file=Charts.fmp12&replace=true',
+      headers: { ...authHdr, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('not-a-valid-fmp12-replacement'.repeat(300)),
+    });
+    const rStillLive = await httpCall({ port, ca, method: 'GET', path: '/fmi/admin/api/v2/databases/Charts', headers: authHdr });
+    check(
+      'invalid upload?replace=true returns 400 and preserves live database untouched',
+      rBadReplace.status === 400 && rStillLive.status === 200 && rStillLive.json?.response?.database?.status === 'NORMAL',
+      { badStatus: rBadReplace.status, stillLive: rStillLive.json },
+    );
+
+    const rGoodReplace = await httpCall({
+      port,
+      ca,
+      method: 'POST',
+      path: '/fmi/admin/api/v2/databases/upload?name=Charts&file=Charts.fmp12&replace=true',
+      headers: { ...authHdr, 'Content-Type': 'application/octet-stream' },
+      body: fixtureBytes,
+    });
+    check(
+      'valid upload?replace=true returns 201 and keeps database NORMAL',
+      rGoodReplace.status === 201 && rGoodReplace.json?.response?.database?.status === 'NORMAL',
+      { status: rGoodReplace.status, json: rGoodReplace.json },
+    );
+
+    // 10c. Subdirectory upload + SSH-placed local register (valid + negative checks)
+    const rSubUp = await httpCall({
+      port,
+      ca,
+      method: 'POST',
+      path: '/fmi/admin/api/v2/databases/upload?name=TenantSub&file=tenant-a/TenantSub.fmp12',
+      headers: { ...authHdr, 'Content-Type': 'application/octet-stream' },
+      body: fixtureBytes,
+    });
+    check(
+      'single-level subdirectory upload returns 201 and opens live',
+      rSubUp.status === 201 && rSubUp.json?.response?.database?.status === 'NORMAL' && existsSync(join(hostingDir, 'tenant-a', 'TenantSub.fmp12')),
+      { status: rSubUp.status, json: rSubUp.json },
+    );
+    const rSubDel = await httpCall({ port, ca, method: 'DELETE', path: '/fmi/admin/api/v2/databases/TenantSub?force=true', headers: authHdr });
+    check('DELETE subdirectory database cleans up file', rSubDel.status === 200 && !existsSync(join(hostingDir, 'tenant-a', 'TenantSub.fmp12')), { status: rSubDel.status });
+
+    mkdirSync(join(hostingDir, 'tenant-ssh'), { recursive: true });
+    const sshFile = join(hostingDir, 'tenant-ssh', 'SshPlaced.fmp12');
+    copyFileSync(fixturePath, sshFile);
+    const badSshFile = join(hostingDir, 'tenant-ssh', 'Corrupt.fmp12');
+    writeFileSync(badSshFile, 'corrupt-bytes'.repeat(500));
+    const symPath = join(hostingDir, 'tenant-ssh', 'Link.fmp12');
+    symlinkSync(sshFile, symPath);
+
+    const rRegMissing = await httpCall({
+      port, ca, method: 'POST', path: '/fmi/admin/api/v2/databases/register',
+      headers: { ...authHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'MissingSsh', file: 'tenant-ssh/NoSuch.fmp12' }),
+    });
+    check('POST /databases/register missing file returns 404', rRegMissing.status === 404, { status: rRegMissing.status });
+
+    const rRegSym = await httpCall({
+      port, ca, method: 'POST', path: '/fmi/admin/api/v2/databases/register',
+      headers: { ...authHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'SymSsh', file: 'tenant-ssh/Link.fmp12' }),
+    });
+    check('POST /databases/register symlink returns 400 and preserves file', rRegSym.status === 400 && existsSync(symPath), { status: rRegSym.status });
+
+    const rRegBad = await httpCall({
+      port, ca, method: 'POST', path: '/fmi/admin/api/v2/databases/register',
+      headers: { ...authHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'CorruptSsh', file: 'tenant-ssh/Corrupt.fmp12' }),
+    });
+    check('POST /databases/register corrupt .fmp12 returns 400 and does NOT delete file', rRegBad.status === 400 && existsSync(badSshFile), { status: rRegBad.status });
+
+    const rRegOk = await httpCall({
+      port, ca, method: 'POST', path: '/fmi/admin/api/v2/databases/register',
+      headers: { ...authHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'SshPlaced', file: 'tenant-ssh/SshPlaced.fmp12', open: true, readOnly: false }),
+    });
+    check('POST /databases/register valid SSH-placed .fmp12 returns 201 and opens live', rRegOk.status === 201 && rRegOk.json?.response?.database?.status === 'NORMAL', { status: rRegOk.status, json: rRegOk.json });
+    await httpCall({ port, ca, method: 'DELETE', path: '/fmi/admin/api/v2/databases/SshPlaced?force=true', headers: authHdr });
+
     // 10. Restart persistence
     await stopServer(server);
     server = await startServer(configPath);
@@ -435,6 +544,14 @@ async function main() {
 
       const cliRm = runCli(['admin', 'remove', 'ChartsCLI', '--force']);
       check('CLI `openfm admin remove --force` works', cliRm.name === 'ChartsCLI' && cliRm.fileDeleted === true, cliRm);
+
+      const cliSshPath = join(hostingDir, 'tenant-cli', 'CliReg.fmp12');
+      mkdirSync(join(hostingDir, 'tenant-cli'), { recursive: true });
+      copyFileSync(fixturePath, cliSshPath);
+      const cliReg = runCli(['admin', 'register', '--name', 'CliReg', '--file', 'tenant-cli/CliReg.fmp12']);
+      check('CLI `openfm admin register` hosts SSH-placed database', cliReg.name === 'CliReg' && cliReg.status === 'NORMAL', cliReg);
+      const cliRm2 = runCli(['admin', 'remove', 'CliReg', '--force']);
+      check('CLI remove registered database works', cliRm2.name === 'CliReg' && cliRm2.fileDeleted === true, cliRm2);
     }
 
     // 14. Zero secret leakage in logs
