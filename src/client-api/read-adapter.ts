@@ -37,6 +37,8 @@ export interface ReadRequestContext {
   scope: string;
   /** True when global or per-database config marks this file read-only. */
   readOnly?: boolean;
+  /** Independent design-write capability (allows remote FMS design writes while record writes remain read-only). */
+  designWriteAllowed?: boolean;
 }
 
 export interface ReadService {
@@ -199,7 +201,7 @@ export class ReadOperations {
       occurrences: visibleOccurrences.map((o) => ({ id: o.id, name: o.name, tableId: o.tableId, local: o.local })),
       relationships: visibleRelationships.map((r) => ({ id: r.id, leftOccurrenceId: r.leftOccurrenceId, rightOccurrenceId: r.rightOccurrenceId, navigable: r.navigable, ...(r.refusal ? { refusal: r.refusal } : {}), predicates: r.navigable ? r.predicates.map((p) => ({ leftFieldId: p.leftFieldId, rightFieldId: p.rightFieldId, operator: p.operator })) : undefined })),
       layouts,
-      operations: { read: true, find: true, sort: true, write: this.writeAdmitted(ctx), inspect: this.designAdmitted(ctx), designWrite: this.designAdmitted(ctx) && !ctx.readOnly },
+      operations: { read: true, find: true, sort: true, write: this.writeAdmitted(ctx), inspect: this.designAdmitted(ctx), designWrite: this.designAdmitted(ctx) && (ctx.designWriteAllowed ?? !ctx.readOnly) },
     };
   }
 
@@ -367,7 +369,7 @@ export class ReadOperations {
       read: { catalog: true, presentation: true, views: !!this.service, portals: !!this.service, valueListEntries: !!this.service, valueListDescriptors: true },
       inspect: canDesign,
       write: this.writeAdmitted(ctx),
-      designWrite: canDesign && !ctx.readOnly,
+      designWrite: canDesign && (ctx.designWriteAllowed ?? !ctx.readOnly),
       scripts: canScripts,
       source: this.source,
     };

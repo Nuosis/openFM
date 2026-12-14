@@ -1,5 +1,16 @@
-// FileMaker HBAM key encoding and opcode-stream unpacking for RCDownloadWithLock (0x5a).
+// FileMaker HBAM key encoding and opcode-stream packing/unpacking for RCDownloadWithLock (0x5a) and RCUploadWithLock (0x5b).
 import { decodePayload, Node, segmentOf, type Chunk, type Segment } from '../../vendor/fmp12-reader/src/index.ts';
+import {
+  cmpRawKey,
+  encodeDataChunk,
+  encodeKvChunk,
+  encodeKvLongChunk,
+  encodePush,
+  encodeSegmentChunk,
+  encodeWideKey,
+  type CatalogEdit,
+  type CatalogEntryKey,
+} from '../native/catalog-chunks.ts';
 import type { FmsWireClient } from './client.ts';
 import { FmsWireError } from './errors.ts';
 
@@ -163,4 +174,188 @@ export async function downloadCompleteSubtree(
   }
 
   return { status, opsBuffers, value, totalBytes, packets };
+}
+
+/** Encode a CatalogEntryKey's leaf key segment as a raw HBAM path segment (for delete targetKey). */
+export function catalogEntryKeySegment(key: CatalogEntryKey): Buffer {
+  if (key.kind === 'kv') {
+    if (key.rawKey) return Buffer.from(key.rawKey);
+    if (key.wide || key.key > 255) return encodeWideKey(key.key);
+    return Buffer.of(key.key);
+  }
+  if (key.kind === 'segment') {
+    if (key.rawKey) return Buffer.from(key.rawKey);
+    if (key.wide || key.index > 255) return encodeWideKey(key.index);
+    return Buffer.of(key.index);
+  }
+  if (key.kind === 'kvlong') {
+    return Buffer.from(key.key);
+  }
+  return Buffer.alloc(0);
+}
+
+/** Encode a single CatalogEdit (`op === 'put'`) payload chunk without combined pop. */
+function encodePutChunk(edit: CatalogEdit): Buffer {
+  const data = edit.data ?? Buffer.alloc(0);
+  const k = edit.key;
+  if (k.kind === 'kv') return encodeKvChunk(k.key, data, k.wide === true, k.rawKey, false);
+  if (k.kind === 'segment') return encodeSegmentChunk(k.index, data, k.wide === true, k.rawKey, false);
+  if (k.kind === 'kvlong') return encodeKvLongChunk(k.key, data, false);
+  return encodeDataChunk(data, false);
+}
+
+export interface WireCatalogBatch {
+  /** Individual leaf keys to delete via RCUploadWithLock(actionMode=0). */
+  deletes: Buffer[];
+  /** Subtree slot-pack uploads grouped by common anchor prefix for RCUploadWithLock(actionMode=3). */
+  uploads: Array<{ anchorSegments: Buffer[]; targetKey: Buffer; uploadOps: Buffer }>;
+}
+
+/**
+ * Compile openFM `CatalogEdit[]` into wire-ready HBAM slot-pack upload streams and deletes.
+ * Groups puts by their 2-segment catalog root (e.g. `[3, 16]`, `[3, 17]`, `[3, 251]`, `[tableId, 3]`, `[17, 5]`, `[4, 5]`)
+ * so each catalog area uploads as one atomic `RCUploadWithLock` (`HSubTxn::Begin .. Commit`) transaction.
+ */
+export function compileCatalogEditsForWire(edits: readonly CatalogEdit[]): WireCatalogBatch {
+  const deletes: Buffer[] = [];
+  const groups = new Map<string, { anchor: Buffer[]; puts: CatalogEdit[] }>();
+
+  for (const edit of edits) {
+    if (edit.op === 'delete') {
+      const seg = catalogEntryKeySegment(edit.key);
+      const fullPath = seg.length > 0 ? [...edit.path, seg] : [...edit.path];
+      deletes.push(encodeHbamKey(fullPath));
+      continue;
+    }
+    const anchorLen = Math.min(2, edit.path.length);
+    const anchor = edit.path.slice(0, anchorLen);
+    const groupKey = anchor.map((b) => b.toString('hex')).join('/');
+    let g = groups.get(groupKey);
+    if (!g) {
+      g = { anchor, puts: [] };
+      groups.set(groupKey, g);
+    }
+    g.puts.push(edit);
+  }
+
+  const uploads: WireCatalogBatch['uploads'] = [];
+  for (const { anchor, puts } of groups.values()) {
+    // Sort in FileMaker canonical B-tree key order so push/pop transitions are minimal and monotonic.
+    puts.sort((a, b) => {
+      const c = cmpRawKey(a.path, b.path);
+      if (c !== 0) return c;
+      return Buffer.compare(catalogEntryKeySegment(a.key), catalogEntryKeySegment(b.key));
+    });
+
+    const parts: Buffer[] = [];
+    const stack: Buffer[] = [];
+    const seenNodes = new Set<string>();
+
+    for (const edit of puts) {
+      const relPath = edit.path.slice(anchor.length);
+      let common = 0;
+      while (common < stack.length && common < relPath.length && stack[common].equals(relPath[common])) {
+        common++;
+      }
+      while (stack.length > common) {
+        parts.push(Buffer.of(0x40)); // Pop
+        stack.pop();
+      }
+      for (let i = common; i < relPath.length; i++) {
+        parts.push(encodePush(relPath[i]));
+        stack.push(relPath[i]);
+        const nodeKey = stack.map((b) => b.toString('hex')).join('/');
+        if (edit.beginNode !== false && !seenNodes.has(nodeKey)) {
+          parts.push(Buffer.of(0x80)); // BeginH (S_PutHierarchy)
+          seenNodes.add(nodeKey);
+        }
+      }
+      parts.push(encodePutChunk(edit));
+    }
+    while (stack.length > 0) {
+      parts.push(Buffer.of(0x40));
+      stack.pop();
+    }
+
+    const uploadOps = Buffer.concat(parts);
+    // Self-check: ensure our generated slot-pack stream decodes cleanly before touching FMS.
+    const check = decodePayload(uploadOps);
+    if (check.error) {
+      throw new FmsWireError('protocol-malformed', `Generated invalid HBAM upload stream: ${check.error.message}`);
+    }
+    uploads.push({
+      anchorSegments: anchor,
+      targetKey: encodeHbamKey(anchor),
+      uploadOps,
+    });
+  }
+
+  return { deletes, uploads };
+}
+
+/**
+ * Compile an entire `CatalogEdit[]` batch into ONE single root-anchored (`targetKey = KNull`)
+ * HBAM slot-pack upload stream so FileMaker Server executes every catalog mutation inside one
+ * atomic `RCUploadWithLock` (`HSubTxn::Begin .. HSubTxn::Commit`).
+ * Fails closed if any `delete` edit is present (cannot be atomically combined with `S_SlotUnpack`).
+ */
+export function compileAtomicCatalogUploadForWire(edits: readonly CatalogEdit[]): {
+  targetKey: Buffer;
+  uploadOps: Buffer;
+} {
+  const puts: CatalogEdit[] = [];
+  for (const edit of edits) {
+    if (edit.op === 'delete') {
+      throw new FmsWireError(
+        'capability-unsupported',
+        'Atomic remote design batch cannot mix HBAM deletes with S_SlotUnpack puts',
+      );
+    }
+    puts.push(edit);
+  }
+  puts.sort((a, b) => {
+    const c = cmpRawKey(a.path, b.path);
+    if (c !== 0) return c;
+    return Buffer.compare(catalogEntryKeySegment(a.key), catalogEntryKeySegment(b.key));
+  });
+
+  const parts: Buffer[] = [];
+  const stack: Buffer[] = [];
+  const seenNodes = new Set<string>();
+
+  for (const edit of puts) {
+    const relPath = edit.path;
+    let common = 0;
+    while (common < stack.length && common < relPath.length && stack[common].equals(relPath[common])) {
+      common++;
+    }
+    while (stack.length > common) {
+      parts.push(Buffer.of(0x40)); // Pop
+      stack.pop();
+    }
+    for (let i = common; i < relPath.length; i++) {
+      parts.push(encodePush(relPath[i]));
+      stack.push(relPath[i]);
+      const nodeKey = stack.map((b) => b.toString('hex')).join('/');
+      if (edit.beginNode !== false && !seenNodes.has(nodeKey)) {
+        parts.push(Buffer.of(0x80)); // BeginH (S_PutHierarchy)
+        seenNodes.add(nodeKey);
+      }
+    }
+    parts.push(encodePutChunk(edit));
+  }
+  while (stack.length > 0) {
+    parts.push(Buffer.of(0x40));
+    stack.pop();
+  }
+
+  const uploadOps = Buffer.concat(parts);
+  const check = decodePayload(uploadOps);
+  if (check.error) {
+    throw new FmsWireError('protocol-malformed', `Generated invalid atomic HBAM upload stream: ${check.error.message}`);
+  }
+  return {
+    targetKey: Buffer.alloc(0), // KNull (root anchor)
+    uploadOps,
+  };
 }

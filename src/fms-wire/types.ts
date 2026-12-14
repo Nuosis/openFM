@@ -118,3 +118,21 @@ export interface FmsDownloadResult {
   position: bigint;
   copyId: bigint;
 }
+
+/**
+ * RCUploadToHost / RCUploadWithLock action mode (low 7 bits of flagsByte in PerformPopAddition):
+ *  - 0: Delete targetKey + ForwardSchemaChanges
+ *  - 1: Put inline leaf value at targetKey + ForwardSchemaChanges
+ *  - 2: Upload subtree into temp HBTempPosition, then CopyFrom -> targetKey + ForwardSchemaChanges
+ *  - 3: PutAnchor at targetKey + direct S_SlotUnpack merge into targetKey
+ */
+export type FmsUploadActionMode = 0 | 1 | 2 | 3;
+
+export interface FmsUploadResult {
+  lockError: number;
+  resumeKey: Buffer;
+  depth: number;
+  position: bigint;
+  copyId: bigint;
+  downloadOps: Buffer;
+}

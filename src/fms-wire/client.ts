@@ -8,8 +8,11 @@ import {
   decodeDownloadReply,
   decodeLoginReply,
   decodeOpenReply,
+  decodeUploadReply,
   encodeDownloadRequest,
   encodeTxHeader,
+  encodeUpdateTableRequest,
+  encodeUploadRequest,
   FM_TX_OP,
   TxStackWriter,
 } from './transactions.ts';
@@ -21,6 +24,8 @@ import type {
   FmsHostedFileEntry,
   FmsLoginResult,
   FmsOpenFileResult,
+  FmsUploadActionMode,
+  FmsUploadResult,
   FmsWireConfig,
   FmsWireState,
 } from './types.ts';
@@ -225,6 +230,77 @@ export class FmsWireClient {
       });
       const rep = await this.rpc.perform(this.connectionId, payload);
       return decodeDownloadReply(rep.replyData);
+    });
+  }
+
+  /**
+   * Execute an authenticated RCUploadWithLock (0x5b) transaction against the live FMS file:
+   *  - actionMode 0: Delete targetKey + ForwardSchemaChanges
+   *  - actionMode 1: Put inline leafValue at targetKey + ForwardSchemaChanges
+   *  - actionMode 2: Atomic temp-position S_SlotUnpack + CopyFrom -> targetKey + ForwardSchemaChanges
+   *  - actionMode 3: PutAnchor at targetKey + direct S_SlotUnpack merge into targetKey
+   */
+  async uploadWithLock(params: {
+    targetKey: Uint8Array;
+    actionMode: FmsUploadActionMode;
+    leafValue?: Uint8Array;
+    uploadOps?: Uint8Array;
+    withLock?: boolean;
+  }): Promise<FmsUploadResult> {
+    return this.serialize(async () => {
+      if (!this.rpc || !this.openFileResult || (this.state !== 'authenticated' && this.state !== 'ready')) {
+        throw new FmsWireError('disconnected', `Cannot upload in state ${this.state}`);
+      }
+      const withLock = params.withLock !== false;
+      const payload = encodeUploadRequest({
+        header: {
+          op: withLock ? FM_TX_OP.RCUploadWithLock : FM_TX_OP.RCUploadToHost,
+          txId: this.nextTxId++,
+          sessionId: this.sessionId,
+          fileId: this.openFileResult.fileId,
+        },
+        targetKey: params.targetKey,
+        actionMode: params.actionMode,
+        leafValue: params.leafValue,
+        uploadOps: params.uploadOps,
+        withLock,
+      });
+      const rep = await this.rpc.perform(this.connectionId, payload);
+      return decodeUploadReply(rep.replyData, withLock);
+    });
+  }
+
+  /** Put a single leaf value at `targetKey` via RCUploadWithLock (actionMode=1) with schema notification. */
+  async uploadLeaf(targetKey: Uint8Array, value: Uint8Array): Promise<FmsUploadResult> {
+    return this.uploadWithLock({ targetKey, actionMode: 1, leafValue: value });
+  }
+
+  /** Delete `targetKey` via RCUploadWithLock (actionMode=0) with schema notification. */
+  async deleteKey(targetKey: Uint8Array): Promise<FmsUploadResult> {
+    return this.uploadWithLock({ targetKey, actionMode: 0 });
+  }
+
+  /** Upload an HBAM slot-pack subtree at `targetKey` (`merge` = mode 3, `replace` = mode 2 temp+copy). */
+  async uploadSubtree(targetKey: Uint8Array, uploadOps: Uint8Array, mode: 'merge' | 'replace' = 'merge'): Promise<FmsUploadResult> {
+    return this.uploadWithLock({ targetKey, actionMode: mode === 'replace' ? 2 : 3, uploadOps });
+  }
+
+  /** Trigger RCUpdateTable (0x49) on FMS after base-table schema changes. */
+  async updateTable(tableKey: Uint8Array): Promise<void> {
+    return this.serialize(async () => {
+      if (!this.rpc || !this.openFileResult || (this.state !== 'authenticated' && this.state !== 'ready')) {
+        throw new FmsWireError('disconnected', `Cannot update table in state ${this.state}`);
+      }
+      const payload = encodeUpdateTableRequest({
+        header: {
+          op: FM_TX_OP.RCUpdateTable,
+          txId: this.nextTxId++,
+          sessionId: this.sessionId,
+          fileId: this.openFileResult.fileId,
+        },
+        tableKey,
+      });
+      await this.rpc.perform(this.connectionId, payload);
     });
   }
 

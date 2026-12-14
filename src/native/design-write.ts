@@ -7,7 +7,8 @@
 // through the native reader before returning.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { FmpDatabase, bufferSource, buildTree, readRecords, type Node } from '../../vendor/fmp12-reader/src/index.ts';
+import { FmpDatabase, Node, bufferSource, buildTree, readRecords } from '../../vendor/fmp12-reader/src/index.ts';
+import type { ReadSnapshot } from './read-snapshot.ts';
 import { pathValue } from '../../vendor/fmp12-reader/src/chunks.ts';
 import { NativeWriteError } from './blocks.ts';
 import {
@@ -156,6 +157,8 @@ export interface VirtualTableState {
   id: number;
   name: string;
   rowCount: number;
+  /** False when planning against a remote tree whose records for this table have not been materialized. */
+  recordsKnown: boolean;
   maxFieldId: number;
   fieldCount: number;
   fieldCatalogModCount: number;
@@ -187,10 +190,12 @@ export interface VirtualRelationshipState {
   rightFieldId: number;
 }
 
+export type DesignTreeSource = FmpDatabase | Node;
+
 export interface DesignPlanningContext {
-  readonly db: FmpDatabase;
+  readonly db: DesignTreeSource;
   readonly source: Buffer;
-  readonly snapshot: Snapshot;
+  readonly snapshot: ReadSnapshot;
   readonly accountName: string;
   readonly timestampBytes: Buffer;
   readonly tables: Map<number, VirtualTableState>;
@@ -229,8 +234,8 @@ export function randomUuid16(): Buffer {
   return b;
 }
 
-export function readNode(db: FmpDatabase, ...prefix: number[]): Node | undefined {
-  const root = buildTree(db.file, () => true, db.file.chunks(undefined, prefix));
+export function readNode(db: DesignTreeSource, ...prefix: number[]): Node | undefined {
+  const root = db instanceof Node ? db : buildTree(db.file, () => true, db.file.chunks(undefined, prefix));
   let cur: Node | undefined = root;
   for (const seg of prefix) {
     cur = cur?.child(seg);
@@ -244,7 +249,7 @@ export function readNode(db: FmpDatabase, ...prefix: number[]): Node | undefined
  * scaled/shifted — or copies a valid existing FileMaker catalog timestamp when present and advances by 1
  * tick so `FMDeveloperTool --saveAsXML` always renders a valid ISO timestamp).
  */
-export function catalogTimestampBytes(db: FmpDatabase): Buffer {
+export function catalogTimestampBytes(db: DesignTreeSource): Buffer {
   const tablesNode = readNode(db, 3, 16, 5);
   if (tablesNode) {
     for (const child of tablesNode.children.values()) {
@@ -494,29 +499,43 @@ function hasPathBetween(
   return false;
 }
 
-export function planDesignTransaction(
-  source: Buffer,
-  snapshot: Snapshot,
+export type DesignEditsPlanResult =
+  | {
+      readonly ok: true;
+      readonly edits: readonly CatalogEdit[];
+      readonly results: readonly DesignOperationResult[];
+      readonly handles: Readonly<Record<string, number>>;
+      readonly touchedTableIds: readonly number[];
+    }
+  | {
+      readonly ok: false;
+      readonly category: 'validation-error' | 'conflict' | 'unsupported' | 'internal-error';
+      readonly code: string;
+      readonly message: string;
+    };
+
+export interface RemoteTableRecordSample {
+  readonly id: number;
+  readonly values: ReadonlyMap<number, readonly unknown[]>;
+}
+
+/**
+ * Plans typed design operations against either a local FmpDatabase or a remote FMS Node tree,
+ * returning the canonical HBAM `CatalogEdit[]` batch without touching disk blocks.
+ */
+export function planDesignEdits(
+  db: DesignTreeSource,
+  snapshot: ReadSnapshot,
   operations: readonly DesignOperation[],
   accountName: string,
-): DesignPlanResult {
+  source: Buffer = Buffer.alloc(0),
+  remoteTableRecords?: ReadonlyMap<number, readonly RemoteTableRecordSample[]>,
+): DesignEditsPlanResult {
   if (!Array.isArray(operations) || operations.length === 0) {
     return { ok: false, category: 'validation-error', code: 'empty-design-operations', message: 'at least one design operation is required' };
   }
   if (operations.length > 32) {
     return { ok: false, category: 'validation-error', code: 'too-many-design-operations', message: 'at most 32 design operations per transaction' };
-  }
-
-  let db: FmpDatabase;
-  try {
-    db = new FmpDatabase(bufferSource(source));
-  } catch (err) {
-    return {
-      ok: false,
-      category: 'internal-error',
-      code: 'source-open-failed',
-      message: err instanceof Error ? err.message : 'failed to open source database',
-    };
   }
 
   const timestampBytes = catalogTimestampBytes(db);
@@ -534,7 +553,16 @@ export function planDesignTransaction(
     const fieldCount = hdr?.kv.get(4)?.length === 4 ? Buffer.from(hdr.kv.get(4)!).readUInt32BE(0) : t.fields.length;
     const fieldCatalogModCount = readSerialOrDefault(hdr?.kv.get(252), 1);
     const fieldIdsSet = new Set(t.fields.map((f) => f.id));
-    const rowCount = [...readRecords(db.file, t.id, fieldIdsSet)].length;
+    let rowCount: number;
+    let recordsKnown: boolean;
+    if (db instanceof Node) {
+      const remoteRecs = remoteTableRecords?.get(t.id);
+      recordsKnown = remoteRecs !== undefined;
+      rowCount = remoteRecs ? remoteRecs.length : 0;
+    } else {
+      recordsKnown = true;
+      rowCount = [...readRecords(db.file, t.id, fieldIdsSet)].length;
+    }
     const fieldsMap = new Map<number, VirtualTableState['fields'] extends Map<number, infer V> ? V : never>();
     for (const f of t.fields) {
       const fNode = defs?.child(f.id);
@@ -558,6 +586,7 @@ export function planDesignTransaction(
       id: t.id,
       name: t.name,
       rowCount,
+      recordsKnown,
       maxFieldId,
       fieldCount,
       fieldCatalogModCount,
@@ -579,11 +608,11 @@ export function planDesignTransaction(
 
   const relationships = new Map<number, VirtualRelationshipState>();
   const relDefs = readNode(db, 3, 251, 5);
-  for (const r of db.schema.relationships) {
+  for (const r of catalog.relationships) {
     relationships.set(r.id, {
       id: r.id,
-      leftOccurrenceId: r.leftTableOccurrenceId,
-      rightOccurrenceId: r.rightTableOccurrenceId,
+      leftOccurrenceId: r.leftOccurrenceId,
+      rightOccurrenceId: r.rightOccurrenceId,
       leftFieldId: r.predicates[0]?.leftFieldId ?? 0,
       rightFieldId: r.predicates[0]?.rightFieldId ?? 0,
     });
@@ -752,6 +781,7 @@ export function planDesignTransaction(
           id: tableId,
           name,
           rowCount: 0,
+          recordsKnown: true,
           maxFieldId: initialFields.length,
           fieldCount: initialFields.length,
           fieldCatalogModCount: 1,
@@ -800,6 +830,9 @@ export function planDesignTransaction(
           }
         }
 
+        if (!table.recordsKnown) {
+          ctx.fail('unsupported', 'remote-records-not-materialized', `cannot add field "${name}" to table "${table.name}" because existing records are not materialized`);
+        }
         if (op.required && table.rowCount > 0) {
           ctx.fail('conflict', 'existing-records-violate-required', `cannot add required field "${name}" to populated table "${table.name}" (${table.rowCount} existing rows have no value)`);
         }
@@ -896,29 +929,38 @@ export function planDesignTransaction(
         else nextK2[15] &= ~0x04;
 
         // Preflight existing records before strengthening constraints
-        if (table.rowCount > 0 && (op.required === true || op.unique === true)) {
-          const seen = new Set<string>();
-          const fieldIdsSet = new Set(table.fields.keys());
-          for (const rec of readRecords(db.file, tableId, fieldIdsSet)) {
-            const rawVal = rec.values.get(fieldId)?.[0];
-            const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal);
-            if (op.required === true && strVal.length === 0) {
-              ctx.fail(
-                'conflict',
-                'existing-records-violate-required',
-                `existing record ${rec.id} has an empty value for "${field.name}"`,
-              );
-            }
-            if (op.unique === true && strVal.length > 0) {
-              const norm = field.type === 'text' ? strVal.toLowerCase() : String(Number(strVal));
-              if (seen.has(norm)) {
+        if (op.required === true || op.unique === true) {
+          if (!table.recordsKnown) {
+            ctx.fail('unsupported', 'remote-records-not-materialized', `cannot validate constraint on "${field.name}" because existing records on table "${table.name}" are not materialized`);
+          }
+          if (table.rowCount > 0) {
+            const seen = new Set<string>();
+            const fieldIdsSet = new Set(table.fields.keys());
+            const recsIterable: Iterable<RemoteTableRecordSample> =
+              db instanceof Node
+                ? (remoteTableRecords?.get(tableId) ?? [])
+                : readRecords(db.file, tableId, fieldIdsSet);
+            for (const rec of recsIterable) {
+              const rawVal = rec.values.get(fieldId)?.[0];
+              const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal);
+              if (op.required === true && strVal.length === 0) {
                 ctx.fail(
                   'conflict',
-                  'existing-records-violate-unique',
-                  `existing records contain duplicate value for "${field.name}"`,
+                  'existing-records-violate-required',
+                  `existing record ${rec.id} has an empty value for "${field.name}"`,
                 );
               }
-              seen.add(norm);
+              if (op.unique === true && strVal.length > 0) {
+                const norm = field.type === 'text' ? strVal.toLowerCase() : String(Number(strVal));
+                if (seen.has(norm)) {
+                  ctx.fail(
+                    'conflict',
+                    'existing-records-violate-unique',
+                    `existing records contain duplicate value for "${field.name}"`,
+                  );
+                }
+                seen.add(norm);
+              }
             }
           }
         }
@@ -1117,13 +1159,65 @@ export function planDesignTransaction(
     }
 
     // Apply all catalog mutations in one pass
-    const mutated = mutateCatalog(source, edits);
+    const handleRecord: Record<string, number> = {};
+    for (const [k, v] of handles) handleRecord[k] = v;
+    const touchedTableIds = new Set<number>();
+    for (const r of results) {
+      if (r.tableId !== undefined) touchedTableIds.add(r.tableId);
+    }
+
+    return {
+      ok: true,
+      edits: Object.freeze(edits),
+      results: Object.freeze(results),
+      handles: Object.freeze(handleRecord),
+      touchedTableIds: Object.freeze([...touchedTableIds]),
+    };
+  } catch (err) {
+    if (err instanceof DesignPlanFailure) {
+      return { ok: false, category: err.category, code: err.code, message: err.message };
+    }
+    if (err instanceof NativeWriteError) {
+      return { ok: false, category: 'unsupported', code: 'native-catalog-write-error', message: err.message };
+    }
+    return {
+      ok: false,
+      category: 'internal-error',
+      code: 'design-plan-failed',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function planDesignTransaction(
+  source: Buffer,
+  snapshot: Snapshot,
+  operations: readonly DesignOperation[],
+  accountName: string,
+): DesignPlanResult {
+  let db: FmpDatabase;
+  try {
+    db = new FmpDatabase(bufferSource(source));
+  } catch (err) {
+    return {
+      ok: false,
+      category: 'internal-error',
+      code: 'source-open-failed',
+      message: err instanceof Error ? err.message : 'failed to open source database',
+    };
+  }
+
+  const planned = planDesignEdits(db, snapshot, operations, accountName, source);
+  if (!planned.ok) return planned;
+
+  try {
+    const mutated = mutateCatalog(source, planned.edits);
     const candidate = mutated.file;
     const candidateSha256 = createHash('sha256').update(candidate).digest('hex');
 
     // Candidate verification readback through the native reader
     const verifyDb = new FmpDatabase(bufferSource(candidate));
-    for (const r of results) {
+    for (const r of planned.results) {
       if (r.op === 'add_table') {
         const t = verifyDb.schema.tables.find((x) => x.id === r.tableId);
         if (!t || t.name !== r.name) {
@@ -1154,23 +1248,17 @@ export function planDesignTransaction(
       }
     }
 
-    const handleRecord: Record<string, number> = {};
-    for (const [k, v] of handles) handleRecord[k] = v;
-
     return {
       ok: true,
       candidate,
       candidateSha256,
-      results: Object.freeze(results),
-      handles: Object.freeze(handleRecord),
+      results: planned.results,
+      handles: planned.handles,
       dirty: Object.freeze(mutated.dirty),
       newBlocks: Object.freeze(mutated.newBlocks),
       scn: mutated.scn,
     };
   } catch (err) {
-    if (err instanceof DesignPlanFailure) {
-      return { ok: false, category: err.category, code: err.code, message: err.message };
-    }
     if (err instanceof NativeWriteError) {
       return { ok: false, category: 'unsupported', code: 'native-catalog-write-error', message: err.message };
     }

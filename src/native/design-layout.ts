@@ -252,7 +252,7 @@ function handleUpsertLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
     const scriptId = ctx.resolveId(op.scriptId, 'scriptId');
     // Confirm script exists either in current snapshot OR in an earlier upsert_script in this same batch
     const scriptExists =
-      (ctx.db.schema.scripts ?? []).some((s) => s.id === scriptId) ||
+      (ctx.snapshot.designSchema().scripts ?? []).some((s) => s.id === scriptId) ||
       ctx.results.some((r) => r.op === 'upsert_script' && r.scriptId === scriptId);
     if (!scriptExists) {
       ctx.fail('validation-error', 'unknown-script', `script ${scriptId} does not exist`);

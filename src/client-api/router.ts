@@ -526,8 +526,17 @@ export class ClientRouter {
       }
     };
     try {
-      const isReadOnly = isRemoteBinding(binding) || this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
-      const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+      const isConfigReadOnly = this.s.config.readOnly === true || (!isRemoteBinding(binding) && this.s.host.config(binding.database)?.readOnly === true);
+      const isReadOnly = isRemoteBinding(binding) || isConfigReadOnly;
+      const rc: ReadRequestContext = {
+        snapshot: lease.snapshot,
+        principal: binding.principal,
+        requestId: ctx.requestId,
+        cancellation: cancellation(this.s.config.limits.requestMs),
+        scope,
+        readOnly: isReadOnly,
+        designWriteAllowed: !isConfigReadOnly,
+      };
       const out = (result: unknown, code = 200) => publishTwoPhase(result, (data) => {
         // Budget, size and generation are checked on the final serialized response before anything is published;
         // a two-phase view result is then committed (409 on a lost race) and only then are the bytes sent.
@@ -546,8 +555,8 @@ export class ClientRouter {
         this.checkOrigin(req);
         if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
       }
-      if (isRemoteBinding(binding) && (resource === 'records' || resource === 'design' || resource === 'scripts')) {
-        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server connections are read-only in Phase 1');
+      if (isRemoteBinding(binding) && (resource === 'records' || resource === 'scripts')) {
+        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server record/script execution routes are not yet enabled');
       }
       if (resource === 'records') {
         if (method === 'POST' && segs.length === 3) {

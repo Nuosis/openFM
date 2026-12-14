@@ -5,11 +5,13 @@
 
 import { randomUUID } from 'node:crypto';
 import { newScope, type Binding } from '../auth/sessions.ts';
+import { executeRemoteDesignWrite } from '../fms-wire/design-write.ts';
 import type { DesignOperation, DesignOperationResult } from '../native/design-write.ts';
 import { TX_ID_RE } from '../native/recover.ts';
 import { transactDesign } from '../native/transaction.ts';
 import { ClientError, denied, invalid, readOnly, stale, unsupported } from './errors.ts';
 import type { Shared } from './router.ts';
+import { isRemoteBinding } from './source.ts';
 import type { ClientWriteContext } from './write.ts';
 
 export interface ClientDesignWriteResult {
@@ -57,6 +59,29 @@ export async function executeDesignWrite(
   ctx.db = binding.database;
   ctx.account = binding.principal.accountName ?? `#${binding.principal.accountId}`;
   ctx.generation = binding.generation;
+
+  // Remote FileMaker Server (port 5003 wire) design write path
+  if (isRemoteBinding(binding)) {
+    if (!shared.fmsWire) {
+      throw unsupported('fms-wire-disabled', 'Remote FileMaker Server wire client is not configured');
+    }
+    const remoteRes = await executeRemoteDesignWrite(shared.fmsWire, binding, operations, {
+      transactionId,
+      expectedGeneration,
+    });
+    shared.ops.discardScope(binding.scope);
+    ctx.generation = remoteRes.generation;
+    shared.logs.audit({
+      requestId: ctx.requestId,
+      db: binding.dbId,
+      account: ctx.account,
+      stage: 'authorize',
+      decision: 'allow',
+      reason: `fms-wire:design-write:${operations.map((o) => o.op).join('+')}`,
+      generation: remoteRes.generation,
+    });
+    return remoteRes;
+  }
 
   const res = await transactDesign(
     shared.host,

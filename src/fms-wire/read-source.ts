@@ -33,11 +33,25 @@ interface RemoteFileBinding {
 const DISCOVERY_IDLE_MS = 5 * 60_000;
 const DISCONNECT_TIMEOUT_MS = 3_000;
 
+export interface RemoteDesignReceipt {
+  readonly requestDigest: string;
+  readonly result: {
+    readonly database: string;
+    readonly generation: number;
+    readonly previousGeneration: number;
+    readonly transactionId: string;
+    readonly replayed: boolean;
+    readonly results: readonly unknown[];
+    readonly handles: Readonly<Record<string, number>>;
+  };
+}
+
 export class FmsWireSource {
   private readonly config: FmsWireConfig;
   private readonly onBeforeCapacityCheck?: () => void;
   private readonly connections = new Map<string, DiscoveryConnection>();
   private readonly bindings = new Map<string, RemoteFileBinding>();
+  private readonly designReceipts = new Map<string, RemoteDesignReceipt>();
 
   constructor(config: FmsWireConfig, onBeforeCapacityCheck?: () => void) {
     this.config = config;
@@ -224,6 +238,44 @@ export class FmsWireSource {
     }
     const release = entry.snapshot.lease();
     return { snapshot: entry.snapshot, release };
+  }
+
+  /** Access the live authenticated FmsWireClient and snapshot for a remote binding (for wire mutations). */
+  getBindingHandle(binding: Binding): { client: FmsWireClient; snapshot: FmsWireSnapshot; fileName: string; hostLabel: string } | undefined {
+    const entry = this.bindings.get(binding.scope);
+    if (!entry || !entry.client.isConnected || entry.snapshot.isRetired) return undefined;
+    return { client: entry.client, snapshot: entry.snapshot, fileName: entry.fileName, hostLabel: entry.hostLabel };
+  }
+
+  /**
+   * Re-materialize the remote FmsWireSnapshot from live FMS after a committed design write,
+   * advancing the binding generation sequence and retiring the previous snapshot.
+   */
+  async refreshBindingSnapshot(binding: Binding): Promise<FmsWireSnapshot> {
+    const entry = this.bindings.get(binding.scope);
+    if (!entry || !entry.client.isConnected) {
+      throw new FmsWireError('disconnected', 'Remote FileMaker Server binding is no longer connected');
+    }
+    const nextSeq = entry.snapshot.generation.seq + 1;
+    const fresh = await FmsWireSnapshot.create(entry.fileName, entry.client, this.config.limits, nextSeq);
+    const prev = entry.snapshot;
+    entry.snapshot = fresh;
+    prev.retire();
+    return fresh;
+  }
+
+  /** Look up a previously committed remote design-write receipt for idempotent replay. */
+  getDesignReceipt(key: string): RemoteDesignReceipt | undefined {
+    return this.designReceipts.get(key);
+  }
+
+  /** Retain a committed remote design-write receipt (bounded to 512 entries per source). */
+  setDesignReceipt(key: string, receipt: RemoteDesignReceipt): void {
+    if (this.designReceipts.size >= 512) {
+      const oldest = this.designReceipts.keys().next().value;
+      if (oldest !== undefined) this.designReceipts.delete(oldest);
+    }
+    this.designReceipts.set(key, receipt);
   }
 
   disposeBinding(binding: Binding): void {

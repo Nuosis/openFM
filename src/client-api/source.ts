@@ -25,7 +25,7 @@ export function bindingCapabilities(binding: Binding, localReadOnly: boolean): B
       readOnly: true,
       writes: false,
       scripts: false,
-      designWrites: false,
+      designWrites: binding.principal.privilegeSetId === 1,
     };
   }
   return {

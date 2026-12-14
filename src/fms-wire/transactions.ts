@@ -1,22 +1,30 @@
 // FileMaker 20-byte transaction header + reverse-stack reader/writer for RCFMP12::Perform.
 // Grounded in filemaker-reader/docs/fms-rea-findings.md and server/server.mjs.
 import { FmsWireError, mapFmErrorCode } from './errors.ts';
-import type { FmsDownloadResult, FmsLoginResult, FmsOpenFileResult } from './types.ts';
+import type { FmsDownloadResult, FmsLoginResult, FmsOpenFileResult, FmsUploadActionMode, FmsUploadResult } from './types.ts';
 
 export const TX_HEADER_BYTES = 20;
 const MASK = 0x5a;
 
 export const FM_TX_OP = Object.freeze({
+  RCUploadToHost: 0x0d,
+  Lock: 0x3c,
   UpgradeLock: 0x3d,
   Unlock: 0x3e,
   RequestNotification: 0x3f,
   KillAllLocks: 0x41,
   LockFinished: 0x42,
+  RCCommitRecords: 0x46,
+  RCCreateRecord: 0x47,
+  RCSerialize: 0x48,
+  RCUpdateTable: 0x49,
   RCGetFileList: 0x4d,
   RCOpen: 0x4e,
   RCLogin: 0x50,
   RCLogout: 0x51,
+  RCBuildIndex: 0x55,
   RCDownloadWithLock: 0x5a,
+  RCUploadWithLock: 0x5b,
 });
 
 export interface TxHeaderFields {
@@ -214,4 +222,77 @@ export function decodeDownloadReply(replyBuf: Buffer): FmsDownloadResult {
   const opsLen = s.u32();
   const ops = Buffer.from(s.take(opsLen));
   return { status, ops, value, resumeKey, depth, more, position, copyId };
+}
+
+/**
+ * Encode RCUploadWithLock (0x5b) or RCUploadToHost (0x0d) request body.
+ * Grounded in DBEngine.framework disassembly of RCUploadDownload::Perform,
+ * RCUploadToHost::PerformPopAddition, and RCUploadWithLock::PerformBeforeUpload.
+ */
+export function encodeUploadRequest(params: {
+  header: TxHeaderFields;
+  targetKey: Uint8Array;
+  actionMode: FmsUploadActionMode;
+  isTempFile?: boolean;
+  leafValue?: Uint8Array;
+  uploadOps?: Uint8Array;
+  resumeKey?: Uint8Array;
+  depth?: number;
+  position?: bigint;
+  copyId?: bigint;
+  withLock?: boolean;
+}): Buffer {
+  const op = params.withLock === false ? FM_TX_OP.RCUploadToHost : FM_TX_OP.RCUploadWithLock;
+  const uploadOps = params.uploadOps ?? Buffer.alloc(0);
+  const leafValue = params.leafValue ?? Buffer.alloc(0);
+  if (leafValue.length > 0x7fff) {
+    throw new FmsWireError('protocol-malformed', `Inline leaf value length ${leafValue.length} exceeds 32767`);
+  }
+  const flagsByte = ((params.isTempFile ? 0x80 : 0x00) | (params.actionMode & 0x7f)) & 0xff;
+  const w = new TxStackWriter()
+    .raw(encodeTxHeader({ ...params.header, op }))
+    // RCUploadDownload::Perform pops uploadOps right after uploadBytes when uploadBytes > 0
+    .raw(uploadOps)
+    .u32(uploadOps.length)
+    .u64(params.copyId ?? 0n)
+    .u64(params.position ?? 0n)
+    .u16((params.depth ?? -1) & 0xffff)
+    .key(params.resumeKey ?? Buffer.alloc(0))
+    // RCUploadToHost::CallPushAddition (popped first by PerformPopAddition)
+    .raw(leafValue)
+    .u16(leafValue.length)
+    .u8(flagsByte)
+    .key(params.targetKey);
+  return w.done();
+}
+
+/**
+ * Decode RCUploadWithLock (0x5b) / RCUploadToHost (0x0d) reply stack.
+ * RCUploadWithLock::PerformPushAddition pushes u16 lockError on top of RCUploadDownload's reply.
+ */
+export function decodeUploadReply(replyBuf: Buffer, withLock = true): FmsUploadResult {
+  const s = new TxStackReader(replyBuf);
+  const lockError = withLock ? s.u16() : 0;
+  if (lockError !== 0) throw mapFmErrorCode(lockError, 'RCUploadWithLock');
+  const resumeKey = s.key();
+  const depth = s.u16();
+  const position = s.u64();
+  const copyId = s.u64();
+  const dlLen = s.u32();
+  const downloadOps = dlLen > 0 ? Buffer.from(s.take(dlLen)) : Buffer.alloc(0);
+  return { lockError, resumeKey, depth, position, copyId, downloadOps };
+}
+
+/**
+ * Encode RCUpdateTable (0x49) request body: triggers TableUpdater::DoUpdate on FMS
+ * after schema/field catalog edits to a base table.
+ */
+export function encodeUpdateTableRequest(params: {
+  header: TxHeaderFields;
+  tableKey: Uint8Array;
+}): Buffer {
+  return new TxStackWriter()
+    .raw(encodeTxHeader({ ...params.header, op: FM_TX_OP.RCUpdateTable }))
+    .key(params.tableKey)
+    .done();
 }

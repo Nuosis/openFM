@@ -478,6 +478,12 @@ export class FmsWireSnapshot implements ReadSnapshot {
     return this.retired || this.closed || !this.client.isConnected;
   }
 
+  /** Expose the materialized HBAM Node tree for tree-based catalog/design planning. */
+  rootNode() {
+    this.assertOpen();
+    return this.store.root;
+  }
+
   private assertOpen(): void {
     if (this.closed || !this.client.isConnected) throw new NativeError('closed', `${this.database} remote snapshot is closed`);
   }
