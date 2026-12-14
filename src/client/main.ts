@@ -47,19 +47,24 @@ const ui = {
   signin: $('signin'),
   signinForm: $<HTMLFormElement>('signin-form'),
   signinError: $('signin-error'),
+  signinStatus: $('signin-status'),
   signinCancel: $<HTMLButtonElement>('signin-cancel'),
-  srcLocal: $<HTMLButtonElement>('src-local'),
-  srcFms: $<HTMLButtonElement>('src-fms'),
-  localFields: $('local-fields'),
-  fmsFields: $('fms-fields'),
-  fmsChips: $('fms-chips'),
-  fmsHost: $<HTMLInputElement>('fms-host'),
-  fmsConnect: $<HTMLButtonElement>('fms-connect'),
+  signinContinue: $<HTMLButtonElement>('signin-continue'),
+  serverChips: $('server-chips'),
+  serverAddress: $<HTMLInputElement>('server-address'),
+  signinAccount: $<HTMLInputElement>('signin-account'),
+  signinCred: $<HTMLInputElement>('signin-cred'),
   fmsTlsWrap: $('fms-tls-wrap'),
   fmsUntrusted: $<HTMLInputElement>('fms-untrusted'),
-  fmsStatus: $('fms-status'),
-  fmsFileWrap: $('fms-file-wrap'),
-  fmsFile: $<HTMLSelectElement>('fms-file'),
+  filePicker: $('file-picker'),
+  filesServerTitle: $('files-server-title'),
+  filesSummary: $('files-summary'),
+  filesChange: $<HTMLButtonElement>('files-change'),
+  filesFilter: $<HTMLInputElement>('files-filter'),
+  filesList: $('files-list'),
+  filesError: $('files-error'),
+  filesCancel: $<HTMLButtonElement>('files-cancel'),
+  filesOpen: $<HTMLButtonElement>('files-open'),
   work: $('work'),
   panel: $('panel'),
   status: $('status'),
@@ -91,149 +96,283 @@ ui.themeBtn.addEventListener('click', () => {
 
 // ---------- sign-in ----------
 
-let signInSource: 'local' | 'fms-wire' = 'local';
-let activeFmsConnId: string | undefined;
-let remoteHostOptions: api.RemoteHostOption[] = [];
-
-function clearFmsDiscovery(): void {
-  if (activeFmsConnId) {
-    const id = activeFmsConnId;
-    activeFmsConnId = undefined;
-    void api.deleteFmsConnection(id).catch(() => undefined);
-  }
-  ui.fmsFile.innerHTML = '';
-  ui.fmsFileWrap.hidden = true;
-  ui.fmsStatus.textContent = '';
-  ui.fmsStatus.hidden = true;
+interface PendingSignIn {
+  mode: 'local' | 'fms-wire';
+  serverLabel: string;
+  serverDetail: string;
+  connectionId?: string;
+  account: string;
+  given: string;
+  files: string[];
+  selectedFile: string;
 }
 
-function setSignInSource(mode: 'local' | 'fms-wire'): void {
-  signInSource = mode;
-  const isFms = mode === 'fms-wire';
-  ui.srcLocal.classList.toggle('active', !isFms);
-  ui.srcLocal.setAttribute('aria-selected', String(!isFms));
-  ui.srcFms.classList.toggle('active', isFms);
-  ui.srcFms.setAttribute('aria-selected', String(isFms));
-  ui.localFields.hidden = isFms;
-  ui.fmsFields.hidden = !isFms;
-  const dbInput = ui.signinForm.elements.namedItem('database') as HTMLInputElement;
-  dbInput.required = !isFms;
-  ui.signinError.hidden = true;
-  if (!isFms) clearFmsDiscovery();
+let pendingSignIn: PendingSignIn | null = null;
+let remoteHostOptions: api.RemoteHostOption[] = [];
+let localDatabaseCount = 0;
+
+function isLocalServerAddress(raw: string): boolean {
+  const v = raw.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  if (!v || v === 'openfm' || v === 'local' || v === 'this server') return true;
+  const host = window.location.host.toLowerCase();
+  const hostname = window.location.hostname.toLowerCase();
+  return v === host || v === hostname;
+}
+
+function clearPendingSignIn(): void {
+  if (pendingSignIn?.connectionId) {
+    const id = pendingSignIn.connectionId;
+    void api.deleteFmsConnection(id).catch(() => undefined);
+  }
+  pendingSignIn = null;
+  ui.filesList.innerHTML = '';
+  ui.filesFilter.value = '';
+  ui.filesFilter.hidden = true;
+  ui.filesError.hidden = true;
+  ui.filesError.textContent = '';
+  ui.filesOpen.disabled = true;
+  ui.filePicker.hidden = true;
+  ui.signinForm.hidden = false;
+  ui.signinStatus.hidden = true;
+  ui.signinStatus.textContent = '';
 }
 
 function syncTlsOptInVisibility(): void {
-  const raw = ui.fmsHost.value.trim().toLowerCase();
-  const hostOnly = raw.replace(/:\d+$/, '');
-  const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
-  ui.fmsTlsWrap.hidden = !(matched?.allowInsecureTlsOptIn);
-  if (ui.fmsTlsWrap.hidden) ui.fmsUntrusted.checked = false;
+  const raw = ui.serverAddress.value.trim().toLowerCase();
+  if (isLocalServerAddress(raw)) {
+    ui.fmsTlsWrap.hidden = true;
+    ui.fmsTlsWrap.classList.remove('highlight');
+    ui.fmsUntrusted.checked = false;
+  } else {
+    const hostOnly = raw.replace(/:\d+$/, '');
+    const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
+    ui.fmsTlsWrap.hidden = !(matched?.allowInsecureTlsOptIn);
+    if (ui.fmsTlsWrap.hidden) {
+      ui.fmsTlsWrap.classList.remove('highlight');
+      ui.fmsUntrusted.checked = false;
+    }
+  }
+  syncServerChipSelection();
+}
+
+function syncServerChipSelection(): void {
+  const current = ui.serverAddress.value.trim().toLowerCase();
+  for (const chip of ui.serverChips.querySelectorAll<HTMLButtonElement>('button.fms-chip')) {
+    const target = (chip.dataset.address ?? '').toLowerCase();
+    const active = target === 'openfm' ? isLocalServerAddress(current) : current === target;
+    chip.classList.toggle('active', active);
+  }
 }
 
 async function refreshSources(): Promise<void> {
   try {
     const r = await api.sources();
     remoteHostOptions = r.data.remoteHosts ?? [];
-    ui.fmsChips.innerHTML = '';
-    if (remoteHostOptions.length > 0) {
-      for (const h of remoteHostOptions) {
+    localDatabaseCount = r.data.local?.length ?? 0;
+    ui.serverChips.innerHTML = '';
+    const chips: Array<{ label: string; address: string }> = [];
+    for (const h of remoteHostOptions) {
+      chips.push({ label: h.label, address: `${h.host}:${h.port}` });
+    }
+    if (localDatabaseCount > 0 || chips.length === 0) {
+      chips.push({ label: 'openFM (local)', address: 'openFM' });
+    }
+    if (chips.length > 0) {
+      for (const c of chips) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'fms-chip';
-        btn.textContent = h.label;
+        btn.dataset.address = c.address;
+        btn.textContent = c.label;
         btn.addEventListener('click', () => {
-          ui.fmsHost.value = `${h.host}:${h.port}`;
+          ui.serverAddress.value = c.address;
+          ui.fmsTlsWrap.classList.remove('highlight');
+          ui.signinError.hidden = true;
           syncTlsOptInVisibility();
-          ui.fmsConnect.click();
+          ui.signinAccount.focus();
         });
-        ui.fmsChips.appendChild(btn);
+        ui.serverChips.appendChild(btn);
       }
-      ui.fmsChips.hidden = false;
-      if (!ui.fmsHost.value.trim()) {
-        ui.fmsHost.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
+      ui.serverChips.hidden = false;
+      if (!ui.serverAddress.value.trim()) {
+        if (remoteHostOptions.length > 0 && localDatabaseCount === 0) {
+          ui.serverAddress.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
+        } else if (localDatabaseCount > 0) {
+          ui.serverAddress.value = 'openFM';
+        } else if (remoteHostOptions.length > 0) {
+          ui.serverAddress.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
+        }
       }
       syncTlsOptInVisibility();
     } else {
-      ui.fmsChips.hidden = true;
+      ui.serverChips.hidden = true;
     }
   } catch {
-    // non-fatal: manual host entry still works
+    // non-fatal: manual server entry still works
   }
 }
 
-ui.srcLocal.addEventListener('click', () => setSignInSource('local'));
-ui.srcFms.addEventListener('click', () => {
-  setSignInSource('fms-wire');
-  void refreshSources();
-  ui.fmsHost.focus();
+ui.serverAddress.addEventListener('input', () => {
+  ui.fmsTlsWrap.classList.remove('highlight');
+  syncTlsOptInVisibility();
 });
-ui.fmsHost.addEventListener('input', syncTlsOptInVisibility);
 
-ui.fmsConnect.addEventListener('click', async () => {
-  const host = ui.fmsHost.value.trim();
-  if (!host) {
-    ui.signinError.textContent = 'Enter a FileMaker Server host';
-    ui.signinError.hidden = false;
+function syncFileSelection(): void {
+  const selected = pendingSignIn?.selectedFile ?? '';
+  for (const el of ui.filesList.querySelectorAll<HTMLButtonElement>('.file-option')) {
+    el.setAttribute('aria-selected', String(el.dataset.file === selected));
+  }
+  ui.filesOpen.disabled = !selected;
+}
+
+function renderFileList(): void {
+  const p = pendingSignIn;
+  ui.filesList.innerHTML = '';
+  if (!p) {
+    ui.filesOpen.disabled = true;
     return;
   }
-  clearFmsDiscovery();
-  ui.signinError.hidden = true;
-  ui.fmsConnect.disabled = true;
-  ui.fmsStatus.textContent = 'Connecting...';
-  ui.fmsStatus.hidden = false;
-  try {
-    const conn = await api.createFmsConnection(host, ui.fmsUntrusted.checked);
-    activeFmsConnId = conn.data.connectionId;
-    const listed = await api.listFmsFiles(conn.data.connectionId);
-    const files = listed.data.files ?? [];
-    ui.fmsFile.innerHTML = '';
-    for (const f of files) {
-      const opt = document.createElement('option');
-      opt.value = f.name;
-      opt.textContent = f.name;
-      ui.fmsFile.appendChild(opt);
-    }
-    ui.fmsFileWrap.hidden = files.length === 0;
-    const tlsNote = conn.data.tlsAuthorized ? '' : ' · Unverified TLS';
-    ui.fmsStatus.textContent = `${conn.data.serverHost} (${conn.data.serverVersion})${tlsNote} · ${files.length} file${files.length === 1 ? '' : 's'}`;
-    ui.fmsStatus.hidden = false;
-    if (files.length === 0) {
-      ui.signinError.textContent = 'No hosted files returned by FileMaker Server';
-      ui.signinError.hidden = false;
-    }
-  } catch (err) {
-    clearFmsDiscovery();
-    if (err instanceof ApiError && err.code === 'tls-untrusted') {
-      const raw = host.toLowerCase().replace(/:\d+$/, '');
-      const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === raw);
-      if (matched?.allowInsecureTlsOptIn) ui.fmsTlsWrap.hidden = false;
-    }
-    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Could not connect to FileMaker Server';
-    ui.signinError.hidden = false;
-  } finally {
-    ui.fmsConnect.disabled = false;
+  const needle = ui.filesFilter.value.trim().toLowerCase();
+  const visible = needle ? p.files.filter((f) => f.toLowerCase().includes(needle)) : p.files;
+  if (visible.length > 0 && !visible.includes(p.selectedFile)) {
+    p.selectedFile = visible[0];
+  } else if (visible.length === 0) {
+    p.selectedFile = '';
   }
+  for (const name of visible) {
+    const selected = name === p.selectedFile;
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'file-option';
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', String(selected));
+    item.dataset.file = name;
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'file-option-name';
+    titleSpan.textContent = base;
+    item.appendChild(titleSpan);
+    if (ext) {
+      const extSpan = document.createElement('span');
+      extSpan.className = 'file-option-ext';
+      extSpan.textContent = ext;
+      item.appendChild(extSpan);
+    }
+    item.addEventListener('click', () => {
+      if (!pendingSignIn) return;
+      pendingSignIn.selectedFile = name;
+      syncFileSelection();
+    });
+    item.addEventListener('dblclick', () => {
+      if (!pendingSignIn) return;
+      pendingSignIn.selectedFile = name;
+      syncFileSelection();
+      void openSelectedFile();
+    });
+    ui.filesList.appendChild(item);
+  }
+  ui.filesOpen.disabled = !p.selectedFile;
+}
+
+ui.filesFilter.addEventListener('input', renderFileList);
+
+ui.filesList.addEventListener('keydown', (e) => {
+  if (!pendingSignIn) return;
+  const items = [...ui.filesList.querySelectorAll<HTMLButtonElement>('.file-option')];
+  if (!items.length) return;
+  const idx = items.findIndex((el) => el.dataset.file === pendingSignIn!.selectedFile);
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    const next = items[Math.min(items.length - 1, idx < 0 ? 0 : idx + 1)];
+    pendingSignIn.selectedFile = next.dataset.file ?? '';
+    syncFileSelection();
+    next.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    const prev = items[Math.max(0, idx <= 0 ? 0 : idx - 1)];
+    pendingSignIn.selectedFile = prev.dataset.file ?? '';
+    syncFileSelection();
+    prev.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter' && pendingSignIn.selectedFile) {
+    e.preventDefault();
+    void openSelectedFile();
+  }
+});
+
+function showFilePicker(p: PendingSignIn): void {
+  pendingSignIn = p;
+  ui.signinForm.hidden = true;
+  ui.filePicker.hidden = false;
+  ui.filesCancel.hidden = state.files.size === 0;
+  ui.filesServerTitle.textContent = p.serverLabel;
+  ui.filesSummary.textContent = p.serverDetail;
+  ui.filesFilter.value = '';
+  ui.filesFilter.hidden = p.files.length <= 6;
+  ui.filesError.hidden = true;
+  ui.filesError.textContent = '';
+  renderFileList();
+  ui.filesList.focus();
+}
+
+async function openSelectedFile(): Promise<void> {
+  const p = pendingSignIn;
+  if (!p || !p.selectedFile) return;
+  ui.filesOpen.disabled = true;
+  ui.filesOpen.textContent = 'Opening…';
+  ui.filesChange.disabled = true;
+  ui.filesError.hidden = true;
+  try {
+    let r: api.Result<api.Signed>;
+    if (p.mode === 'fms-wire') {
+      if (!p.connectionId) throw new ApiError(400, 'invalid', 'Server connection expired; reconnect and try again');
+      r = await api.signInRemote(p.connectionId, p.selectedFile, p.account, p.given);
+    } else {
+      r = await api.signIn(p.selectedFile, p.account, p.given);
+    }
+    clearPendingSignIn();
+    const d = r.data.database;
+    const displayName = d.sourceKind === 'fms-wire' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
+    await addFile({ id: d.id, name: displayName, generation: r.generation ?? 0, sourceKind: d.sourceKind, sourceLabel: d.sourceLabel, readOnly: d.readOnly });
+    await selectFile(d.id);
+  } catch (err) {
+    ui.filesError.textContent = err instanceof ApiError ? err.message : 'Could not open file';
+    ui.filesError.hidden = false;
+  } finally {
+    ui.filesOpen.textContent = 'Open file';
+    ui.filesChange.disabled = false;
+    ui.filesOpen.disabled = !pendingSignIn?.selectedFile;
+  }
+}
+
+ui.filesOpen.addEventListener('click', () => void openSelectedFile());
+ui.filesChange.addEventListener('click', () => {
+  clearPendingSignIn();
+  ui.signinCred.value = '';
+  ui.signinAccount.focus();
 });
 
 function showSignIn(file?: string, message?: string): void {
   closePanel();
+  clearPendingSignIn();
   ui.work.hidden = true;
   ui.bar.hidden = state.files.size === 0;
   ui.signin.hidden = false;
   ui.signinCancel.hidden = state.files.size === 0;
   ui.signinError.textContent = message ?? '';
   ui.signinError.hidden = !message;
-  const f = ui.signinForm.elements.namedItem('database') as HTMLInputElement;
-  const a = ui.signinForm.elements.namedItem('account') as HTMLInputElement;
-  const p = ui.signinForm.elements.namedItem('credential') as HTMLInputElement;
-  p.value = '';
-  if (file !== undefined) f.value = file;
-  void refreshSources();
-  if (signInSource === 'local') {
-    (f.value ? (a.value ? p : a) : f).focus();
-  } else {
-    ui.fmsHost.focus();
+  ui.signinCred.value = '';
+  if (file && !ui.serverAddress.value.trim()) {
+    ui.serverAddress.value = 'openFM';
   }
+  void refreshSources().then(() => {
+    if (!ui.signin.hidden && !ui.signinForm.hidden) {
+      if (!ui.serverAddress.value.trim()) ui.serverAddress.focus();
+      else if (!ui.signinAccount.value.trim()) ui.signinAccount.focus();
+      else ui.signinCred.focus();
+    }
+  });
 }
 
 function showWork(): void {
@@ -242,43 +381,113 @@ function showWork(): void {
   ui.work.hidden = false;
 }
 
-ui.signinCancel.addEventListener('click', () => {
-  clearFmsDiscovery();
+const cancelSignIn = () => {
+  clearPendingSignIn();
+  ui.signinCred.value = '';
   if (state.files.size) showWork();
-});
+};
+ui.signinCancel.addEventListener('click', cancelSignIn);
+ui.filesCancel.addEventListener('click', cancelSignIn);
 
 ui.signinForm.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const form = ui.signinForm;
-  const f = (form.elements.namedItem('database') as HTMLInputElement).value.trim();
-  const a = (form.elements.namedItem('account') as HTMLInputElement).value;
-  const pw = form.elements.namedItem('credential') as HTMLInputElement;
-  const submit = form.querySelector('button[type=submit]') as HTMLButtonElement;
-  submit.disabled = true;
+  const serverAddress = ui.serverAddress.value.trim();
+  const account = ui.signinAccount.value.trim();
+  const given = ui.signinCred.value;
+  if (!serverAddress) {
+    ui.signinError.textContent = 'Enter a server address';
+    ui.signinError.hidden = false;
+    return;
+  }
+  if (!account) {
+    ui.signinError.textContent = 'Enter a user name';
+    ui.signinError.hidden = false;
+    return;
+  }
+  clearPendingSignIn();
   ui.signinError.hidden = true;
+  ui.fmsTlsWrap.classList.remove('highlight');
+  ui.signinContinue.disabled = true;
+  ui.signinContinue.textContent = 'Checking files…';
+  ui.signinStatus.textContent = 'Connecting and checking accessible files…';
+  ui.signinStatus.hidden = false;
+
+  let createdConnId: string | undefined;
   try {
-    let r: api.Result<api.Signed>;
-    if (signInSource === 'fms-wire') {
-      const selectedFile = ui.fmsFile.value;
-      if (!activeFmsConnId || !selectedFile) {
-        throw new ApiError(400, 'invalid', 'Connect to a FileMaker Server and select a hosted file first');
+    if (isLocalServerAddress(serverAddress)) {
+      const listed = await api.listLocalFiles(account, given);
+      const files = (listed.data.files ?? []).map((f) => f.name);
+      ui.signinCred.value = '';
+      ui.signinStatus.hidden = true;
+      if (files.length === 0) {
+        ui.signinError.textContent =
+          (listed.data.totalHosted ?? 0) === 0
+            ? 'No local files are hosted on this openFM server.'
+            : 'No files on this server could be opened with that user name and password.';
+        ui.signinError.hidden = false;
+        return;
       }
-      r = await api.signInRemote(activeFmsConnId, selectedFile, a, pw.value);
-      clearFmsDiscovery();
+      showFilePicker({
+        mode: 'local',
+        serverLabel: 'openFM (local)',
+        serverDetail: `${account} · ${files.length} file${files.length === 1 ? '' : 's'} available`,
+        account,
+        given,
+        files,
+        selectedFile: files[0],
+      });
     } else {
-      r = await api.signIn(f, a, pw.value);
+      const conn = await api.createFmsConnection(serverAddress, ui.fmsUntrusted.checked);
+      createdConnId = conn.data.connectionId;
+      const listed = await api.listFmsFiles(createdConnId, account, given);
+      const files = (listed.data.files ?? []).map((f) => f.name);
+      ui.signinCred.value = '';
+      ui.signinStatus.hidden = true;
+      if (files.length === 0) {
+        const id = createdConnId;
+        createdConnId = undefined;
+        void api.deleteFmsConnection(id).catch(() => undefined);
+        ui.signinError.textContent =
+          (listed.data.totalHosted ?? 0) === 0
+            ? 'No hosted files returned by FileMaker Server.'
+            : 'No files on this server could be opened with that user name and password.';
+        ui.signinError.hidden = false;
+        return;
+      }
+      const tlsNote = conn.data.tlsAuthorized ? '' : ' · Unverified TLS';
+      const detail = `${conn.data.serverVersion}${tlsNote} · ${account} · ${files.length} file${files.length === 1 ? '' : 's'} available`;
+      const connId = createdConnId;
+      createdConnId = undefined;
+      showFilePicker({
+        mode: 'fms-wire',
+        serverLabel: conn.data.serverHost || `${conn.data.host}:${conn.data.port}`,
+        serverDetail: detail,
+        connectionId: connId,
+        account,
+        given,
+        files,
+        selectedFile: files[0],
+      });
     }
-    pw.value = '';
-    const d = r.data.database;
-    const displayName = d.sourceKind === 'fms-wire' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
-    await addFile({ id: d.id, name: displayName, generation: r.generation ?? 0, sourceKind: d.sourceKind, sourceLabel: d.sourceLabel, readOnly: d.readOnly });
-    await selectFile(d.id);
   } catch (err) {
-    pw.value = '';
-    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Sign-in failed';
+    if (createdConnId) {
+      void api.deleteFmsConnection(createdConnId).catch(() => undefined);
+    }
+    ui.signinCred.value = '';
+    ui.signinStatus.hidden = true;
+    if (err instanceof ApiError && err.code === 'tls-untrusted') {
+      const hostOnly = serverAddress.toLowerCase().replace(/:\d+$/, '');
+      const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
+      if (matched?.allowInsecureTlsOptIn) {
+        ui.fmsTlsWrap.hidden = false;
+        ui.fmsTlsWrap.classList.add('highlight');
+      }
+    }
+    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Could not connect to server';
     ui.signinError.hidden = false;
   } finally {
-    submit.disabled = false;
+    ui.signinContinue.disabled = false;
+    ui.signinContinue.textContent = 'Continue';
   }
 });
 

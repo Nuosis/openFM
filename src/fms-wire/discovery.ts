@@ -13,6 +13,7 @@ export async function listHostedFilesNative(
   connectionKey: Buffer,
   txId: bigint,
   sessionId = 1,
+  credentials?: { account?: string; given?: string },
 ): Promise<{ serverName: string; files: FmsHostedFileEntry[] }> {
   const hash = connectionPasswordHash(connectionKey, 0, 0);
   const enc = (s: string) => {
@@ -36,8 +37,8 @@ export async function listHostedFilesNative(
       .raw(Buffer.alloc(0))
       .u16(0) // NT auth len 0
       .field(enc('fmapp'))
-      .field(enc(''))
-      .field(enc(''))
+      .field(enc(credentials?.account ?? ''))
+      .field(enc(credentials?.given ?? ''))
       .maskedStr('')
       .u16(0)
       .u16(0)

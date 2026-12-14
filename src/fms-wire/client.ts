@@ -132,14 +132,14 @@ export class FmsWireClient {
     }
   }
 
-  async listHostedFiles(): Promise<FmsHostedFileEntry[]> {
+  async listHostedFiles(credentials?: { account?: string; given?: string }): Promise<FmsHostedFileEntry[]> {
     return this.serialize(async () => {
       if (!this.rpc || !this.connectionKey || this.state !== 'connected') {
         throw new FmsWireError('disconnected', `Cannot list files in state ${this.state}`);
       }
       this.state = 'listing';
       try {
-        const res = await listHostedFilesNative(this.rpc, this.connectionId, this.connectionKey, this.nextTxId++, this.sessionId);
+        const res = await listHostedFilesNative(this.rpc, this.connectionId, this.connectionKey, this.nextTxId++, this.sessionId, credentials);
         return res.files;
       } finally {
         if (this.state === 'listing') this.state = 'connected';
