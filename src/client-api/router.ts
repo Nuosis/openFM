@@ -261,24 +261,35 @@ const intId = (s: string | undefined, what: string) => {
 
 function mapFmsWireError(e: FmsWireError): ClientError {
   switch (e.code) {
+    case 'invalid-target':
+      return new ClientError(400, 'invalid-request', e.message);
     case 'host-not-allowed':
       return new ClientError(403, 'host-not-allowed', e.message);
     case 'tls-untrusted':
       return new ClientError(502, 'tls-untrusted', e.message);
     case 'fms-unreachable':
       return new ClientError(502, 'fms-unreachable', e.message);
+    case 'timeout':
+      return new ClientError(504, 'fms-timeout', e.message);
     case 'protocol-unsupported':
     case 'protocol-malformed':
     case 'corba-exception':
       return new ClientError(502, 'protocol-unsupported', e.message);
     case 'sign-in-failed':
-      return new ClientError(401, 'sign-in-failed', 'FileMaker Server rejected the account or password [PII:PASSWORD:37]');
+    case 'account-disabled':
+    case 'password-expired':
+      return new ClientError(401, e.code, 'FileMaker Server rejected the account or password [PII:PASSWORD:37]');
+    case 'permission-denied':
+      return new ClientError(403, 'permission-denied', e.message);
+    case 'file-not-found':
+      return new ClientError(404, 'not-found', e.message);
     case 'resource-limit':
       return new ClientError(429, 'resource-limit', e.message);
     case 'disconnected':
       return new ClientError(410, 'stale-generation', e.message);
-    case 'capability-unsupported':
-      return new ClientError(403, 'capability-unsupported', e.message);
+    case 'probe-required':
+    default:
+      return new ClientError(502, 'protocol-unsupported', e.message);
   }
 }
 
