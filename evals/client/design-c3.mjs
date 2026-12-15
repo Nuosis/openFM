@@ -271,13 +271,13 @@ async function run() {
       name: 'upsert_script',
       arguments: {
         name: 'BadScript',
-        steps: [{ type: 'perform_find' }],
+        steps: [{ type: 'sort_records' }],
       },
     });
     const shaAfterBadStep = sha256(srv.filePaths.PortalSec);
     report.check(
       S,
-      'Unsupported script step (perform_find) is refused (501) with zero file mutation',
+      'Unsupported script step (sort_records) is refused (501) with zero file mutation',
       badStep.json?.result?.isError === true &&
         badStep.json?.result?.structuredContent?.error?.status === 501 &&
         shaBeforeBadStep === shaAfterBadStep,

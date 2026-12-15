@@ -514,14 +514,29 @@ function check(name, ok, detail = '') {
     `temp=${hasNameIndexEntry(b1Tree2, chunkedLayoutId, 'TempBeforeDel')}`,
   );
 
-  // B2 regression: long-text object (Charts layout 22 object 49, stored under child 1) must be refused instead of silently ignored
-  const b2LongText = planDesignEdits(
-    s0.root,
+  // B2 regression: long-text object (Charts layout 22 object 49, stored under child 1) must update child 1 cleanly and read back the new text
+  const b2LongText = planDesignTransaction(
+    seeded,
     s0.snap,
-    [{ op: 'update_layout_object', layoutId: 22, objectId: 49, label: 'Should Fail' }],
+    [{ op: 'update_layout_object', layoutId: 22, objectId: 49, label: 'Updated Long Text Label' }],
     'Admin',
   );
-  check('b2-long-text-label-refused', !b2LongText.ok && b2LongText.code === 'long-text-label-unsupported', b2LongText.ok ? 'unexpected ok' : b2LongText.code);
+  const b2Db = b2LongText.ok ? new FmpDatabase(bufferSource(b2LongText.candidate)) : undefined;
+  const b2Lay = b2Db ? readLayoutDesigns(b2Db.file, b2Db.schema).layouts.find((l) => l.id === 22) : undefined;
+  const findObjById = (objs, oid) => {
+    for (const o of objs ?? []) {
+      if (o.id === oid) return o;
+      const found = findObjById(o.children, oid);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const b2Obj = findObjById(b2Lay?.objects, 49);
+  check(
+    'b2-long-text-label-updated',
+    b2LongText.ok && b2Obj?.text === 'Updated Long Text Label',
+    b2LongText.ok ? `text=${JSON.stringify(b2Obj?.text)}` : `${b2LongText.code}: ${b2LongText.message}`,
+  );
 
   // ==========================================================================
   // PART A3: Real HTTPS MCP + REST Dispatch for the 4 Promoted Design Tools

@@ -173,6 +173,8 @@ export type CatalogEntryKey =
 
 export interface RawLeafEntry {
   path: Buffer[];
+  /** True when the leaf stream opened with a root-level 0x80 BeginH byte (before the first push at stack depth 0). */
+  rootBeginH?: boolean;
   /** True for each depth `j` whose `push` in the leaf stream was immediately followed by a 0x80 BeginH byte. */
   pushBeginH: boolean[];
   /** Original raw push opcode+key bytes per path depth (preserves special push forms like `20 fe <8B>`). */
@@ -198,23 +200,12 @@ export interface CatalogEdit {
 }
 
 /**
- * Compares two raw path/key segments in FileMaker B-tree order.
- * Note: pathInt covers 1-byte (0..255), 2-byte 10xxxxxx (128..16511), and 3-byte 110xxxxx.
- * Wide keys >= 0xc000 (like 31873 = fc 01) and non-integer keys fall back to raw unsigned lexicographic order,
- * which places 1-byte k252 (fc) strictly before wide k31873 (fc 01) and matches observed FileMaker leaves.
+ * Compares two raw path/key segments in FileMaker B-tree order (unsigned lexicographic bytes).
+ * FileMaker's path-int encoding (`01..7f`, `80 00..bf ff`, `c0 00 00..df ff ff`) preserves integer order
+ * under raw unsigned byte comparison while also placing `00 nn` slot keys (e.g. `00 00`) strictly before `04`
+ * and 1-byte k252 (`fc`) strictly before wide k31873 (`fc 01`), matching Flicks/Charts/PortalSec leaves.
  */
 export function cmpRawSeg(a: Uint8Array, b: Uint8Array): number {
-  const ia = pathInt(a);
-  const ib = pathInt(b);
-  // Only compare as path integers when BOTH are canonical path ints AND not 1-byte >= 0x80 vs 2-byte >= 0xc0
-  if (ia !== undefined && ib !== undefined) {
-    const aIsHighSingle = a.length === 1 && a[0] >= 0x80;
-    const bIsHighSingle = b.length === 1 && b[0] >= 0x80;
-    if (!aIsHighSingle && !bIsHighSingle) {
-      if (ia !== ib) return ia < ib ? -1 : 1;
-      return 0;
-    }
-  }
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
@@ -300,12 +291,20 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
   if (error) throw new NativeWriteError(`leaf decode error: ${error.message}`);
   const out: RawLeafEntry[] = [];
   const stack: { seg: Buffer; rawPush: Buffer; hasBeginH: boolean; emitted: boolean }[] = [];
+  let pendingRootBeginH = false;
+  const pushEntry = (e: RawLeafEntry) => {
+    if (pendingRootBeginH && out.length === 0) {
+      e.rootBeginH = true;
+      pendingRootBeginH = false;
+    }
+    out.push(e);
+  };
   let prev = 0;
   for (let i = 0; i < chunks.length; i++) {
     const c = chunks[i];
     const start = prev;
     prev = ends[i];
-    // Leading 0x80 before this chunk belongs to the currently open top-of-stack node.
+    // Leading 0x80 before this chunk belongs to the currently open top-of-stack node (or root when stack is empty).
     let o = start;
     let sawBeginH = false;
     while (o < ends[i] && (p[o] === 0x80 || p[o] === 0x88)) {
@@ -313,8 +312,9 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
       o++;
     }
     if (c.type === 'push') {
-      if (sawBeginH && stack.length > 0) {
-        stack[stack.length - 1].hasBeginH = true;
+      if (sawBeginH) {
+        if (stack.length > 0) stack[stack.length - 1].hasBeginH = true;
+        else pendingRootBeginH = true;
       }
       if (stack.length > 0) stack[stack.length - 1].emitted = true;
       const rawPush = Buffer.from(p.subarray(o, ends[i]));
@@ -326,7 +326,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
         const top = stack[stack.length - 1];
         if (!top.emitted) {
           // Empty BeginH/placeholder node (e.g. [3, 17, 1, 14, T, 0, F, TO1, TO2] or `20 fe <8B>`) — preserve verbatim!
-          out.push({
+          pushEntry({
             path: stack.map((s) => Buffer.from(s.seg)),
             pushBeginH: stack.map((s) => s.hasBeginH),
             rawPushes: stack.map((s) => Buffer.from(s.rawPush)),
@@ -350,7 +350,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
     }
     if (c.type === 'kv') {
       const rawKey = c.wide ? Buffer.from(p.subarray(o + 1, o + 3)) : undefined;
-      out.push({
+      pushEntry({
         path,
         pushBeginH,
         rawPushes,
@@ -360,7 +360,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
       });
     } else if (c.type === 'segment') {
       const rawKey = c.wide ? Buffer.from(p.subarray(o + 1, o + 3)) : undefined;
-      out.push({
+      pushEntry({
         path,
         pushBeginH,
         rawPushes,
@@ -369,7 +369,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
         entry: { kind: 'segment', index: c.index, wide: c.wide, rawKey, data: Buffer.from(c.data) },
       });
     } else if (c.type === 'kvlong') {
-      out.push({
+      pushEntry({
         path,
         pushBeginH,
         rawPushes,
@@ -378,7 +378,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
         entry: { kind: 'kvlong', key: Buffer.from(c.key), data: Buffer.from(c.data) },
       });
     } else {
-      out.push({
+      pushEntry({
         path,
         pushBeginH,
         rawPushes,
@@ -395,7 +395,7 @@ export function decodeLeafEntries(p: Uint8Array, used: number): RawLeafEntry[] {
     prev++;
   }
   if (stack.length > 0 && !stack[stack.length - 1].emitted) {
-    out.push({
+    pushEntry({
       path: stack.map((s) => Buffer.from(s.seg)),
       pushBeginH: stack.map((s) => s.hasBeginH),
       rawPushes: stack.map((s) => Buffer.from(s.rawPush)),
@@ -416,6 +416,9 @@ export function encodeLeafEntries(entries: readonly RawLeafEntry[], closeToDepth
   const cur: Buffer[] = [];
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
+    if (i === 0 && e.rootBeginH) {
+      parts.push(Buffer.of(0x80));
+    }
     let common = 0;
     while (common < cur.length && common < e.path.length && cur[common].equals(e.path[common])) common++;
     while (cur.length > common) {
@@ -487,6 +490,7 @@ function setBeginHAt(e: RawLeafEntry, depth: number, value: boolean): void {
 /** Transfers any BeginH flags carried by `removed` at shared ancestor depths onto `next` if `prev` did not open them. */
 function transferRemovedBeginH(removed: RawLeafEntry, prev: RawLeafEntry | undefined, next: RawLeafEntry | undefined): void {
   if (!next) return;
+  if (removed.rootBeginH && !prev) next.rootBeginH = true;
   const shared = commonPrefixDepth(removed.path, next.path);
   const prevShared = prev ? commonPrefixDepth(prev.path, next.path) : 0;
   for (let d = prevShared; d < shared; d++) {
@@ -548,6 +552,35 @@ function sameSeparator(a: Separator, b: Separator): boolean {
   if (a.final.kind === 'kvlong' && b.final.kind === 'kvlong') return a.final.key.equals(b.final.key);
   if (a.final.kind === 'kv' && b.final.kind === 'kv') return a.final.key === b.final.key && a.final.wide === b.final.wide;
   return false;
+}
+
+/** Recomputes `prevLeaf`'s trailing pop count (`closeToDepth`) after its successor's first entry changed. */
+function reconcilePrevCloseDepth(w: FileWork, prevLeaf: number, nextFirst: RawLeafEntry, newBlocks: number[]): void {
+  if (!prevLeaf) return;
+  const prevP = payload(w.buf, prevLeaf);
+  const prevEntries = decodeLeafEntries(prevP, usedLength(prevP));
+  if (prevEntries.length === 0) return;
+  const lastPath = prevEntries[prevEntries.length - 1].path;
+  const nextFirstPath = nextFirst.path;
+  let closeToDepth = 0;
+  while (
+    closeToDepth < lastPath.length &&
+    closeToDepth < nextFirstPath.length &&
+    lastPath[closeToDepth].equals(nextFirstPath[closeToDepth])
+  ) {
+    closeToDepth++;
+  }
+  if (closeToDepth === lastPath.length && closeToDepth === nextFirstPath.length && nextFirst.hasBeginH) {
+    closeToDepth = Math.max(0, closeToDepth - 1);
+  }
+  const reenc = encodeLeafEntries(prevEntries, closeToDepth);
+  if (reenc.equals(prevP.subarray(0, usedLength(prevP)))) return;
+  if (reenc.length <= PAYLOAD_SIZE - 2) {
+    w.setPayload(prevLeaf, reenc);
+  } else {
+    const splitRes = installSplitLeaf(w, prevLeaf, reenc);
+    newBlocks.push(...splitRes.newBlocks);
+  }
 }
 
 /** Unlinks an emptied leaf (and any emptied ancestor index pages) and compacts by relocating the tail block. */
@@ -922,6 +955,7 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
               prevFirstBeginH !== firstAfter.hasBeginH;
             if (firstChanged) {
               updateFirstSeparator(w, curLeaf, firstAfter, newBlocks);
+              reconcilePrevCloseDepth(w, hdr.prev, firstAfter, newBlocks);
             }
           }
         }
@@ -978,7 +1012,9 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
       if (existingIdx >= 0) {
         entries[existingIdx] = {
           path: edit.path.map((s) => Buffer.from(s)),
+          ...(entries[existingIdx].rootBeginH ? { rootBeginH: true } : {}),
           pushBeginH: entries[existingIdx].pushBeginH,
+          rawPushes: entries[existingIdx].rawPushes,
           hasBeginH: entries[existingIdx].hasBeginH,
           entry: newRaw,
         };
@@ -1075,8 +1111,14 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
             }
           }
         }
+        let stoleRootBeginH = false;
+        if (insertAt === 0 && nextEntry?.rootBeginH) {
+          stoleRootBeginH = true;
+          nextEntry.rootBeginH = false;
+        }
         entries.splice(insertAt, 0, {
           path: edit.path.map((s) => Buffer.from(s)),
+          ...(stoleRootBeginH ? { rootBeginH: true } : {}),
           pushBeginH,
           hasBeginH,
           entry: newRaw,
@@ -1131,6 +1173,7 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
         prevFirstBeginH !== firstAfter.hasBeginH;
       if (firstChanged) {
         updateFirstSeparator(w, leaf, firstAfter, newBlocks);
+        reconcilePrevCloseDepth(w, readHeader(w.buf, leaf).prev, firstAfter, newBlocks);
       }
     }
   }

@@ -738,6 +738,21 @@ export class ClientRouter {
         } else if (id === 'scripts' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'upsert_script', ...rest } as DesignOperation];
+        } else if (id === 'scripts' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'patch_script_steps', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'scripts' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_script', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'layouts' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_layout', ...rest } as DesignOperation];
+        } else if (id === 'layouts' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_layout', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'layout-objects' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'upsert_layout_object', ...rest } as DesignOperation];
@@ -748,6 +763,38 @@ export class ClientRouter {
         } else if (id === 'layout-objects' && segs.length === 4 && method === 'DELETE') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'delete_layout_object', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'custom-functions' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_custom_function', ...rest } as DesignOperation];
+        } else if (id === 'custom-functions' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_custom_function', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'file-options' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_file_options', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'data-sources' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_data_source', ...rest } as DesignOperation];
+        } else if (id === 'data-sources' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_data_source', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'menus' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_custom_menu', ...rest } as DesignOperation];
+        } else if (id === 'menus' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_custom_menu', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'menu-sets' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_custom_menu_set', ...rest } as DesignOperation];
+        } else if (id === 'menu-sets' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_custom_menu_set', ...rest } as DesignOperation];
           successCode = 200;
         } else if (id === 'transactions' && segs.length === 4 && method === 'POST') {
           if (!Array.isArray(body.operations)) throw invalid('design transaction requires an operations array');

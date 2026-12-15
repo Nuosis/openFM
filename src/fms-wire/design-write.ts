@@ -249,13 +249,22 @@ export async function executeRemoteDesignWrite(
     return false;
   };
   const deletedLayoutObjs = new Set<string>();
+  const deletedLayoutIds = new Set<number>();
+  const deletedScriptIds = new Set<number>();
+  const deletedCfIds = new Set<number>();
+  const deletedDsIds = new Set<number>();
   const lastRelUpdateIdx = new Map<string, number>();
   const lastVlUpdateIdx = new Map<number, number>();
   const lastTableRenameIdx = new Map<number, number>();
   const lastOccRenameIdx = new Map<number, number>();
   const lastFieldUpdateIdx = new Map<string, number>();
   planned.results.forEach((r, idx) => {
+    const rec = r as Record<string, unknown>;
     if (r.op === 'delete_layout_object') deletedLayoutObjs.add(`${r.layoutId}:${r.objectId}`);
+    if (r.op === 'delete_layout' && typeof r.layoutId === 'number') deletedLayoutIds.add(r.layoutId);
+    if (r.op === 'delete_script' && typeof r.scriptId === 'number') deletedScriptIds.add(r.scriptId);
+    if (r.op === 'delete_custom_function' && typeof rec.customFunctionId === 'number') deletedCfIds.add(rec.customFunctionId);
+    if (r.op === 'delete_data_source' && typeof rec.dataSourceId === 'number') deletedDsIds.add(rec.dataSourceId);
     if (r.op === 'update_relationship') lastRelUpdateIdx.set(`${r.relationshipId}:${r.predicateIndex ?? 1}`, idx);
     if ((r.op === 'update_value_list' || r.op === 'upsert_value_list') && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
     if (r.op === 'rename_table' && r.tableId !== undefined) lastTableRenameIdx.set(r.tableId, idx);
@@ -346,15 +355,49 @@ export async function executeRemoteDesignWrite(
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted value list ${r.valueListId} still present`);
       }
     } else if (r.op === 'update_layout_object') {
-      if (deletedLayoutObjs.has(`${r.layoutId}:${r.objectId}`)) continue;
+      if (deletedLayoutIds.has(r.layoutId!) || deletedLayoutObjs.has(`${r.layoutId}:${r.objectId}`)) continue;
       const lay = freshLayouts.find((x) => x.id === r.layoutId);
       if (!lay || !findObjRec(lay.objects, r.objectId!)) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: updated layout object ${r.objectId} missing on layout ${r.layoutId}`);
       }
     } else if (r.op === 'delete_layout_object') {
+      if (deletedLayoutIds.has(r.layoutId!)) continue;
       const lay = freshLayouts.find((x) => x.id === r.layoutId);
       if (lay && findObjRec(lay.objects, r.objectId!)) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted layout object ${r.objectId} still present on layout ${r.layoutId}`);
+      }
+    } else if (r.op === 'delete_layout') {
+      if (freshSchema.layouts.some((x) => x.id === r.layoutId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted layout ${r.layoutId} still present`);
+      }
+    } else if (r.op === 'delete_script') {
+      if (freshSchema.scripts.some((x) => x.id === r.scriptId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted script ${r.scriptId} still present`);
+      }
+    } else if (r.op === 'delete_custom_function') {
+      const cfId = (r as Record<string, unknown>).customFunctionId;
+      if (freshSchema.customFunctions.some((x) => x.id === cfId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted custom function ${cfId} still present`);
+      }
+    } else if (r.op === 'delete_data_source') {
+      const dsId = (r as Record<string, unknown>).dataSourceId;
+      if (freshSchema.dataSources.some((x) => x.id === dsId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted data source ${dsId} still present`);
+      }
+    } else if (r.op === 'upsert_layout') {
+      if (deletedLayoutIds.has(r.layoutId!)) continue;
+      if (!freshSchema.layouts.some((x) => x.id === r.layoutId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: layout ${r.layoutId} not found after commit`);
+      }
+    } else if (r.op === 'upsert_custom_function') {
+      const cfId = (r as Record<string, unknown>).customFunctionId;
+      if (typeof cfId === 'number' && !deletedCfIds.has(cfId) && !freshSchema.customFunctions.some((x) => x.id === cfId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: custom function ${cfId} not found after commit`);
+      }
+    } else if (r.op === 'upsert_data_source') {
+      const dsId = (r as Record<string, unknown>).dataSourceId;
+      if (typeof dsId === 'number' && !deletedDsIds.has(dsId) && !freshSchema.dataSources.some((x) => x.id === dsId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: data source ${dsId} not found after commit`);
       }
     }
   }
