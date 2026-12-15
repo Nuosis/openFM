@@ -418,6 +418,26 @@ export function exportViewUrl(id: string, viewId: string, format: 'csv' | 'tsv')
   return `${ROOT}${db(id)}/views/${encodeURIComponent(viewId)}/export?format=${encodeURIComponent(format)}`;
 }
 
+export function eventsUrl(id: string): string {
+  return `${ROOT}${db(id)}/events`;
+}
+
+export async function ackWindowCommand(
+  id: string,
+  windowId: string,
+  body: { cmdId: string; ok: boolean; result?: unknown; state?: unknown; error?: { code: string; message: string } },
+): Promise<void> {
+  await call<unknown>('POST', `${db(id)}/windows/${encodeURIComponent(windowId)}/ack`, body);
+}
+
+export async function syncWindowState(id: string, windowId: string, state: unknown): Promise<void> {
+  await call<unknown>('POST', `${db(id)}/windows/${encodeURIComponent(windowId)}/state`, { state });
+}
+
+export async function refreshDatabase(id: string): Promise<Result<{ generation: number; refreshed: true }>> {
+  return call<{ generation: number; refreshed: true }>('POST', `${db(id)}/refresh`, {});
+}
+
 export async function records(id: string, viewId: string, cursor: string | undefined, signal?: AbortSignal): Promise<Page> {
   return normPage((await call<any>('GET', `${db(id)}/views/${encodeURIComponent(viewId)}/records${q(cursor)}`, undefined, signal)).data, cursor);
 }

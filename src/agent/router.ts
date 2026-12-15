@@ -48,7 +48,10 @@ import {
   REMOTE_RUNTIME_NAMES,
   REMOTE_RUNTIME_TOOL_DEFS,
   TOOLS,
+  UI_NAV_NAMES,
+  UI_NAV_TOOL_DEFS,
 } from './tools.ts';
+import { dispatchUiNavigationTool } from './ui-bridge.ts';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26'];
 
@@ -160,6 +163,7 @@ export class AgentRouter {
             const canDesign = this.s.ops.designAdmitted(rc);
             const tools = [
               ...TOOLS,
+              ...UI_NAV_TOOL_DEFS,
               ...(canDesign ? INSPECT_TOOL_DEFS : []),
               ...(canDesign ? DESIGN_VERIFY_TOOL_DEFS : []),
               ...(canWrite ? MUTATE_TOOL_DEFS : []),
@@ -192,6 +196,21 @@ export class AgentRouter {
             }
           };
           try {
+            if (UI_NAV_NAMES.has(p.name)) {
+              const def = UI_NAV_TOOL_DEFS.find((t) => t.name === p.name)!;
+              const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
+              const rawArgs = args as Record<string, unknown>;
+              const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
+              if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
+              releaseLease();
+              const data = await dispatchUiNavigationTool(this.s, binding, p.name, rawArgs, ctx, drop);
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              if (buf.length > this.s.config.client.maxResponseBytes) {
+                throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes`);
+              }
+              return send(200, buf);
+            }
             if (DESIGN_VERIFY_NAMES.has(p.name)) {
               const def = DESIGN_VERIFY_TOOL_DEFS.find((t) => t.name === p.name)!;
               const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});

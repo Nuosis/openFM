@@ -30,6 +30,8 @@ export interface Binding {
   sourceLabel?: string;
   /** True when the binding is strictly read-only (Phase 1 remote FMS wire bindings). */
   readOnly?: boolean;
+  /** SHA-256 digest of the account's auth-type + verifier + privilege-set id at sign-in (never a secret; used to reject refresh if credentials changed). */
+  accountCredentialDigest?: string;
 }
 
 interface Session {

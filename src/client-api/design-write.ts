@@ -11,6 +11,8 @@ import type { DesignOperation, DesignOperationResult } from '../native/design-wr
 import { TX_ID_RE } from '../native/recover.ts';
 import { transactDesign } from '../native/transaction.ts';
 import { ClientError, denied, invalid, readOnly, stale, unsupported } from './errors.ts';
+import { uiBridgeOf } from '../agent/ui-bridge.ts';
+import { sessionGlobals } from '../read/session-globals.ts';
 import type { Shared } from './router.ts';
 import { isRemoteBinding } from './source.ts';
 import type { ClientWriteContext } from './write.ts';
@@ -83,6 +85,9 @@ export async function executeDesignWrite(
     shared.ops.discardScope(binding.scope);
     if (touchesSecurity && !shared.fmsWire.getBindingHandle(binding)) {
       drop();
+    } else if (!touchesSecurity) {
+      shared.fmsWire.markSiblingDesignDirty(binding);
+      uiBridgeOf(shared).notifyDesignChanged(binding, { generation: remoteRes.generation, ops: operations.map((o) => o.op) });
     }
     ctx.generation = remoteRes.generation;
     shared.logs.audit({
@@ -134,7 +139,8 @@ export async function executeDesignWrite(
     // historical replayed receipts must never rewind a newer binding generation.
     // When security ([23]) changed, rebuild the caller's principal from the committed snapshot or revoke the binding.
     if (!res.replayed && res.generation > binding.generation) {
-      shared.ops.discardScope(binding.scope);
+      const oldScope = binding.scope;
+      shared.ops.discardScope(oldScope);
       if (touchesSecurity && beforeLease) {
         let afterLease: ReturnType<typeof shared.host.acquire> | undefined;
         try {
@@ -144,6 +150,8 @@ export async function executeDesignWrite(
             binding.generation = res.generation;
             binding.principal = reconciled.principal;
             binding.scope = newScope(binding.database, res.generation);
+            sessionGlobals.migrateScope(oldScope, binding.scope);
+            uiBridgeOf(shared).migrateScope(oldScope, binding.scope);
           } else {
             binding.generation = res.generation;
             binding.principal = { ...binding.principal, generation: res.generation, privilegeSetId: 0, layouts: undefined };
@@ -160,6 +168,9 @@ export async function executeDesignWrite(
         binding.generation = res.generation;
         binding.principal = { ...binding.principal, generation: res.generation };
         binding.scope = newScope(binding.database, res.generation);
+        sessionGlobals.migrateScope(oldScope, binding.scope);
+        uiBridgeOf(shared).migrateScope(oldScope, binding.scope);
+        uiBridgeOf(shared).notifyDesignChanged(binding, { generation: res.generation, ops: operations.map((o) => o.op) });
       }
     }
   } finally {

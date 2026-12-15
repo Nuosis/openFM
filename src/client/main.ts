@@ -50,6 +50,8 @@ const ui = {
   revertRecBtn: $<HTMLButtonElement>('revert-rec-btn'),
   delRecBtn: $<HTMLButtonElement>('del-rec-btn'),
   inspectBtn: $<HTMLButtonElement>('inspect-btn'),
+  refreshBtn: $<HTMLButtonElement>('refresh-btn'),
+  agentCtlBtn: $<HTMLButtonElement>('agent-ctl-btn'),
   inspector: $('inspector'),
   themeBtn: $<HTMLButtonElement>('theme-btn'),
   signOut: $<HTMLButtonElement>('signout'),
@@ -690,7 +692,7 @@ ui.addFile.addEventListener('click', () => showSignIn(''));
 
 // ---------- files ----------
 
-async function addFile(info: api.DbInfo): Promise<void> {
+async function addFile(info: api.DbInfo, opts?: { clearThemes?: boolean; preserveSessionState?: boolean }): Promise<void> {
   const [ls, cat] = await Promise.all([api.layouts(info.id), api.catalog(info.id)]);
   const labels = new Map<string, any>();
   const occurrences = new Map<number, string>();
@@ -702,14 +704,16 @@ async function addFile(info: api.DbInfo): Promise<void> {
     occurrenceTables.set(o.id, o.tableId);
     for (const f of tables.get(o.tableId)?.fields ?? []) labels.set(labelKey(o.id, f.id), { occurrenceId: o.id, fieldId: f.id, label: f.name, type: f.type, kind: f.kind });
   }
-  const prior = state.files.get(info.id);
+  const prior = opts?.preserveSessionState ? state.files.get(info.id) : undefined;
   const file: FileState = {
     id: info.id, name: info.name, generation: ls.generation ?? info.generation, layouts: ls.data ?? [], labels, occurrences, occurrenceTables,
     tables: cat.data?.tables ?? [], relationships: cat.data?.relationships ?? [], inspect: cat.data?.operations?.inspect === true, writable: cat.data?.operations?.write === true, designWrite: cat.data?.operations?.designWrite === true,
     fileOptions: cat.data?.fileOptions,
     globalVariables: prior?.globalVariables ?? {},
     openedOnce: prior?.openedOnce,
-    themes: prior?.themes ?? new Map(),
+    lastDialog: prior?.lastDialog ?? null,
+    lastExitResult: prior?.lastExitResult ?? null,
+    themes: opts?.clearThemes ? new Map() : (prior?.themes ?? new Map()),
   };
   state.files.set(info.id, file);
   syncFileSelect();
@@ -767,15 +771,20 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
   activeDbHandle = null;
   workMode = mode;
   syncModeTabs();
+  scheduleWindowStateSync();
   if (mode === 'layouts') {
     if (opts?.layoutId !== undefined) {
       ui.layout.value = String(opts.layoutId);
       void openLayout(opts.layoutId);
     } else if (state.view) {
       render();
-    } else if (file.layouts[0]) {
-      ui.layout.value = String(file.layouts[0].id);
-      void openLayout(file.layouts[0].id);
+    } else {
+      const selectedId = Number(ui.layout.value);
+      const target = file.layouts.find((l) => l.id === selectedId) ?? file.layouts[0];
+      if (target) {
+        ui.layout.value = String(target.id);
+        void openLayout(target.id);
+      }
     }
     return;
   }
@@ -822,6 +831,7 @@ ui.modeGraph.addEventListener('click', () => setWorkMode('graph'));
 async function selectFile(id: string, layoutId?: number): Promise<void> {
   const file = state.files.get(id);
   if (!file) return;
+  if (agentBridge && agentBridge.dbId !== id) disconnectAgentBridge(true);
   if (inspector.isOpen && state.fileId !== id) inspector.close();
   destroyViewer();
   workMode = 'layouts';
@@ -870,6 +880,7 @@ ui.layout.addEventListener('change', () => {
 
 /** Drop a file whose binding the server no longer accepts, and ask for sign-in again. */
 function lostFile(id: string, message: string): void {
+  if (agentBridge && agentBridge.dbId === id) disconnectAgentBridge(true);
   diagnosticView = undefined;
   const name = state.files.get(id)?.name;
   if (inspector.isOpen && state.fileId === id) inspector.close();
@@ -1167,7 +1178,7 @@ async function openLayout(layoutId: number, opts?: { initialViewAs?: ViewAsMode;
 }
 
 /** Open (or revise) the server view with a find and sort; the first page replaces what is shown. */
-async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[], opts?: { quickFind?: string | null; showAll?: boolean; sortOnly?: boolean }): Promise<void> {
+async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[], opts?: { quickFind?: string | null; showAll?: boolean; sortOnly?: boolean; rethrow?: boolean }): Promise<void> {
   const fileId = state.fileId!;
   const { ticket, signal } = state.latest.begin('view');
   view.loading = true;
@@ -1213,10 +1224,14 @@ async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[
     clearDraft(view);
   } catch (e) {
     if (!state.latest.current('view', ticket) || state.view !== view) return;
-    if (handle(e, fileId)) return;
+    if (handle(e, fileId)) {
+      if (opts?.rethrow) throw e;
+      return;
+    }
     if (e instanceof ApiError && e.status === 501) view.unavailable = e.message;
     else if (e instanceof ApiError && !view.viewId) view.unavailable = `${e.message} (${e.status})`;
     else notice(e instanceof ApiError ? e.message : 'The request failed');
+    if (opts?.rethrow) throw e;
   } finally {
     if (state.view === view && state.latest.current('view', ticket)) {
       view.loading = false;
@@ -1279,7 +1294,7 @@ async function loadMore(): Promise<boolean> {
   }
 }
 
-async function jumpToRecord(target: 'last' | number): Promise<void> {
+async function jumpToRecord(target: 'last' | number, rethrow = false): Promise<void> {
   const view = state.view;
   const fileId = state.fileId;
   if (!view?.viewId || !fileId) return;
@@ -1309,12 +1324,13 @@ async function jumpToRecord(target: 'last' | number): Promise<void> {
       void fireTrigger('OnRecordLoad', view.layoutId, recId);
     }
   } catch (e) {
+    if (rethrow) throw e;
     if (handle(e, fileId)) return;
     notice(e instanceof ApiError ? e.message : 'Could not jump to record');
   }
 }
 
-async function openRelatedTarget(occurrenceId: number, targetLayoutId?: number, recordId?: number): Promise<void> {
+async function openRelatedTarget(occurrenceId: number, targetLayoutId?: number, recordId?: number, rethrow = false): Promise<void> {
   const view = state.view;
   const fileId = state.fileId;
   if (!view?.viewId || !fileId) return;
@@ -1341,11 +1357,12 @@ async function openRelatedTarget(occurrenceId: number, targetLayoutId?: number, 
     ui.layout.value = String(destLayout);
     await openLayout(destLayout, { preloadedPage: page, restricted: true });
   } catch (e) {
+    if (rethrow) throw e;
     if (!handle(e, fileId)) notice(e instanceof ApiError ? e.message : 'Could not open related records');
   }
 }
 
-async function saveSessionGlobal(file: FileState, tableId: number, fieldId: number, value: string, repetition = 1): Promise<void> {
+async function saveSessionGlobal(file: FileState, tableId: number, fieldId: number, value: string, repetition = 1, rethrow = false): Promise<void> {
   const currentView = state.view;
   if (hasDraft(currentView)) {
     notice('Save or revert your record edits before changing a global field');
@@ -1368,6 +1385,7 @@ async function saveSessionGlobal(file: FileState, tableId: number, fieldId: numb
       }
     }
   } catch (e) {
+    if (rethrow) throw e;
     if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Could not update global field');
   }
 }
@@ -1474,7 +1492,7 @@ async function fetchChartData(file: FileState, view: ViewState, obj: any, record
 async function runViewChange(
   view: ViewState,
   change: { multiFind?: MultiFindSpec; omitRecordId?: number; showOmitted?: boolean },
-  opts?: { markRestricted?: boolean },
+  opts?: { markRestricted?: boolean; rethrow?: boolean },
 ): Promise<void> {
   const fileId = state.fileId!;
   if (!view.viewId) return;
@@ -1501,8 +1519,12 @@ async function runViewChange(
     clearDraft(view);
   } catch (e) {
     if (!state.latest.current('view', ticket) || state.view !== view) return;
-    if (handle(e, fileId)) return;
+    if (handle(e, fileId)) {
+      if (opts?.rethrow) throw e;
+      return;
+    }
     notice(e instanceof ApiError ? e.message : 'The request failed');
+    if (opts?.rethrow) throw e;
   } finally {
     if (state.view === view && state.latest.current('view', ticket)) {
       view.loading = false;
@@ -1633,6 +1655,8 @@ function writableTableFields(file: FileState, tableId: number | undefined): any[
 let triggerDepth = 0;
 
 async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallbackRecordId?: number, quiet = false): Promise<void> {
+  file.lastDialog = d.dialog ?? null;
+  file.lastExitResult = d.exitResult ?? null;
   if (d.globalVariables) file.globalVariables = { ...d.globalVariables };
   const directLayoutSwitch = !d.relatedTarget && d.navigateLayoutId !== undefined && d.navigateLayoutId !== state.view?.layoutId;
   const mutated = d.generation > file.generation || d.mode === 'remote-fms' || d.values !== undefined || d.modId !== undefined;
@@ -1704,13 +1728,14 @@ async function fireTrigger(trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnR
   }
 }
 
-async function executeButtonScript(obj: any, recordId?: number): Promise<void> {
+async function executeButtonScript(obj: any, recordId?: number, rethrow = false): Promise<api.RunButtonResult | undefined> {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   const view = state.view;
-  if (!file || !view || writeBusy) return;
+  if (!file || !view || writeBusy) return undefined;
   if (hasDraft(view)) {
     notice('Save or revert your edits before running a script button');
-    return;
+    if (rethrow) throw new ApiError(409, 'unsaved-draft', 'User has unsaved record edits in this window');
+    return undefined;
   }
   const rec = recordId !== undefined
     ? view.records.find((r) => r.recordId === recordId)
@@ -1725,10 +1750,13 @@ async function executeButtonScript(obj: any, recordId?: number): Promise<void> {
       globalVariables: file.globalVariables,
     });
     await applyScriptOutcome(file, res.data, rec?.recordId, false);
+    return res.data;
   } catch (e) {
+    if (rethrow) throw e;
     if (!handle(e, file.id)) {
       notice(e instanceof ApiError ? e.message : 'Script execution failed');
     }
+    return undefined;
   } finally {
     writeBusy = false;
     syncControls();
@@ -2040,6 +2068,7 @@ ui.signOut.addEventListener('click', async () => {
   const name = state.files.get(id)?.name ?? '';
   ui.signOut.disabled = true;
   try {
+    disconnectAgentBridge(true);
     const scope = await api.signOut(id);
     diagnosticView = undefined;
     destroyViewer();
@@ -2165,7 +2194,411 @@ function render(): void {
   clear(ui.stage);
   ui.stage.append(canvas);
   [ui.stage.scrollLeft, ui.stage.scrollTop] = scroll;
+  scheduleWindowStateSync();
 }
+
+// ---------- opt-in MCP Agent Control (live browser co-pilot bridge) ----------
+
+let agentBridge: { dbId: string; es: EventSource; windowId?: string } | null = null;
+let stateSyncTimer: number | undefined;
+
+function collectWindowState(): Record<string, unknown> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  const rec = view?.records[view.index];
+  let currentRecord: Record<string, unknown> | null = null;
+  const availableButtons: Array<Record<string, unknown>> = [];
+  if (file && view?.model) {
+    if (rec) {
+      currentRecord = {};
+      for (const o of walk(view.model.objects)) {
+        if (o.kind !== 'field' || !o.binding || rec.hidden.has(o.id)) continue;
+        const cell = rec.cells[String(o.id)];
+        const s = show(cell, o.format?.number);
+        if (!s.ok) continue;
+        const lbl = fieldLabel(file, o.binding, o.binding.occurrenceId !== view.model.occurrenceId);
+        if (!(lbl in currentRecord)) currentRecord[lbl] = s.text;
+      }
+    }
+    for (const o of walk(view.model.objects)) {
+      if (o.kind !== 'button' && o.kind !== 'popover-button') continue;
+      if (o.capability?.status !== 'supported') continue;
+      if (o.hide?.kind === 'constant' && o.hide.hidden) continue;
+      if (o.hide?.kind === 'undecoded') continue;
+      if (rec?.hidden.has(o.id)) continue;
+      const extraLabel = rec?.extras?.[String(o.id)]?.buttonLabel;
+      const label = String(extraLabel ?? o.text ?? o.name ?? o.action?.scriptName ?? '').trim();
+      const actionKind = o.kind === 'popover-button'
+        ? 'popover'
+        : o.action?.step === 'Perform Script' && o.action.scriptId !== undefined
+          ? 'script'
+          : o.action?.navigation?.kind === 'layout'
+            ? 'layout'
+            : o.action?.navigation?.kind === 'related'
+              ? 'related'
+              : 'none';
+      availableButtons.push({
+        objectId: o.id,
+        label,
+        ...(o.name ? { name: o.name } : {}),
+        actionKind,
+        ...(o.action?.scriptName ? { scriptName: o.action.scriptName } : {}),
+        ...(o.action?.navigation?.kind === 'layout' ? { targetLayoutId: o.action.navigation.layoutId } : {}),
+      });
+    }
+  }
+  const absIdx = view && view.records.length ? view.offset + view.index + 1 : 0;
+  return {
+    workspace: workMode,
+    ...(view ? {
+      layoutId: view.layoutId,
+      layoutName: view.model?.name ?? file?.layouts.find((l) => l.id === view.layoutId)?.name,
+      viewAs: view.viewAs ?? view.model?.view ?? 'form',
+      ...(view.viewId ? { viewId: view.viewId } : {}),
+      foundCount: view.foundCount,
+      ...(view.totalCount !== undefined ? { totalCount: view.totalCount } : {}),
+      currentIndex: absIdx,
+      currentRecordId: rec?.recordId ?? null,
+    } : {}),
+    currentRecord,
+    availableButtons,
+    ...(file ? { globalVariables: { ...file.globalVariables } } : {}),
+    lastDialog: file?.lastDialog ?? null,
+    lastExitResult: file?.lastExitResult ?? null,
+  };
+}
+
+let refreshBusy = false;
+
+/** Clear cached layout/theme/catalog state on both server and browser and re-render in place without signing out. */
+async function refreshActiveFile(opts?: { quiet?: boolean }): Promise<void> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!file || refreshBusy) return;
+  if (hasDraft(state.view)) {
+    notice('Save or revert your edits before refreshing layout');
+    return;
+  }
+  refreshBusy = true;
+  ui.refreshBtn.disabled = true;
+  const keepLayoutId = state.view?.layoutId;
+  const keepViewAs = state.view?.viewAs;
+  const keepMode = workMode;
+  try {
+    const r = await api.refreshDatabase(file.id);
+    if (state.fileId !== file.id) return;
+    await addFile({ id: file.id, name: file.name, generation: r.data.generation }, { clearThemes: true, preserveSessionState: true });
+    const fresh = state.files.get(file.id);
+    if (!fresh || state.fileId !== file.id) return;
+    clear(ui.layout);
+    for (const l of fresh.layouts) ui.layout.append(h('option', { value: String(l.id), text: l.name }));
+    const target = fresh.layouts.find((l) => l.id === keepLayoutId) ?? fresh.layouts[0];
+    if (target) ui.layout.value = String(target.id);
+    if (keepMode === 'layouts') {
+      if (target) {
+        await openLayout(target.id, { ...(keepViewAs ? { initialViewAs: keepViewAs } : {}), skipTriggers: true });
+      } else {
+        state.view = undefined;
+        clear(ui.stage);
+      }
+    } else {
+      // Clear stale layout model & discarded viewId so returning to Layouts opens a fresh view on the updated model.
+      state.view = undefined;
+      setWorkMode(keepMode);
+    }
+    if (!opts?.quiet) notice('Layout & schema reloaded');
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Refresh failed');
+  } finally {
+    refreshBusy = false;
+    ui.refreshBtn.disabled = false;
+  }
+}
+
+ui.refreshBtn.addEventListener('click', () => void refreshActiveFile({ quiet: false }));
+
+function scheduleWindowStateSync(): void {
+  const b = agentBridge;
+  if (!b?.windowId || b.dbId !== state.fileId) return;
+  clearTimeout(stateSyncTimer);
+  stateSyncTimer = window.setTimeout(() => {
+    const cur = agentBridge;
+    if (!cur?.windowId || cur.dbId !== state.fileId) return;
+    void api.syncWindowState(cur.dbId, cur.windowId, collectWindowState()).catch(() => {});
+  }, 120);
+}
+
+function disconnectAgentBridge(silent = false): void {
+  clearTimeout(stateSyncTimer);
+  if (agentBridge) {
+    try { agentBridge.es.close(); } catch { /* ignore */ }
+    agentBridge = null;
+  }
+  ui.agentCtlBtn.textContent = 'Agent';
+  ui.agentCtlBtn.setAttribute('aria-pressed', 'false');
+  ui.agentCtlBtn.classList.remove('active');
+  delete ui.agentCtlBtn.dataset.windowId;
+  if (!silent) notice('Agent control disabled');
+}
+
+async function executeAgentCommand(action: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!file) throw new ApiError(404, 'not-found', 'No file is open in this window');
+  if (action === 'get_state') return {};
+  if (hasDraft(state.view)) {
+    throw new ApiError(409, 'unsaved-draft', 'User has unsaved record edits in this window');
+  }
+  if (action === 'open_workspace') {
+    const ws = params.workspace as WorkMode;
+    if (ws !== 'layouts' && ws !== 'scripts' && ws !== 'graph') throw new ApiError(400, 'invalid-request', 'Invalid workspace');
+    if (ws === 'scripts' && !file.inspect) throw new ApiError(403, 'forbidden', 'Scripts workspace is not available for this account');
+    setWorkMode(ws, {
+      ...(typeof params.scriptId === 'number' ? { scriptId: params.scriptId } : {}),
+      ...(typeof params.occurrenceId === 'number' ? { occurrenceId: params.occurrenceId } : {}),
+      ...(typeof params.dbTab === 'string' ? { dbTab: params.dbTab as DatabaseSubTab } : {}),
+    });
+    return { workspace: ws };
+  }
+  if (action === 'open_layout') {
+    const layoutId = Number(params.layoutId);
+    if (!Number.isInteger(layoutId) || layoutId <= 0) throw new ApiError(400, 'invalid-request', 'layoutId is required');
+    if (workMode !== 'layouts') {
+      destroyViewer();
+      activeDbHandle = null;
+      workMode = 'layouts';
+      syncModeTabs();
+    }
+    ui.layout.value = String(layoutId);
+    await openLayout(layoutId, {
+      ...(params.viewAs === 'form' || params.viewAs === 'list' || params.viewAs === 'table' ? { initialViewAs: params.viewAs } : {}),
+    });
+    return { layoutId };
+  }
+  const view = state.view;
+  if (!view || !view.viewId) throw new ApiError(400, 'invalid-request', 'No layout view is active');
+  if (workMode !== 'layouts') {
+    destroyViewer();
+    activeDbHandle = null;
+    workMode = 'layouts';
+    syncModeTabs();
+    render();
+  }
+  if (action === 'set_view_as') {
+    const va = params.viewAs;
+    if (va !== 'form' && va !== 'list' && va !== 'table') throw new ApiError(400, 'invalid-request', 'Invalid viewAs');
+    if (Array.isArray(view.model?.viewsAllowed) && view.model.viewsAllowed.length && !view.model.viewsAllowed.includes(va)) {
+      throw new ApiError(400, 'invalid-request', `Layout does not allow ${va} view`);
+    }
+    view.viewAs = va;
+    render();
+    return { viewAs: va };
+  }
+  if (action === 'find') {
+    const sort = Array.isArray(params.sort) ? (params.sort as SortKey[]) : view.sort;
+    if (params.showAll === true) {
+      await runView(view, null, sort, { showAll: true, rethrow: true });
+    } else if (params.omitCurrentRecord === true) {
+      const rec = view.records[view.index];
+      if (!rec) throw new ApiError(400, 'invalid-request', 'No current record to omit');
+      await runViewChange(view, { omitRecordId: rec.recordId }, { markRestricted: true, rethrow: true });
+    } else if (params.showOmitted === true) {
+      await runViewChange(view, { showOmitted: true }, { markRestricted: true, rethrow: true });
+    } else if (params.multiFind !== undefined) {
+      await runViewChange(view, { multiFind: params.multiFind as MultiFindSpec }, { markRestricted: true, rethrow: true });
+    } else if ('quickFind' in params) {
+      await runView(view, 'find' in params ? (params.find as FindRequest | null) : view.find, sort, { quickFind: params.quickFind as string | null, rethrow: true });
+    } else if ('find' in params) {
+      await runView(view, params.find as FindRequest | null, sort, { rethrow: true });
+    } else if ('sort' in params) {
+      await runView(view, view.find, sort, { sortOnly: true, rethrow: true });
+    } else {
+      throw new ApiError(400, 'invalid-request', 'No find or sort operation provided');
+    }
+    if (view.unavailable) throw new ApiError(501, 'unsupported', view.unavailable);
+    return { foundCount: view.foundCount };
+  }
+  if (action === 'go_to_record') {
+    if (typeof params.recordId === 'number') {
+      const targetId = params.recordId;
+      const localIdx = view.records.findIndex((r) => r.recordId === targetId);
+      if (localIdx >= 0) {
+        select(localIdx);
+      } else {
+        const page = await api.updateView(file.id, view.viewId, { currentRecordId: targetId });
+        view.revision = page.revision;
+        view.offset = page.offset ?? 0;
+        view.records = page.records;
+        view.next = page.next;
+        view.foundCount = page.foundCount ?? page.records.length;
+        view.totalCount = page.totalCount;
+        view.grandSummaries = page.grandSummaries;
+        const idx = page.records.findIndex((r) => r.recordId === targetId);
+        view.index = idx >= 0 ? idx : 0;
+        view.portals.clear();
+        view.charts.clear();
+        render();
+      }
+      return { recordId: view.records[view.index]?.recordId ?? null };
+    }
+    const target = params.target;
+    if (target === 'first') {
+      if (view.offset > 0) await jumpToRecord(1, true);
+      else select(0);
+    } else if (target === 'last') {
+      await jumpToRecord('last', true);
+    } else if (target === 'prev') {
+      if (view.index > 0) select(view.index - 1);
+      else if (view.offset > 0) await jumpToRecord(view.offset, true);
+    } else if (target === 'next') {
+      if (view.index + 1 < view.records.length) select(view.index + 1);
+      else if (view.next && (await loadMore()) && state.view === view) select(view.index + 1);
+    } else if (typeof target === 'number' && Number.isInteger(target) && target >= 1) {
+      const localIdx = target - 1 - view.offset;
+      if (localIdx >= 0 && localIdx < view.records.length) select(localIdx);
+      else await jumpToRecord(target, true);
+    } else {
+      throw new ApiError(400, 'invalid-request', 'Invalid record target');
+    }
+    return { recordId: view.records[view.index]?.recordId ?? null };
+  }
+  if (action === 'set_global') {
+    const tableId = Number(params.tableId);
+    const fieldId = Number(params.fieldId);
+    const val = params.value === null || params.value === undefined ? '' : String(params.value);
+    const rep = typeof params.repetition === 'number' ? params.repetition : 1;
+    await saveSessionGlobal(file, tableId, fieldId, val, rep, true);
+    return { tableId, fieldId, repetition: rep };
+  }
+  if (action === 'click_button') {
+    const rec = view.records[view.index];
+    const candidates: Array<{ obj: any; label: string }> = [];
+    for (const o of walk(view.model.objects)) {
+      if (o.kind !== 'button' && o.kind !== 'popover-button') continue;
+      if (o.capability?.status !== 'supported') continue;
+      if (o.hide?.kind === 'constant' && o.hide.hidden) continue;
+      if (o.hide?.kind === 'undecoded') continue;
+      if (rec?.hidden.has(o.id)) continue;
+      const extraLabel = rec?.extras?.[String(o.id)]?.buttonLabel;
+      const label = String(extraLabel ?? o.text ?? o.name ?? o.action?.scriptName ?? '').trim();
+      if (typeof params.objectId === 'number') {
+        if (o.id === params.objectId) candidates.push({ obj: o, label });
+      } else if (typeof params.name === 'string' && params.name.trim()) {
+        if (String(o.name ?? '').toLowerCase() === params.name.trim().toLowerCase()) candidates.push({ obj: o, label });
+      } else if (typeof params.label === 'string' && params.label.trim()) {
+        if (label.toLowerCase() === params.label.trim().toLowerCase()) candidates.push({ obj: o, label });
+      }
+    }
+    if (!candidates.length) throw new ApiError(404, 'not-found', 'Matching button not found on active layout');
+    if (candidates.length > 1) {
+      throw new ApiError(400, 'ambiguous', `Ambiguous button match; specify objectId from: ${candidates.map((c) => `${c.obj.id} (${c.label})`).join(', ')}`);
+    }
+    const chosen = candidates[0].obj;
+    if (chosen.kind === 'popover-button') {
+      const btnEl = ui.stage.querySelector(`.fm-popover-button[data-object-id="${chosen.id}"]`) as HTMLButtonElement | null;
+      btnEl?.click();
+      return { clicked: true, objectId: chosen.id, action: 'popover' };
+    }
+    if (chosen.action?.step === 'Perform Script' && chosen.action.scriptId !== undefined) {
+      const res = await executeButtonScript(chosen, rec?.recordId, true);
+      return {
+        clicked: true,
+        objectId: chosen.id,
+        action: 'script',
+        ...(res ? { scriptResult: { mode: res.mode, scriptId: res.scriptId, scriptName: res.scriptName, ...(res.dialog ? { dialog: res.dialog } : {}), ...(res.exitResult !== undefined ? { exitResult: res.exitResult } : {}) } } : {}),
+      };
+    }
+    const nav = chosen.action?.navigation;
+    if (nav?.kind === 'layout') {
+      ui.layout.value = String(nav.layoutId);
+      await openLayout(nav.layoutId);
+      return { clicked: true, objectId: chosen.id, action: 'layout', targetLayoutId: nav.layoutId };
+    }
+    if (nav?.kind === 'related') {
+      await openRelatedTarget(nav.occurrenceId, nav.layoutId, rec?.recordId, true);
+      return { clicked: true, objectId: chosen.id, action: 'related' };
+    }
+    return { clicked: true, objectId: chosen.id, action: 'none' };
+  }
+  throw new ApiError(400, 'invalid-request', `Unsupported action: ${action}`);
+}
+
+function connectAgentBridge(): void {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!file) return;
+  disconnectAgentBridge(true);
+  const dbId = file.id;
+  const es = new EventSource(api.eventsUrl(dbId), { withCredentials: true });
+  const entry: { dbId: string; es: EventSource; windowId?: string } = { dbId, es };
+  agentBridge = entry;
+  ui.agentCtlBtn.textContent = 'Agent…';
+
+  es.addEventListener('ready', (ev) => {
+    if (agentBridge !== entry) return;
+    try {
+      const d = JSON.parse((ev as MessageEvent).data);
+      entry.windowId = String(d.windowId ?? '');
+      ui.agentCtlBtn.textContent = `Agent · ${entry.windowId}`;
+      ui.agentCtlBtn.dataset.windowId = entry.windowId;
+      ui.agentCtlBtn.setAttribute('aria-pressed', 'true');
+      ui.agentCtlBtn.classList.add('active');
+      notice(`Agent control active (${entry.windowId})`);
+      scheduleWindowStateSync();
+    } catch {
+      disconnectAgentBridge();
+    }
+  });
+
+  es.addEventListener('detach', () => {
+    if (agentBridge !== entry) return;
+    disconnectAgentBridge(true);
+    notice('Agent control detached');
+  });
+
+  es.addEventListener('design_changed', () => {
+    if (agentBridge !== entry || entry.dbId !== state.fileId) return;
+    if (hasDraft(state.view)) {
+      notice('Layout updated on server — save or revert edits, then click ↻ to reload');
+      return;
+    }
+    void refreshActiveFile({ quiet: true });
+  });
+
+  es.addEventListener('command', (ev) => {
+    if (agentBridge !== entry || !entry.windowId) return;
+    let payload: { cmdId?: string; action?: string; params?: Record<string, unknown> };
+    try {
+      payload = JSON.parse((ev as MessageEvent).data);
+    } catch {
+      return;
+    }
+    const cmdId = payload.cmdId;
+    const action = payload.action;
+    if (!cmdId || !action) return;
+    void (async () => {
+      try {
+        const result = await executeAgentCommand(action, payload.params ?? {});
+        if (agentBridge !== entry || !entry.windowId) return;
+        await api.ackWindowCommand(entry.dbId, entry.windowId, { cmdId, ok: true, result, state: collectWindowState() });
+      } catch (err) {
+        if (agentBridge !== entry || !entry.windowId) return;
+        const code = err instanceof ApiError ? err.code : 'command-failed';
+        const message = err instanceof Error ? err.message : 'Command failed';
+        await api.ackWindowCommand(entry.dbId, entry.windowId, { cmdId, ok: false, state: collectWindowState(), error: { code, message } }).catch(() => {});
+      }
+    })();
+  });
+
+  es.addEventListener('error', () => {
+    if (agentBridge !== entry) return;
+    if (es.readyState === EventSource.CLOSED) {
+      disconnectAgentBridge(true);
+    }
+  });
+}
+
+ui.agentCtlBtn.addEventListener('click', () => {
+  if (agentBridge) disconnectAgentBridge(false);
+  else connectAgentBridge();
+});
 
 // ---------- boot ----------
 

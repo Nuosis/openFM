@@ -5,7 +5,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { authenticate, type Credentials, type Principal } from '../auth/accounts.ts';
 import { authorize } from '../auth/authorize.ts';
+import { extendedPrivilege } from '../auth/policy.ts';
 import { designAdmission, presentationAccess } from '../auth/presentation-policy.ts';
+import { reconcilePrincipalAfterSecurityChange } from '../auth/read-access.ts';
 import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
 import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
 import { buildDatabaseFieldsData, buildDatabaseTablesData } from '../read/database-schema.ts';
@@ -28,6 +30,7 @@ import { executeDesignWrite } from './design-write.ts';
 import { executeLayoutButtonScript, executeTriggerScript } from '../native/script-run.ts';
 import { executeClientWrite, executeContainerWrite, executeDuplicateRecord } from './write.ts';
 import { parseGlobalInput, sessionGlobals } from '../read/session-globals.ts';
+import { uiBridgeOf, type UiNavigationBridge } from '../agent/ui-bridge.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 
 export const CLIENT_ROOT = '/api/client/v1';
@@ -58,6 +61,7 @@ export class FailureLimiter {
 export interface Shared {
   host: Host;
   fmsWire?: FmsWireSource;
+  uiBridge?: UiNavigationBridge;
   config: ServerConfig;
   logs: Logs;
   sessions: SessionStore;
@@ -121,7 +125,67 @@ export function credentialsFrom(body: Record<string, unknown>): { database: stri
  * Shared client-channel sign-in (browser session and agent token): limits checked before verifier work, audited,
  * uniform failure. Returns the principal and the snapshot generation it is pinned to.
  */
-export function clientSignIn(s: Shared, req: IncomingMessage, database: string, creds: Credentials, ctx: Ctx, via: 'browser' | 'agent'): Binding {
+export function hashNodeDeterministic(h: ReturnType<typeof createHash>, node: { kv?: Map<number, Buffer>; segments?: Map<number, Buffer>; kvLong?: Map<string, Buffer>; children?: Map<number, any> } | undefined): void {
+  if (!node) { h.update(Buffer.from([0xff])); return; }
+  for (const k of [...(node.kv?.keys() ?? [])].sort((a, b) => a - b)) {
+    h.update(`kv:${k}:`);
+    h.update(node.kv!.get(k)!);
+    h.update('\0');
+  }
+  for (const k of [...(node.segments?.keys() ?? [])].sort((a, b) => a - b)) {
+    h.update(`seg:${k}:`);
+    h.update(node.segments!.get(k)!);
+    h.update('\0');
+  }
+  for (const k of [...(node.kvLong?.keys() ?? [])].sort()) {
+    h.update(`kvl:${k}:`);
+    h.update(node.kvLong!.get(k)!);
+    h.update('\0');
+  }
+  for (const k of [...(node.children?.keys() ?? [])].sort((a, b) => a - b)) {
+    h.update(`ch:${k}:{`);
+    hashNodeDeterministic(h, node.children!.get(k));
+    h.update('}');
+  }
+}
+
+/**
+ * Deterministic SHA-256 baseline of an authenticated principal's account credentials, privilege set definition,
+ * and extended privilege grants. Any change to password/auth-type/status/privilege-set/permissions changes this
+ * digest and causes POST /refresh to revoke the binding (410) instead of silently upgrading/changing privileges.
+ */
+function principalSecurityDigest(snap: ReadSnapshot, accountId: number, privilegeSetId: number): string | undefined {
+  const sec = snap.security();
+  const acct = sec.accounts?.child(accountId);
+  const pset = sec.privilegeSets?.child(privilegeSetId);
+  if (!acct || !pset) return undefined;
+  const h = createHash('sha256');
+  h.update('acct:');
+  h.update(acct.kv.get(2) ?? Buffer.alloc(0));
+  h.update('\0');
+  h.update(acct.kv.get(6) ?? Buffer.alloc(0));
+  h.update('\0');
+  h.update(acct.kv.get(10) ?? Buffer.alloc(0));
+  h.update('\0');
+  h.update(acct.kv.get(11) ?? Buffer.alloc(0));
+  h.update('\0pset:');
+  hashNodeDeterministic(h, pset);
+  h.update('\0ext:');
+  for (const kw of ['fmapp', 'fmwebdirect', 'fmodata', 'fmrest']) {
+    h.update(`${kw}=${extendedPrivilege(sec.extendedPrivileges, kw, privilegeSetId).granted ? '1' : '0'};`);
+  }
+  return h.digest('hex');
+}
+
+function samePrincipalBaseline(prev: Principal, next: Principal): boolean {
+  return prev.accountId === next.accountId
+    && prev.privilegeSetId === next.privilegeSetId
+    && prev.devOverride === next.devOverride
+    && JSON.stringify(prev.profile) === JSON.stringify(next.profile)
+    && JSON.stringify(prev.layouts ?? null) === JSON.stringify(next.layouts ?? null);
+}
+
+function clientSignIn(s: Shared, req: IncomingMessage, database: string, creds: Credentials, ctx: Ctx, via: 'browser' | 'agent'): Binding {
   const remote = req.socket.remoteAddress ?? 'unknown';
   const cfg = s.host.config(database);
   const dbId = s.logs.id('db', database.toLowerCase());
@@ -163,7 +227,16 @@ export function clientSignIn(s: Shared, req: IncomingMessage, database: string, 
     }
     ctx.account = s.logs.id('account', cfg.name.toLowerCase(), r.principal.accountId);
     s.logs.audit({ requestId: ctx.requestId, db: dbId, account: ctx.account, stage: 'authenticate', decision: 'allow', reason: `${r.principal.profile.kind}+${r.principal.layouts?.raw ?? '?'} [client/${via}]`, generation: ctx.generation, devOverride: r.principal.devOverride || undefined });
-    return { dbId, database: cfg.name, principal: r.principal, generation: lease.snapshot.generation.seq, createdAt: Date.now(), scope: newScope() };
+    const credDigest = principalSecurityDigest(lease.snapshot, r.principal.accountId, r.principal.privilegeSetId);
+    return {
+      dbId,
+      database: cfg.name,
+      principal: r.principal,
+      generation: lease.snapshot.generation.seq,
+      createdAt: Date.now(),
+      scope: newScope(),
+      ...(credDigest ? { accountCredentialDigest: credDigest } : {}),
+    };
   } finally {
     lease.release();
   }
@@ -271,6 +344,10 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/views\/[^/]+\/value-lists\/[^/]+$/, 'databases/{dbId}/views/{viewId}/value-lists/{id}'],
   [/^databases\/[^/]+\/views\/[^/]+\/export$/, 'databases/{dbId}/views/{viewId}/export'],
   [/^databases\/[^/]+\/views\/[^/]+\/charts\/[^/]+$/, 'databases/{dbId}/views/{viewId}/charts/{id}'],
+  [/^databases\/[^/]+\/events$/, 'databases/{dbId}/events'],
+  [/^databases\/[^/]+\/refresh$/, 'databases/{dbId}/refresh'],
+  [/^databases\/[^/]+\/windows\/[^/]+\/ack$/, 'databases/{dbId}/windows/{id}/ack'],
+  [/^databases\/[^/]+\/windows\/[^/]+\/state$/, 'databases/{dbId}/windows/{id}/state'],
 ];
 function template(segs: string[]): string {
   const path = segs.join('/');
@@ -350,13 +427,14 @@ export class ClientRouter {
         }
       });
       ctx.route = template(segs);
-      await this.route(req, url, segs, ctx, send);
+      await this.route(req, res, url, segs, ctx, send);
+      if (res.headersSent && status === 500) status = res.statusCode || 200;
     } catch (e) {
       const fmsErr = e instanceof FmsWireError ? mapFmsWireError(e) : undefined;
       const err = fmsErr ?? asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : new ClientError(500, 'internal', 'internal error'));
       errorCode = err.code;
       if (err.status === 500) this.s.logs.event('request.fault', { requestId: ctx.requestId, error: e instanceof Error ? e.name : 'unknown' });
-      send(err.status, errorEnvelope(ctx.requestId, err.code, err.message), err.headers);
+      if (!res.headersSent) send(err.status, errorEnvelope(ctx.requestId, err.code, err.message), err.headers);
     } finally {
       this.s.logs.access({ requestId: ctx.requestId, method: String(req.method).slice(0, 10), route: ctx.route, options: [], status, ms: Math.round(performance.now() - started), bytes, remote: req.socket.remoteAddress, db: ctx.db, account: ctx.account, generation: ctx.generation, error: errorCode });
     }
@@ -367,7 +445,7 @@ export class ClientRouter {
     if (req.headers.origin !== this.s.origin) throw denied('Cross-origin or missing Origin on a state-changing request');
   }
 
-  private async route(req: IncomingMessage, url: URL, segs: string[], ctx: Ctx, send: (code: number, body: unknown, headers?: Record<string, string>) => void): Promise<void> {
+  private async route(req: IncomingMessage, res: ServerResponse, url: URL, segs: string[], ctx: Ctx, send: (code: number, body: unknown, headers?: Record<string, string>) => void): Promise<void> {
     const method = req.method ?? 'GET';
     const isLogout = segs[0] === 'session' && segs.length === 1 && method === 'DELETE';
     const params = [...url.searchParams.keys()];
@@ -726,6 +804,93 @@ export class ClientRouter {
       sessionGlobals.clearScope(binding.scope);
       this.s.sessions.unbind(token, 'browser', dbId);
     };
+
+    // Safe layout/catalog cache refresh helper (reconciles security before advancing generation; drops binding on any security change).
+    const refreshBinding = async (): Promise<{ generation: number; refreshed: true }> => {
+      ctx.db = binding.dbId;
+      ctx.account = this.s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
+      if (isRemoteBinding(binding)) {
+        if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+        const handle = this.s.fmsWire.getBindingHandle(binding);
+        if (!handle) { drop(); throw stale('The remote FileMaker Server session is no longer active; sign in again'); }
+        const beforeSnap = handle.snapshot;
+        const releaseBefore = beforeSnap.lease();
+        let fresh: ReadSnapshot;
+        try {
+          const beforeDigest = principalSecurityDigest(beforeSnap, binding.principal.accountId, binding.principal.privilegeSetId);
+          fresh = await this.s.fmsWire.refreshBindingSnapshot(binding);
+          const reconciled = reconcilePrincipalAfterSecurityChange(beforeSnap, fresh, binding.principal, { remote: true });
+          const afterDigest = reconciled.ok
+            ? principalSecurityDigest(fresh, reconciled.principal.accountId, reconciled.principal.privilegeSetId)
+            : undefined;
+          if (
+            !reconciled.ok
+            || !samePrincipalBaseline(binding.principal, reconciled.principal)
+            || (beforeDigest !== undefined && beforeDigest !== afterDigest)
+          ) {
+            drop();
+            throw stale('Account or security settings changed; sign in again');
+          }
+          binding.principal = reconciled.principal;
+          binding.generation = fresh.generation.seq;
+          this.s.ops.discardScope(binding.scope);
+          ctx.generation = binding.generation;
+          return { generation: binding.generation, refreshed: true };
+        } finally {
+          releaseBefore();
+        }
+      }
+      let latestLease: ReturnType<Host['acquire']>;
+      try {
+        latestLease = this.s.host.acquire(binding.database);
+      } catch (e) {
+        drop();
+        if (e instanceof NativeError) throw stale(`The file is unavailable (${e.code}); sign in again when it is back`);
+        throw e;
+      }
+      try {
+        const reconciled = reconcilePrincipalAfterSecurityChange(latestLease.snapshot, latestLease.snapshot, binding.principal, { remote: false });
+        const curDigest = reconciled.ok
+          ? principalSecurityDigest(latestLease.snapshot, reconciled.principal.accountId, reconciled.principal.privilegeSetId)
+          : undefined;
+        if (
+          !reconciled.ok
+          || !samePrincipalBaseline(binding.principal, reconciled.principal)
+          || !binding.accountCredentialDigest
+          || curDigest !== binding.accountCredentialDigest
+        ) {
+          drop();
+          throw stale('Account or security settings changed; sign in again');
+        }
+        const oldScope = binding.scope;
+        binding.principal = reconciled.principal;
+        binding.generation = latestLease.snapshot.generation.seq;
+        binding.scope = newScope();
+        this.s.ops.discardScope(oldScope);
+        sessionGlobals.migrateScope(oldScope, binding.scope);
+        uiBridgeOf(this.s).migrateScope(oldScope, binding.scope);
+        ctx.generation = binding.generation;
+        return { generation: binding.generation, refreshed: true };
+      } finally {
+        latestLease.release();
+      }
+    };
+
+    if (segs[2] === 'refresh' && segs.length === 3 && method === 'POST') {
+      this.checkOrigin(req);
+      if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
+      readAuthorized(this.s, binding.principal, ctx);
+      const r = await refreshBinding();
+      return send(200, envelope(ctx.requestId, r, { generation: r.generation }));
+    }
+
+    // On remote FMS bindings whose sibling session committed a non-security layout/design change,
+    // transparently clear the cached FmsWireSnapshot before serving layout/theme/catalog metadata.
+    const refreshableMeta = segs[2] === 'layouts' || segs[2] === 'themes' || segs[2] === 'catalog' || segs[2] === 'graph' || segs[2] === 'scripts-workspace' || segs[2] === 'database';
+    if (method === 'GET' && refreshableMeta && isRemoteBinding(binding) && this.s.fmsWire?.isBindingDesignDirty(binding)) {
+      await refreshBinding();
+    }
+
     const lease = useBinding(this.s, binding, ctx, drop);
     let leaseReleased = false;
     const releaseLease = () => {
@@ -1004,6 +1169,20 @@ export class ClientRouter {
       }
       readAuthorized(this.s, binding.principal, ctx);
 
+      if (resource === 'events' && segs.length === 3 && method === 'GET') {
+        this.s.ops.access(rc);
+        releaseLease();
+        uiBridgeOf(this.s).registerBrowserWindow(binding, req, res);
+        return;
+      }
+      if (resource === 'windows' && segs.length === 5 && method === 'POST') {
+        this.s.ops.access(rc);
+        if (!id || id.length > 80) throw invalid('windowId is required');
+        const body = await readJson(req, this.s.config.client.maxBodyBytes * 8);
+        if (sub === 'ack') return out(uiBridgeOf(this.s).ackCommand(binding.scope, id, body));
+        if (sub === 'state') return out(uiBridgeOf(this.s).updateBrowserState(binding.scope, id, body));
+        throw notFound();
+      }
       if (resource === 'catalog' && segs.length === 3 && method === 'GET') return out(await this.s.ops.catalog(rc));
       if (resource === 'capabilities' && segs.length === 3 && method === 'GET') return out(this.s.ops.capabilities(rc));
       if (resource === 'layouts' && segs.length === 3 && method === 'GET') return out(await this.s.ops.layouts(rc));

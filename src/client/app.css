@@ -414,3 +414,7 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .fm-has-pressed[data-fm-pressed~="border"]:active { border-color: var(--fm-pressed-border) !important; }
 .fm-has-pressed[data-fm-pressed~="shadow"]:active { box-shadow: var(--fm-pressed-shadow) !important; }
 .fm-has-pressed[data-fm-pressed~="icon"]:active .fm-icon { background-color: var(--fm-pressed-icon-color) !important; }
+
+/* Opt-in MCP Agent Control button */
+#agent-ctl-btn.active { border-color: #16a34a; color: #16a34a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+:root[data-shell-theme="dark"] #agent-ctl-btn.active { border-color: #4ade80; color: #4ade80; }

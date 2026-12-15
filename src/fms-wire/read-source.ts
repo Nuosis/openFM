@@ -35,6 +35,8 @@ interface RemoteFileBinding {
   secret: string;
   client: FmsWireClient;
   snapshot: FmsWireSnapshot;
+  /** Set when another session committed a non-security design write to the same (hostLabel, fileName). */
+  designDirty?: boolean;
 }
 
 const DISCOVERY_IDLE_MS = 5 * 60_000;
@@ -417,8 +419,27 @@ export class FmsWireSource {
     const fresh = await FmsWireSnapshot.create(entry.fileName, entry.client, this.config.limits, nextSeq);
     const prev = entry.snapshot;
     entry.snapshot = fresh;
+    entry.designDirty = false;
     prev.retire();
     return fresh;
+  }
+
+  /** Mark all other live remote bindings on the same (hostLabel, fileName) as needing a layout/catalog cache refresh. */
+  markSiblingDesignDirty(committingBinding: Binding): void {
+    const src = this.bindings.get(committingBinding.scope);
+    if (!src) return;
+    const targetFile = src.fileName.toLowerCase();
+    for (const [scope, other] of this.bindings) {
+      if (scope === committingBinding.scope) continue;
+      if (other.hostLabel === src.hostLabel && other.fileName.toLowerCase() === targetFile) {
+        other.designDirty = true;
+      }
+    }
+  }
+
+  /** True when another session committed a non-security design change to this remote binding's file. */
+  isBindingDesignDirty(binding: Binding): boolean {
+    return this.bindings.get(binding.scope)?.designDirty === true;
   }
 
   /** Look up a previously committed remote design-write receipt for idempotent replay. */

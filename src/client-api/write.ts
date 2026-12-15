@@ -31,6 +31,7 @@ import { ClientError, denied, invalid, notFound, readOnly, stale, unsupported } 
 import type { Shared } from './router.ts';
 import { isRemoteBinding } from './source.ts';
 import { sessionGlobals } from '../read/session-globals.ts';
+import { uiBridgeOf } from '../agent/ui-bridge.ts';
 
 export interface ClientWriteContext {
   requestId: string;
@@ -264,6 +265,7 @@ function advanceBindingAfterCommit(
     binding.principal = updatedPrincipal;
     binding.scope = newScope();
     sessionGlobals.migrateScope(oldScope, binding.scope);
+    uiBridgeOf(s).migrateScope(oldScope, binding.scope);
     s.ops.discardScope(oldScope);
 
     const table = nextSnap.catalog().tables.find((t) => t.id === tableId);
@@ -1044,6 +1046,7 @@ export async function executeContainerWrite(
     binding.principal = { ...binding.principal, generation: res.generation };
     binding.scope = newScope();
     sessionGlobals.migrateScope(oldScope, binding.scope);
+    uiBridgeOf(s).migrateScope(oldScope, binding.scope);
     s.ops.discardScope(oldScope);
   }
   return {

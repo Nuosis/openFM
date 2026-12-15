@@ -1187,6 +1187,133 @@ export const REMOTE_RUNTIME_TOOL_DEFS: ToolDef[] = [
 ];
 export const REMOTE_RUNTIME_NAMES = new Set(REMOTE_RUNTIME_TOOL_DEFS.map((t) => t.name));
 
+const winIdProp = { type: 'string', maxLength: 80, description: 'Optional attached browser windowId from ui_list_windows (omit or pass "headless" for server-side headless navigation).' };
+
+export const UI_NAV_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'ui_list_windows',
+    description: 'List opt-in live browser windows attached for the same account and database, plus this agent’s headless navigation window (if open).',
+    inputSchema: obj({}, []),
+    annotations: READ,
+  },
+  {
+    name: 'ui_get_state',
+    description: 'Get the current UI navigation state (workspace, layout, view mode, found set count, current record summary, visible clickable buttons, global variables, last dialog) of a headless or attached live browser window.',
+    inputSchema: obj({ windowId: winIdProp }, []),
+    annotations: READ,
+  },
+  {
+    name: 'ui_open_layout',
+    description: 'Navigate a headless session or attached live browser window to a FileMaker layout by layoutId or layoutName, optionally setting viewAs (form/list/table).',
+    inputSchema: obj(
+      {
+        layoutId: id,
+        layoutName: { type: 'string', maxLength: 255 },
+        viewAs: { type: 'string', enum: ['form', 'list', 'table'] },
+        windowId: winIdProp,
+      },
+      [],
+    ),
+    annotations: READ,
+  },
+  {
+    name: 'ui_find',
+    description: 'Run a structured Find, Quick Find, Multi-Request Find (with Omit / Constrain / Extend), Omit Current Record, Show Omitted Only, Show All, and/or Sort on the active layout of a headless or attached browser window.',
+    inputSchema: obj(
+      {
+        find: { type: 'object', description: 'Structured find group ({and:[...]} or {or:[...]}).' },
+        quickFind: { type: 'string', maxLength: 256 },
+        multiFind: { type: 'object', description: 'Multi-request find spec: { requests: [{ criteria: [...], omit?: boolean }], mode?: "replace"|"constrain"|"extend" }.' },
+        omitCurrentRecord: { type: 'boolean' },
+        showOmitted: { type: 'boolean' },
+        showAll: { type: 'boolean' },
+        sort: { type: 'array', items: { type: 'object' } },
+        windowId: winIdProp,
+      },
+      [],
+    ),
+    annotations: READ,
+  },
+  {
+    name: 'ui_go_to_record',
+    description: 'Move the current record cursor to first, prev, next, last, a 1-based record index (target), or a specific native recordId.',
+    inputSchema: obj(
+      {
+        target: { description: '"first", "prev", "next", "last", or a 1-based integer record index.' },
+        recordId: id,
+        windowId: winIdProp,
+      },
+      [],
+    ),
+    annotations: READ,
+  },
+  {
+    name: 'ui_click_button',
+    description: 'Click a visible supported button or button-bar segment on the active layout (by objectId, name, or visible label). Executes Perform Script, Go to Layout, or Go to Related Record and returns the updated state and any dialog/exitResult.',
+    inputSchema: obj(
+      {
+        objectId: id,
+        label: { type: 'string', maxLength: 255 },
+        name: { type: 'string', maxLength: 255 },
+        windowId: winIdProp,
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'ui_set_view_as',
+    description: 'Switch the active layout’s View As mode between form, list, and table.',
+    inputSchema: obj(
+      {
+        viewAs: { type: 'string', enum: ['form', 'list', 'table'] },
+        windowId: winIdProp,
+      },
+      ['viewAs'],
+    ),
+    annotations: READ,
+  },
+  {
+    name: 'ui_set_global',
+    description: 'Set or clear (null) a session-scoped global field (zg_*) by tableId/tableName and fieldId/fieldName, then refresh the active view.',
+    inputSchema: obj(
+      {
+        tableId: id,
+        tableName: { type: 'string', maxLength: 255 },
+        fieldId: id,
+        fieldName: { type: 'string', maxLength: 255 },
+        value: { description: 'String, number, or null to clear.' },
+        repetition: { type: 'integer', minimum: 1, maximum: 32000 },
+        windowId: winIdProp,
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'ui_open_workspace',
+    description: 'Switch an attached live browser window between Layouts, Scripts, and Database (Tables / Fields / Relationships graph) workspaces.',
+    inputSchema: obj(
+      {
+        workspace: { type: 'string', enum: ['layouts', 'scripts', 'graph'] },
+        scriptId: id,
+        occurrenceId: id,
+        dbTab: { type: 'string', enum: ['tables', 'fields', 'relationships'] },
+        windowId: { type: 'string', maxLength: 80 },
+      },
+      ['workspace', 'windowId'],
+    ),
+    annotations: READ,
+  },
+  {
+    name: 'ui_close_window',
+    description: 'Reset the headless navigation window or detach an attached browser window.',
+    inputSchema: obj({ windowId: winIdProp }, []),
+    annotations: READ,
+  },
+];
+export const UI_NAV_NAMES = new Set(UI_NAV_TOOL_DEFS.map((t) => t.name));
+
 const int = (v: unknown, what: string) => {
   if (!Number.isInteger(v) || (v as number) < 0) throw invalid(`${what} must be a native numeric id`);
   return v as number;

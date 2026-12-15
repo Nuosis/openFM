@@ -10,6 +10,7 @@ import { ADMIN_ROOT, AdminRouter } from '../admin/router.ts';
 import { loadAdminCredentialsFile } from '../admin/auth.ts';
 import { ReadOperations } from '../client-api/read-adapter.ts';
 import { sessionGlobals } from '../read/session-globals.ts';
+import { UiNavigationBridge } from '../agent/ui-bridge.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
@@ -51,9 +52,11 @@ const router = new Router(host, config, logs);
 const origin = config.listen.publicOrigin ?? `https://${config.listen.host.includes(':') ? `[${config.listen.host}]` : config.listen.host}:${config.listen.port}`;
 const ops = await ReadOperations.load(host, resolve(new URL('../..', import.meta.url).pathname));
 logs.event('client.read-service', { source: ops.source });
+const uiBridge = new UiNavigationBridge();
 const sessions = new SessionStore({ idleMs: (config.client.sessionIdleSeconds ?? config.client.sessionIdleMinutes * 60) * 1000, absoluteMs: (config.client.sessionAbsoluteSeconds ?? config.client.sessionAbsoluteMinutes * 60) * 1000, agentMs: (config.client.agentTokenSeconds ?? config.client.agentTokenMinutes * 60) * 1000, maxSessions: config.client.maxSessions }, (binding, why) => {
   ops.discardScope(binding.scope);
   sessionGlobals.clearScope(binding.scope);
+  uiBridge.disposeScope(binding.scope);
   fmsWire.disposeBinding(binding);
   logs.event('client.binding-disposed', { db: binding.dbId, reason: why });
 });
@@ -61,7 +64,7 @@ const fmsWire = new FmsWireSource(config.fmsWire, () => sessions.sweepExpired())
 const sessionSweepTimer = setInterval(() => sessions.sweepExpired(), 30_000);
 sessionSweepTimer.unref();
 const shared: Shared = {
-  host, fmsWire, config, logs, ops, origin,
+  host, fmsWire, uiBridge, config, logs, ops, origin,
   sessions,
   accountLimiter: new FailureLimiter(config.limits.failuresPerMinute),
   ipLimiter: new FailureLimiter(config.limits.failuresPerMinute * 10),
@@ -96,6 +99,7 @@ server.listen(config.listen.port, config.listen.host, () => {
 const stop = (signal: string) => {
   logs.event('server.stopping', { signal });
   clearInterval(sessionSweepTimer);
+  uiBridge.closeAll();
   fmsWire.closeAll();
   server.close(() => {
     void host.closeAndDrain().finally(() => {

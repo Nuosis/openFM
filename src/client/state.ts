@@ -58,6 +58,9 @@ export interface FileState {
   globalVariables: Record<string, string>;
   /** Whether OnFirstWindowOpen has already been triggered for this file in this tab. */
   openedOnce?: boolean;
+  /** Last script dialog and exit result scoped strictly to this file binding. */
+  lastDialog?: { title: string; message: string; buttons: string[] } | null;
+  lastExitResult?: string | null;
   themes: Map<number, any>;
 }
 
