@@ -308,6 +308,17 @@ export async function captureRemoteSubtreeLeaves(
         const v = readExistingLeafValue(existingRoot, del.fullPath);
         if (v !== undefined) leaves.push({ targetKey: encodeHbamKey(del.fullPath), value: v });
       }
+      // RCDownloadWithLock (0x5a) shares DBLockPathObj's 31-byte HBKey<31> limit: never send keys > 31B
+      // (e.g. collation-weight name-index kvlong deletes), and skip subtree downloads for pure leaf deletes
+      // that have no child subtree in the cached snapshot.
+      const hasSubtree = del.subtree === true || nodeAt(existingRoot, del.fullPath) !== undefined;
+      if (!hasSubtree) {
+        out.set(hex(del.targetKey), leaves);
+        continue;
+      }
+      if (del.targetKey.length > MAX_LOCKED_UPLOAD_KEY_BYTES) {
+        continue; // fall back to captureRollbackPlan's cached-tree walk
+      }
       const dl = await downloadCompleteSubtree(client as FmsWireClient, del.targetKey, ROLLBACK_CAPTURE_MAX_BYTES);
       if (dl.status === 2) {
         for (const { path, chunk } of opsToChunks(del.fullPath, dl.opsBuffers)) {

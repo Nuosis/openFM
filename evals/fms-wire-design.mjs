@@ -20,7 +20,8 @@ import '../src/native/design-calc.ts';
 import '../src/native/design-script.ts';
 import '../src/native/design-layout.ts';
 import { compileSafeWirePlan, encodeHbamKey, mergeOpsIntoNode, opsToChunks } from '../src/fms-wire/hbam.ts';
-import { encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP, MAX_LOCKED_UPLOAD_KEY_BYTES } from '../src/fms-wire/transactions.ts';
+import { encodeDownloadRequest, encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP, MAX_LOCKED_UPLOAD_KEY_BYTES } from '../src/fms-wire/transactions.ts';
+import { captureRemoteSubtreeLeaves } from '../src/fms-wire/design-write.ts';
 
 const REPO = resolve(new URL('..', import.meta.url).pathname);
 
@@ -127,6 +128,37 @@ function check(name, ok, detail = '') {
     'safety-locked-upload-key-31b-limit',
     longKeyLockedRejected && longKeyUnlockedPkt[0] === FM_TX_OP.RCUploadToHost,
     `locked32Rejected=${longKeyLockedRejected} unlocked41Op=0x${longKeyUnlockedPkt[0].toString(16)}`,
+  );
+
+  // Safety check 1c: RCDownloadWithLock (0x5a) MUST ALSO reject keys > 31 bytes (same DBLockPathObj HBKey<31> limit),
+  // and captureRemoteSubtreeLeaves MUST NOT call downloadSubtree on >31B or pure leaf delete targets.
+  let longDownloadRejected = false;
+  try {
+    encodeDownloadRequest({
+      header: { op: FM_TX_OP.RCDownloadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
+      targetKey: Buffer.alloc(32, 1),
+    });
+  } catch (err) {
+    longDownloadRejected = err?.code === 'protocol-malformed';
+  }
+  const longNameSeg = Buffer.alloc(32, 0x12);
+  const longFullPath = [Buffer.of(23), Buffer.of(1), Buffer.of(1), Buffer.of(1), longNameSeg];
+  const longTargetKey = encodeHbamKey(longFullPath);
+  let dlCalls = 0;
+  const mockRoot = new Node();
+  const c23 = new Node(); const c1a = new Node(); const c1b = new Node(); const c1c = new Node();
+  c1c.kvLong.push({ key: longNameSeg, data: Buffer.from([1, 99]) });
+  c1b.children.set(1, c1c); c1a.children.set(1, c1b); c23.children.set(1, c1a); mockRoot.children.set(23, c23);
+  const captured = await captureRemoteSubtreeLeaves(
+    { downloadSubtree: async () => { dlCalls++; throw new Error('must not call downloadSubtree'); } },
+    { deletes: [{ fullPath: longFullPath, targetKey: longTargetKey, subtree: false }] },
+    mockRoot,
+  );
+  const capturedLeaves = captured.get(longTargetKey.toString('hex')) ?? [];
+  check(
+    'safety-locked-download-key-31b-limit',
+    longDownloadRejected && dlCalls === 0 && capturedLeaves.length === 1 && capturedLeaves[0].value.equals(Buffer.from([1, 99])),
+    `download32Rejected=${longDownloadRejected} dlCalls=${dlCalls} capturedLeaves=${capturedLeaves.length}`,
   );
 
   // Safety check 2: compileSafeWirePlan compiles exclusively to surgical actionMode=1 leafPuts (zero S_SlotUnpack pushes)

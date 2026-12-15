@@ -203,6 +203,12 @@ export function encodeDownloadRequest(params: {
   copyId?: bigint;
   uploadBytes?: number;
 }): Buffer {
+  if (params.targetKey.length > MAX_LOCKED_UPLOAD_KEY_BYTES) {
+    throw new FmsWireError(
+      'protocol-malformed',
+      `RCDownloadWithLock (0x5a) targetKey length ${params.targetKey.length} exceeds DBLockPathObj HBKey<31> limit (${MAX_LOCKED_UPLOAD_KEY_BYTES} bytes)`,
+    );
+  }
   const w = new TxStackWriter()
     .raw(encodeTxHeader({ ...params.header, op: FM_TX_OP.RCDownloadWithLock }))
     .u32(params.uploadBytes ?? 0)
