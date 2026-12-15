@@ -339,7 +339,7 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 
 /* Layout parity objects (button bar, popover, slide control, sub-summary, web viewer, portal row selection) */
 .fm-buttonbar { display: flex; align-items: stretch; overflow: hidden; border: 1px solid #cdcdcd; border-radius: 0; background: transparent; box-sizing: border-box; }
-.fm-segment { flex: 1; min-width: 0; border: 0; border-right: 1px solid #c9cdd2; border-radius: 0; background: #fcfcfc; color: #3e5879; padding: 2px 6px; font: inherit; cursor: pointer; }
+.fm-segment { flex: 1; min-width: 0; gap: 4px; border: 0; border-right: 1px solid #c9cdd2; border-radius: 0; background: #fcfcfc; color: #3e5879; padding: 0 4px; white-space: nowrap; font: inherit; cursor: pointer; }
 .fm-segment:last-child { border-right: 0; }
 .fm-segment:hover { filter: brightness(0.96); }
 .fm-segment-active { background: #3e5879; color: #fff; font-weight: 600; }

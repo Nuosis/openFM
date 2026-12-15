@@ -316,7 +316,8 @@ export function renderDatabaseWorkspace(host: HTMLElement, opts: DatabaseViewOpt
     ensureTables().then((d) => {
       if (destroyed || token !== fieldsToken) return;
       if (selectedTableId === null || !d.tables.some((t) => t.id === selectedTableId)) {
-        selectedTableId = [...d.tables].sort((a, b) => a.customOrder - b.customOrder)[0]?.id ?? null;
+        const ordered = [...d.tables].sort((a, b) => a.customOrder - b.customOrder);
+        selectedTableId = (ordered.find((t) => t.fieldCount > 0) ?? ordered[0])?.id ?? null;
       }
       fillTableSelect(d);
       if (selectedTableId === null) {

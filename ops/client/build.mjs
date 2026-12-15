@@ -25,16 +25,35 @@ const emit = (name, body) => {
   files[name] = createHash('sha256').update(body).digest('hex');
 };
 let swSource;
+const pending = [];
 for (const name of readdirSync(src).sort()) {
   if (name === 'sw.js') swSource = readFileSync(join(src, name), 'utf8');
   else if (name.endsWith('.ts')) {
     const text = readFileSync(join(src, name), 'utf8');
     const js = stripTypeScriptTypes(text, { mode: 'strip' }).replace(/(from\s+['"]\.\/[\w-]+)\.ts(['"])/g, '$1.js$2');
-    emit(name.replace(/\.ts$/, '.js'), js);
+    pending.push([name.replace(/\.ts$/, '.js'), js, 'js']);
+  } else if (name === 'index.html') {
+    pending.push([name, readFileSync(join(src, name), 'utf8'), 'html']);
   } else if (/\.(html|css|js|svg|webmanifest)$/.test(name)) {
-    emit(name, readFileSync(join(src, name), 'utf8'));
+    pending.push([name, readFileSync(join(src, name), 'utf8'), 'text']);
   } else if (/\.png$/.test(name)) {
-    emit(name, readFileSync(join(src, name)));
+    pending.push([name, readFileSync(join(src, name)), 'bin']);
+  }
+}
+const preHash = createHash('sha256')
+  .update(pending.map(([n, b]) => `${n}:${createHash('sha256').update(b).digest('hex')}`).join('\n'))
+  .digest('hex')
+  .slice(0, 12);
+for (const [name, body, kind] of pending) {
+  if (kind === 'js') {
+    emit(name, body.replace(/(from\s+['"]\.\/[\w-]+\.js)(['"])/g, `$1?v=${preHash}$2`));
+  } else if (kind === 'html') {
+    const stamped = body
+      .replace(/(href=["'])([\w-]+\.css)(["'])/g, `$1$2?v=${preHash}$3`)
+      .replace(/(src=["'])(main\.js)(["'])/g, `$1$2?v=${preHash}$3`);
+    emit(name, stamped);
+  } else {
+    emit(name, body);
   }
 }
 const shellNames = Object.keys(files).sort();
