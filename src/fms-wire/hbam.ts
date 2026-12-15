@@ -293,13 +293,32 @@ export function compileCatalogEditsForWire(edits: readonly CatalogEdit[]): WireC
   return { deletes, uploads };
 }
 
+/** Check whether a raw segment path already exists in `existingRoot`. */
+function pathExistsInTree(root: Node, pathSegs: readonly Buffer[]): boolean {
+  let cur: Node | undefined = root;
+  for (const rawSeg of pathSegs) {
+    if (!cur) return false;
+    cur = cur.children.get(segmentOf(rawSeg));
+  }
+  return cur !== undefined;
+}
+
 /**
  * Compile an entire `CatalogEdit[]` batch into ONE single root-anchored (`targetKey = KNull`)
  * HBAM slot-pack upload stream so FileMaker Server executes every catalog mutation inside one
  * atomic `RCUploadWithLock` (`HSubTxn::Begin .. HSubTxn::Commit`).
+ *
+ * CRITICAL PROTOCOL RULE: `0x80` (`BeginH` -> `HBAMSlot::S_PutHierarchy` -> `InsertHierarchyAt`)
+ * REPLACES an existing hierarchy node with an empty node! Therefore `0x80` MUST ONLY be emitted
+ * for brand-new paths that do NOT already exist in `existingRoot`. Existing ancestor containers
+ * (`[3]`, `[3, 16]`, `[3, 16, 5]`, `[3, 17, 5]`, `[3, 251, 5]`, etc.) receive only `push` without `0x80`.
+ *
  * Fails closed if any `delete` edit is present (cannot be atomically combined with `S_SlotUnpack`).
  */
-export function compileAtomicCatalogUploadForWire(edits: readonly CatalogEdit[]): {
+export function compileAtomicCatalogUploadForWire(
+  edits: readonly CatalogEdit[],
+  existingRoot: Node,
+): {
   targetKey: Buffer;
   uploadOps: Buffer;
 } {
@@ -321,7 +340,7 @@ export function compileAtomicCatalogUploadForWire(edits: readonly CatalogEdit[])
 
   const parts: Buffer[] = [];
   const stack: Buffer[] = [];
-  const seenNodes = new Set<string>();
+  const createdNodes = new Set<string>();
 
   for (const edit of puts) {
     const relPath = edit.path;
@@ -337,9 +356,9 @@ export function compileAtomicCatalogUploadForWire(edits: readonly CatalogEdit[])
       parts.push(encodePush(relPath[i]));
       stack.push(relPath[i]);
       const nodeKey = stack.map((b) => b.toString('hex')).join('/');
-      if (edit.beginNode !== false && !seenNodes.has(nodeKey)) {
-        parts.push(Buffer.of(0x80)); // BeginH (S_PutHierarchy)
-        seenNodes.add(nodeKey);
+      if (edit.beginNode !== false && !createdNodes.has(nodeKey) && !pathExistsInTree(existingRoot, stack)) {
+        parts.push(Buffer.of(0x80)); // BeginH (S_PutHierarchy) ONLY for genuinely new nodes
+        createdNodes.add(nodeKey);
       }
     }
     parts.push(encodePutChunk(edit));

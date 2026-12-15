@@ -76,7 +76,8 @@ function check(name, ok, detail = '') {
   check('wire-plan-design-edits', planned.ok === true && planned.results.length === ops.length, planned.ok ? `edits=${planned.edits.length} touchedTables=${planned.touchedTableIds.join(',')}` : planned.message);
 
   // B3 check: ONE single atomic root-anchored (KNull) RCUploadWithLock stream covers the ENTIRE batch
-  const atomic = compileAtomicCatalogUploadForWire(planned.edits);
+  // AND MUST NOT emit 0x80 (S_PutHierarchy) on any pre-existing ancestor node!
+  const atomic = compileAtomicCatalogUploadForWire(planned.edits, root);
   const pkt = encodeUploadRequest({
     header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
     targetKey: atomic.targetKey,
@@ -84,6 +85,10 @@ function check(name, ok, detail = '') {
     uploadOps: atomic.uploadOps,
   });
   check('b3-single-atomic-root-upload', atomic.targetKey.length === 0 && pkt[0] === FM_TX_OP.RCUploadWithLock && atomic.uploadOps.length > 0, `uploadOps=${atomic.uploadOps.length}B packet=${pkt.length}B`);
+
+  // Verify root catalog [3] (at offset 0: 0x20 0x03) is NOT followed by 0x80 (S_PutHierarchy)!
+  // (0x20 0x03 0x80 at depth 1 would wipe the entire catalog root [3] on live FMS!)
+  check('no-beginh-on-existing-catalog-root', atomic.uploadOps[0] === 0x20 && atomic.uploadOps[1] === 0x03 && atomic.uploadOps[2] !== 0x80, `prefix=${atomic.uploadOps.subarray(0, 6).toString('hex')}`);
 
   mergeOpsIntoNode(root, [], [atomic.uploadOps]);
   for (const tid of planned.touchedTableIds) {

@@ -111,8 +111,9 @@ export async function executeRemoteDesignWrite(
   }
 
   // 4. Compile ALL CatalogEdits into ONE atomic root-anchored RCUploadWithLock (0x5b, targetKey=KNull)
-  // so FMS applies every edit inside a single HSubTxn::Begin .. HSubTxn::Commit under one lock.
-  const atomicUpload = compileAtomicCatalogUploadForWire(planned.edits);
+  // passing the existing root tree so 0x80 (S_PutHierarchy) is ONLY emitted for brand-new nodes,
+  // never overwriting existing catalog containers!
+  const atomicUpload = compileAtomicCatalogUploadForWire(planned.edits, handle.snapshot.rootNode());
   await handle.client.uploadSubtree(atomicUpload.targetKey, atomicUpload.uploadOps, 'merge');
 
   // 5. Trigger RCUpdateTable (0x49) for any base tables created or modified so FMS updates table metadata/indexes.
