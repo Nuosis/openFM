@@ -1,7 +1,11 @@
 // Native FileMaker Server file discovery via RCGetFileList (opcode 0x4d).
-// Verified live against FileMaker Server 21.1.1 (184.71.24.34:5003).
+// Verified live against FileMaker Server 21.1.1 and FileMaker Server 26.0.3 (with database filtering enabled).
+// Grounded in DBEngine.framework disassembly:
+//   RCGetFileList::RCGetFileList @ 0xe6b444 initializes the 20-byte PasswordHash to 0x63 ('c') repeated;
+//   RCGetFileList::Call @ 0xdc0764 sets version (0x2b0) = 7;
+//   RCGetFileList::PerformPopAddition @ 0xdc46a8 pops u16(version), u16(flags), unistring, account, password, extension, NT auth.
 import { decodePayload, decodeText } from '../../vendor/fmp12-reader/src/index.ts';
-import { connectionPasswordHash, encodeScsuCredential, obscureBytes } from './auth.ts';
+import { encodeScsuCredential, obscureBytes } from './auth.ts';
 import { mapFmErrorCode } from './errors.ts';
 import type { RcFmp12Client } from './rcfmp12.ts';
 import { encodeTxHeader, FM_TX_OP, TxStackReader, TxStackWriter } from './transactions.ts';
@@ -15,7 +19,7 @@ export async function listHostedFilesNative(
   sessionId = 1,
   credentials?: { account?: string; given?: string },
 ): Promise<{ serverName: string; files: FmsHostedFileEntry[] }> {
-  const hash = connectionPasswordHash(connectionKey, 0, 0);
+  const hash = Buffer.alloc(20, 0x63);
   const enc = (s: string) => {
     const raw = encodeScsuCredential(s);
     try {
@@ -36,12 +40,12 @@ export async function listHostedFilesNative(
       .key(Buffer.alloc(0)) // KNull
       .raw(Buffer.alloc(0))
       .u16(0) // NT auth len 0
-      .field(enc('fmapp'))
-      .field(enc(credentials?.account ?? ''))
-      .field(enc(credentials?.given ?? ''))
+      .field(enc('fmapp')) // popped 3rd (SetPrivilegeExtension)
+      .field(enc(credentials?.given ?? '')) // popped 2nd (password)
+      .field(enc(credentials?.account ?? '')) // popped 1st (account)
       .maskedStr('')
-      .u16(0)
-      .u16(0)
+      .u16(0) // flags (0x2b2)
+      .u16(7) // version (0x2b0)
       .done();
   } finally {
     hash.fill(0);
