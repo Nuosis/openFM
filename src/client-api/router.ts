@@ -605,6 +605,14 @@ export class ClientRouter {
         } else if (id === 'relationships' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'add_relationship', ...rest } as DesignOperation];
+        } else if (id === 'relationships' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_relationship', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'value-lists' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_value_list', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'calculations' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'set_field_calculation', ...rest } as DesignOperation];
@@ -614,6 +622,14 @@ export class ClientRouter {
         } else if (id === 'layout-objects' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'upsert_layout_object', ...rest } as DesignOperation];
+        } else if (id === 'layout-objects' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_layout_object', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'layout-objects' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_layout_object', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'transactions' && segs.length === 4 && method === 'POST') {
           if (!Array.isArray(body.operations)) throw invalid('design transaction requires an operations array');
           operations = body.operations as DesignOperation[];

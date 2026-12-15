@@ -12,6 +12,7 @@
 //     and never sends actionMode=2 without a pre-allocated HBTempPosition.)
 //  - Live FMS snapshot refresh verifying BOTH all pre-existing catalog objects remain intact AND all new objects persist.
 import { createHash, randomUUID } from 'node:crypto';
+import { readLayoutDesignsFromTree } from '../../vendor/fmp12-reader/src/index.ts';
 import { designAdmission } from '../auth/presentation-policy.ts';
 import type { Binding } from '../auth/sessions.ts';
 import {
@@ -139,6 +140,9 @@ export async function executeRemoteDesignWrite(
     for (const leaf of memberLeaves) {
       await handle.client.uploadLeaf(leaf.targetKey, leaf.value);
     }
+    for (const del of plan.deletes) {
+      await handle.client.deleteKey(del.targetKey);
+    }
     for (const leaf of headerLeaves) {
       await handle.client.uploadLeaf(leaf.targetKey, leaf.value);
     }
@@ -175,7 +179,28 @@ export async function executeRemoteDesignWrite(
       throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing relationship ${rid}`);
     }
   }
-  for (const r of planned.results) {
+  const freshSchema = fresh.designSchema();
+  const hasLayoutResult = planned.results.some(
+    (r) => r.op === 'upsert_layout_object' || r.op === 'update_layout_object' || r.op === 'delete_layout_object',
+  );
+  const freshLayouts = hasLayoutResult ? readLayoutDesignsFromTree(fresh.rootNode(), freshSchema).layouts : [];
+  const findObjRec = (objs: readonly { id: number; children?: readonly { id: number; children?: unknown[] }[] }[], oid: number): boolean => {
+    for (const o of objs) {
+      if (o.id === oid) return true;
+      if (o.children && findObjRec(o.children as typeof objs, oid)) return true;
+    }
+    return false;
+  };
+  const deletedLayoutObjs = new Set<string>();
+  const lastRelUpdateIdx = new Map<string, number>();
+  const lastVlUpdateIdx = new Map<number, number>();
+  planned.results.forEach((r, idx) => {
+    if (r.op === 'delete_layout_object') deletedLayoutObjs.add(`${r.layoutId}:${r.objectId}`);
+    if (r.op === 'update_relationship') lastRelUpdateIdx.set(`${r.relationshipId}:${r.predicateIndex ?? 1}`, idx);
+    if (r.op === 'update_value_list' && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
+  });
+  for (let idx = 0; idx < planned.results.length; idx++) {
+    const r = planned.results[idx];
     if (r.op === 'add_table') {
       const t = freshCatalog.tables.find((x) => x.id === r.tableId);
       if (!t || t.name !== r.name) {
@@ -196,6 +221,32 @@ export async function executeRemoteDesignWrite(
       const rel = freshCatalog.relationships.find((x) => x.id === r.relationshipId);
       if (!rel) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: relationship ${r.relationshipId} not found`);
+      }
+    } else if (r.op === 'update_relationship') {
+      if (lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
+      const rel = freshSchema.relationships.find((x) => x.id === r.relationshipId);
+      const hasPred = rel?.predicates.some(
+        (p) => p.leftFieldId === r.leftFieldId && p.rightFieldId === r.rightFieldId && p.operator === r.operator,
+      );
+      if (!rel || !hasPred) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: relationship ${r.relationshipId} predicate update not observed`);
+      }
+    } else if (r.op === 'update_value_list') {
+      if (lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
+      const vl = freshSchema.valueLists.find((x) => x.id === r.valueListId);
+      if (!vl || !vl.values || JSON.stringify(vl.values) !== JSON.stringify(r.values)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: value list ${r.valueListId} update not observed`);
+      }
+    } else if (r.op === 'update_layout_object') {
+      if (deletedLayoutObjs.has(`${r.layoutId}:${r.objectId}`)) continue;
+      const lay = freshLayouts.find((x) => x.id === r.layoutId);
+      if (!lay || !findObjRec(lay.objects, r.objectId!)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: updated layout object ${r.objectId} missing on layout ${r.layoutId}`);
+      }
+    } else if (r.op === 'delete_layout_object') {
+      const lay = freshLayouts.find((x) => x.id === r.layoutId);
+      if (lay && findObjRec(lay.objects, r.objectId!)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted layout object ${r.objectId} still present on layout ${r.layoutId}`);
       }
     }
   }

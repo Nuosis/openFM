@@ -191,6 +191,9 @@ export function catalogEntryKeySegment(key: CatalogEntryKey): Buffer {
   if (key.kind === 'kvlong') {
     return Buffer.from(key.key);
   }
+  if (key.kind === 'data') {
+    return key.matchData ? Buffer.from(key.matchData) : Buffer.alloc(0);
+  }
   return Buffer.alloc(0);
 }
 
@@ -306,7 +309,7 @@ function pathExistsInTree(root: Node, pathSegs: readonly Buffer[]): boolean {
 export interface SafeWirePlan {
   /**
    * Brand-new object subtrees whose root prefix `targetKey` does NOT exist in `existingRoot`.
-   * Safe for `RCUploadWithLock(actionMode=2)` (temp S_SlotUnpack + CopyFrom + ForwardSchemaChanges)
+   * Safe for `RCUploadWithLock(actionMode=3)` (`PutAnchor` + `S_SlotUnpack`)
    * because `targetKey` has no pre-existing children to wipe.
    */
   newSubtrees: Array<{ prefix: Buffer[]; targetKey: Buffer; uploadOps: Buffer }>;
@@ -317,29 +320,86 @@ export interface SafeWirePlan {
    * `push` opcode (`0x20..0x38`), which would wipe existing sibling entries if pushed onto an existing container.
    */
   leafPuts: Array<{ fullPath: Buffer[]; targetKey: Buffer; value: Buffer }>;
+  /**
+   * Surgical leaf or subtree deletes (`RCUploadWithLock(actionMode=0)` -> `HBPosition::Delete`)
+   * for keys/subtrees that exist in `existingRoot` and are not superseded by a later put.
+   */
+  deletes: Array<{ fullPath: Buffer[]; targetKey: Buffer; subtree?: boolean }>;
+}
+
+function pathStartsWith(path: readonly Buffer[], prefix: readonly Buffer[]): boolean {
+  return path.length >= prefix.length && prefix.every((s, idx) => s.equals(path[idx]));
 }
 
 /**
  * Compile `CatalogEdit[]` into a 100% non-destructive wire upload plan grounded in `DBEngine.framework`:
  *  - Never emits `S_SlotUnpack` `push` (`0x20..0x38`) against any pre-existing hierarchy node in `existingRoot`
  *    (which would invoke `HPosInfo::InsertHierarchyAt` -> `DeleteBelowCurrent()` and wipe siblings!).
- *  - Brand-new subtrees (shallowest prefix absent from `existingRoot`) upload atomically via `actionMode=2`.
+ *  - Brand-new subtrees (shallowest prefix absent from `existingRoot`) upload atomically via `actionMode=3`.
  *  - Leaf writes under existing containers upload surgically via `actionMode=1` (`HBPosition::Put` -> `InsertAt`).
- *  - Fails closed if any `delete` edit is mixed in, or if any leaf value exceeds the `s16` inline limit (32767 bytes).
+ *  - Leaf and subtree deletes compile to `actionMode=0` (`deleteKey`), deduplicated against any subsequent put
+ *    to the same HBAM key (e.g., when a chunked blob 7 part switches between kv and segment storage).
+ *  - Fails closed if any leaf value exceeds the `s16` inline limit (32767 bytes).
  */
 export function compileSafeWirePlan(
   edits: readonly CatalogEdit[],
   existingRoot: Node,
 ): SafeWirePlan {
-  const newSubtreeGroups = new Map<string, { prefix: Buffer[]; puts: CatalogEdit[] }>();
-  const leafPuts: SafeWirePlan['leafPuts'] = [];
+  const newSubtreeGroups = new Map<string, { prefix: Buffer[]; putsByKey: Map<string, CatalogEdit> }>();
+  const leafPutsByTarget = new Map<string, { fullPath: Buffer[]; targetKey: Buffer; value: Buffer }>();
+  const deletesByTarget = new Map<string, { fullPath: Buffer[]; targetKey: Buffer; subtree?: boolean }>();
 
   for (const edit of edits) {
     if (edit.op === 'delete') {
-      throw new FmsWireError(
-        'capability-unsupported',
-        'Remote design batch does not support mixing HBAM deletes with puts',
-      );
+      if (edit.key.kind === 'subtree') {
+        if (edit.path.length === 0) {
+          throw new FmsWireError('protocol-malformed', 'Cannot delete empty HBAM subtree path');
+        }
+        const fullPath = [...edit.path];
+        const targetKey = encodeHbamKey(fullPath);
+        const targetHex = targetKey.toString('hex');
+        // Drop any earlier staged puts or newSubtrees under this deleted prefix.
+        for (const [k, lp] of leafPutsByTarget) {
+          if (pathStartsWith(lp.fullPath, fullPath)) leafPutsByTarget.delete(k);
+        }
+        for (const [gk, g] of newSubtreeGroups) {
+          if (pathStartsWith(g.prefix, fullPath)) {
+            newSubtreeGroups.delete(gk);
+          } else {
+            for (const [pk, pe] of g.putsByKey) {
+              if (pathStartsWith(pe.path, fullPath)) g.putsByKey.delete(pk);
+            }
+            if (g.putsByKey.size === 0) newSubtreeGroups.delete(gk);
+          }
+        }
+        if (pathExistsInTree(existingRoot, fullPath)) {
+          deletesByTarget.set(targetHex, { fullPath, targetKey, subtree: true });
+        }
+        continue;
+      }
+
+      const keySeg = catalogEntryKeySegment(edit.key);
+      if (keySeg.length === 0) {
+        throw new FmsWireError('capability-unsupported', 'Cannot perform wire delete without an explicit key segment');
+      }
+      const fullPath = [...edit.path, keySeg];
+      const targetKey = encodeHbamKey(fullPath);
+      const targetHex = targetKey.toString('hex');
+      leafPutsByTarget.delete(targetHex);
+      // Also strip matching staged put inside any brand-new subtree group.
+      const entryKeyId = `${edit.path.map((b) => b.toString('hex')).join('/')}\0${keySeg.toString('hex')}`;
+      for (const [gk, g] of newSubtreeGroups) {
+        g.putsByKey.delete(entryKeyId);
+        if (g.putsByKey.size === 0) newSubtreeGroups.delete(gk);
+      }
+      if (pathExistsInTree(existingRoot, edit.path)) {
+        deletesByTarget.set(targetHex, { fullPath, targetKey });
+      }
+      continue;
+    }
+
+    if (edit.key.kind === 'subtree') {
+      throw new FmsWireError('protocol-malformed', 'Catalog put edit cannot target a subtree key');
     }
 
     // Find the shallowest prefix of `edit.path` that does NOT exist in `existingRoot`.
@@ -356,12 +416,16 @@ export function compileSafeWirePlan(
       const groupKey = prefix.map((b) => b.toString('hex')).join('/');
       let g = newSubtreeGroups.get(groupKey);
       if (!g) {
-        g = { prefix, puts: [] };
+        g = { prefix, putsByKey: new Map() };
         newSubtreeGroups.set(groupKey, g);
       }
-      g.puts.push(edit);
+      const keySeg = edit.key.kind === 'data' ? (edit.data ?? Buffer.alloc(0)) : catalogEntryKeySegment(edit.key);
+      const entryKeyId = `${edit.path.map((b) => b.toString('hex')).join('/')}\0${keySeg.toString('hex')}`;
+      g.putsByKey.set(entryKeyId, edit);
     } else {
       // Every segment of `edit.path` already exists in `existingRoot`: MUST use surgical `actionMode=1` Put!
+      let fullPath: Buffer[];
+      let value: Buffer;
       if (edit.key.kind === 'data') {
         // In HBAM (`HBAMSlot::S_SlotUnpack` 0x13e8f00), a `data` chunk stores its bytes as the final key segment
         // with an empty 0-byte value (`NullBlobProxy`).
@@ -369,33 +433,30 @@ export function compileSafeWirePlan(
         if (dataBytes.length === 0 || dataBytes.length > 255) {
           throw new FmsWireError('protocol-malformed', `Invalid HBAM data-chunk key length: ${dataBytes.length}`);
         }
-        const fullPath = [...edit.path, dataBytes];
-        leafPuts.push({
-          fullPath,
-          targetKey: encodeHbamKey(fullPath),
-          value: Buffer.alloc(0),
-        });
+        fullPath = [...edit.path, dataBytes];
+        value = Buffer.alloc(0);
       } else {
         const keySeg = catalogEntryKeySegment(edit.key);
         if (keySeg.length === 0) {
           throw new FmsWireError('capability-unsupported', 'Cannot perform surgical leaf put on empty key inside existing node');
         }
-        const value = edit.data ?? Buffer.alloc(0);
+        value = edit.data ?? Buffer.alloc(0);
         if (value.length > 0x7fff) {
           throw new FmsWireError('resource-limit', `Surgical leaf value (${value.length} bytes) exceeds inline wire limit (32767)`);
         }
-        const fullPath = [...edit.path, keySeg];
-        leafPuts.push({
-          fullPath,
-          targetKey: encodeHbamKey(fullPath),
-          value,
-        });
+        fullPath = [...edit.path, keySeg];
       }
+      const targetKey = encodeHbamKey(fullPath);
+      const targetHex = targetKey.toString('hex');
+      // A subsequent put to the exact same HBAM key supersedes any earlier delete for that key.
+      deletesByTarget.delete(targetHex);
+      leafPutsByTarget.set(targetHex, { fullPath, targetKey, value });
     }
   }
 
   const newSubtrees: SafeWirePlan['newSubtrees'] = [];
-  for (const { prefix, puts } of newSubtreeGroups.values()) {
+  for (const { prefix, putsByKey } of newSubtreeGroups.values()) {
+    const puts = [...putsByKey.values()];
     puts.sort((a, b) => {
       const c = cmpRawKey(a.path, b.path);
       if (c !== 0) return c;
@@ -437,5 +498,9 @@ export function compileSafeWirePlan(
     });
   }
 
-  return { newSubtrees, leafPuts };
+  return {
+    newSubtrees,
+    leafPuts: [...leafPutsByTarget.values()],
+    deletes: [...deletesByTarget.values()],
+  };
 }

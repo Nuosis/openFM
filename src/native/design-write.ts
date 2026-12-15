@@ -7,7 +7,7 @@
 // through the native reader before returning.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { FmpDatabase, Node, bufferSource, buildTree, readRecords } from '../../vendor/fmp12-reader/src/index.ts';
+import { FmpDatabase, Node, bufferSource, buildTree, readLayoutDesigns, readRecords } from '../../vendor/fmp12-reader/src/index.ts';
 import type { ReadSnapshot } from './read-snapshot.ts';
 import { pathValue } from '../../vendor/fmp12-reader/src/chunks.ts';
 import { NativeWriteError } from './blocks.ts';
@@ -105,9 +105,24 @@ export interface AddRelationshipOperation {
   readonly sortRight?: boolean;
 }
 
+export interface UpdateRelationshipOperation {
+  readonly op: 'update_relationship';
+  readonly relationshipId: IdOrHandle;
+  readonly leftFieldId?: IdOrHandle;
+  readonly rightFieldId?: IdOrHandle;
+  readonly operator?: string;
+  readonly predicateIndex?: number;
+}
+
+export interface UpdateValueListOperation {
+  readonly op: 'update_value_list';
+  readonly valueListId: IdOrHandle;
+  readonly values: readonly string[];
+}
+
 // Extension hook type for C3 operations registered by design-calc/design-script/design-layout
 export interface DesignExtensionOperation {
-  readonly op: 'set_field_calculation' | 'upsert_script' | 'upsert_layout_object';
+  readonly op: 'set_field_calculation' | 'upsert_script' | 'upsert_layout_object' | 'update_layout_object' | 'delete_layout_object';
   readonly handle?: string;
   readonly [k: string]: unknown;
 }
@@ -118,6 +133,8 @@ export type DesignOperation =
   | UpdateFieldOptionsOperation
   | AddTableOccurrenceOperation
   | AddRelationshipOperation
+  | UpdateRelationshipOperation
+  | UpdateValueListOperation
   | DesignExtensionOperation;
 
 export interface DesignOperationResult {
@@ -128,6 +145,12 @@ export interface DesignOperationResult {
   readonly fieldId?: number;
   readonly occurrenceId?: number;
   readonly relationshipId?: number;
+  readonly leftFieldId?: number;
+  readonly rightFieldId?: number;
+  readonly operator?: string;
+  readonly predicateIndex?: number;
+  readonly valueListId?: number;
+  readonly values?: readonly string[];
   readonly scriptId?: number;
   readonly layoutId?: number;
   readonly objectId?: number;
@@ -188,6 +211,8 @@ export interface VirtualRelationshipState {
   rightOccurrenceId: number;
   leftFieldId: number;
   rightFieldId: number;
+  modCount: number;
+  predicates: Map<number, { leftFieldId: number; rightFieldId: number; operator: string }>;
 }
 
 export type DesignTreeSource = FmpDatabase | Node;
@@ -609,13 +634,31 @@ export function planDesignEdits(
   const relationships = new Map<number, VirtualRelationshipState>();
   const relDefs = readNode(db, 3, 251, 5);
   for (const r of catalog.relationships) {
+    const rNode = relDefs?.child(r.id);
+    const predMap = new Map<number, { leftFieldId: number; rightFieldId: number; operator: string }>();
+    const kvKeys = [...(rNode?.child(3)?.kv.keys() ?? [])].sort((a, b) => a - b);
+    r.predicates.forEach((p, idx) => {
+      const k = kvKeys[idx] ?? idx + 1;
+      predMap.set(k, {
+        leftFieldId: p.leftFieldId,
+        rightFieldId: p.rightFieldId,
+        operator: p.operator ?? '=',
+      });
+    });
     relationships.set(r.id, {
       id: r.id,
       leftOccurrenceId: r.leftOccurrenceId,
       rightOccurrenceId: r.rightOccurrenceId,
       leftFieldId: r.predicates[0]?.leftFieldId ?? 0,
       rightFieldId: r.predicates[0]?.rightFieldId ?? 0,
+      modCount: readSerialOrDefault(rNode?.kv.get(252), 1),
+      predicates: predMap,
     });
+  }
+  const valueListModCounts = new Map<number, number>();
+  const vlDefs = readNode(db, 33, 5);
+  for (const vl of snapshot.designSchema().valueLists ?? []) {
+    valueListModCounts.set(vl.id, readSerialOrDefault(vlDefs?.child(vl.id)?.kv.get(252), 1));
   }
   const tableCatHdr = readNode(db, 3, 16, 1);
   let tableCount = tableCatHdr?.kv.get(4)?.length === 4 ? Buffer.from(tableCatHdr.kv.get(4)!).readUInt32BE(0) : tables.size;
@@ -1109,8 +1152,10 @@ export function planDesignEdits(
         k2[5] = 0x04;
         rightRef.copy(k2, 6);
 
-        // Predicate [3, 251, 5, R, 3] k1: 00 (=) | 02 <S(leftFieldId)> | 02 <S(rightFieldId)>
-        const pred = Buffer.concat([Buffer.of(0x00, 0x02), encodeSerialKey(leftFieldId), Buffer.of(0x02), encodeSerialKey(rightFieldId)]);
+        // Predicate [3, 251, 5, R, 3] k1: 00 (=) | <lfSer.length> <S(leftFieldId)> | <rfSer.length> <S(rightFieldId)>
+        const lfSer = encodeSerialKey(leftFieldId);
+        const rfSer = encodeSerialKey(rightFieldId);
+        const pred = Buffer.concat([Buffer.of(0x00, lfSer.length), lfSer, Buffer.of(rfSer.length), rfSer]);
 
         leftOcc.modCount += 1;
         rightOcc.modCount += 1;
@@ -1140,6 +1185,8 @@ export function planDesignEdits(
           rightOccurrenceId: rightOccId,
           leftFieldId,
           rightFieldId,
+          modCount: 1,
+          predicates: new Map([[1, { leftFieldId, rightFieldId, operator: '=' }]]),
         });
         emitReachabilityUpdates(edits, occurrences, relationships, [leftOccId, rightOccId], db);
 
@@ -1148,6 +1195,141 @@ export function planDesignEdits(
           ...(op.handle ? { handle: op.handle } : {}),
           id: relId,
           relationshipId: relId,
+        });
+      } else if (rawOp.op === 'update_relationship') {
+        const op = rawOp as UpdateRelationshipOperation;
+        const relId = ctx.resolveId(op.relationshipId, 'relationshipId');
+        const rel = relationships.get(relId);
+        if (!rel) {
+          ctx.fail('validation-error', 'unknown-relationship', `relationship ${relId} does not exist`);
+        }
+        if (op.leftFieldId === undefined && op.rightFieldId === undefined && op.operator === undefined) {
+          ctx.fail('validation-error', 'empty-relationship-update', 'update_relationship requires at least one of leftFieldId, rightFieldId, or operator');
+        }
+        const predIdx = op.predicateIndex ?? 1;
+        if (!Number.isInteger(predIdx) || predIdx < 1 || predIdx > 255) {
+          ctx.fail('validation-error', 'invalid-predicate-index', 'predicateIndex must be an integer between 1 and 255');
+        }
+        const existingPred = rel.predicates.get(predIdx);
+        if (!existingPred) {
+          ctx.fail('validation-error', 'unknown-relationship-predicate', `relationship ${relId} does not have predicate ${predIdx}`);
+        }
+        const opMap: Record<string, { byte: number; canonical: string }> = {
+          '=': { byte: 0, canonical: '=' },
+          '≠': { byte: 1, canonical: '≠' },
+          '!=': { byte: 1, canonical: '≠' },
+          '<': { byte: 2, canonical: '<' },
+          '≤': { byte: 3, canonical: '≤' },
+          '<=': { byte: 3, canonical: '≤' },
+          '>': { byte: 4, canonical: '>' },
+          '≥': { byte: 5, canonical: '≥' },
+          '>=': { byte: 5, canonical: '≥' },
+          '×': { byte: 6, canonical: '×' },
+          x: { byte: 6, canonical: '×' },
+        };
+        const chosenOpRaw = op.operator ?? existingPred.operator;
+        const mappedOp = opMap[chosenOpRaw];
+        if (!mappedOp) {
+          ctx.fail('unsupported', 'unsupported-relationship-operator', `relationship operator "${chosenOpRaw}" is not supported`);
+        }
+        const nextLeftFieldId = op.leftFieldId !== undefined ? ctx.resolveId(op.leftFieldId, 'leftFieldId') : existingPred.leftFieldId;
+        const nextRightFieldId = op.rightFieldId !== undefined ? ctx.resolveId(op.rightFieldId, 'rightFieldId') : existingPred.rightFieldId;
+
+        const leftOcc = occurrences.get(rel.leftOccurrenceId);
+        const rightOcc = occurrences.get(rel.rightOccurrenceId);
+        if (!leftOcc || !rightOcc) {
+          ctx.fail('validation-error', 'unknown-occurrence', `table occurrence for relationship ${relId} not found`);
+        }
+        const leftTable = tables.get(leftOcc.tableId);
+        const rightTable = tables.get(rightOcc.tableId);
+        const leftField = leftTable?.fields.get(nextLeftFieldId);
+        const rightField = rightTable?.fields.get(nextRightFieldId);
+        if (!leftField) {
+          ctx.fail('validation-error', 'unknown-field', `left field ${nextLeftFieldId} does not exist on table "${leftTable?.name ?? leftOcc.tableId}"`);
+        }
+        if (!rightField) {
+          ctx.fail('validation-error', 'unknown-field', `right field ${nextRightFieldId} does not exist on table "${rightTable?.name ?? rightOcc.tableId}"`);
+        }
+        if (leftField.kind === 'summary' || leftField.type === 'container' || rightField.kind === 'summary' || rightField.type === 'container') {
+          ctx.fail('unsupported', 'unsupported-relationship-field-type', 'summary and container fields cannot be used as relationship match fields');
+        }
+
+        const R = encPathInt(relId);
+        const lfSer = encodeSerialKey(nextLeftFieldId);
+        const rfSer = encodeSerialKey(nextRightFieldId);
+        const pred = Buffer.concat([Buffer.of(mappedOp.byte, lfSer.length), lfSer, Buffer.of(rfSer.length), rfSer]);
+        rel.modCount += 1;
+        rel.predicates.set(predIdx, { leftFieldId: nextLeftFieldId, rightFieldId: nextRightFieldId, operator: mappedOp.canonical });
+        if (predIdx === 1) {
+          rel.leftFieldId = nextLeftFieldId;
+          rel.rightFieldId = nextRightFieldId;
+        }
+
+        edits.push(
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R, Buffer.of(3)], key: { kind: 'kv', key: predIdx }, data: pred },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(rel.modCount) },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 31874, wide: true }, data: encodeText(accountName) },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 31875, wide: true }, data: timestampBytes },
+        );
+
+        results.push({
+          op: 'update_relationship',
+          id: relId,
+          relationshipId: relId,
+          predicateIndex: predIdx,
+          leftFieldId: nextLeftFieldId,
+          rightFieldId: nextRightFieldId,
+          operator: mappedOp.canonical,
+        });
+      } else if (rawOp.op === 'update_value_list') {
+        const op = rawOp as UpdateValueListOperation;
+        const valueListId = ctx.resolveId(op.valueListId, 'valueListId');
+        const vl = (snapshot.designSchema().valueLists ?? []).find((v) => v.id === valueListId);
+        const vlNode = readNode(db, 33, 5, valueListId);
+        if (!vl || !vlNode) {
+          ctx.fail('validation-error', 'unknown-value-list', `value list ${valueListId} does not exist`);
+        }
+        if (vl.field || vl.external) {
+          ctx.fail('unsupported', 'unsupported-value-list-kind', `value list "${vl.name}" is field-backed or external; only custom value lists can be updated`);
+        }
+        if (!Array.isArray(op.values) || op.values.length === 0) {
+          ctx.fail('validation-error', 'invalid-value-list-values', 'values must be a non-empty array of strings');
+        }
+        for (const item of op.values) {
+          if (typeof item !== 'string' || item.includes('\r') || item.includes('\n')) {
+            ctx.fail('validation-error', 'invalid-value-list-values', 'each value list entry must be a single-line string without CR/LF');
+          }
+        }
+        if (vlNode.children.has(3)) {
+          ctx.fail('unsupported', 'long-value-list-unsupported', `value list "${vl.name}" uses multi-chunk long text storage which is not yet supported`);
+        }
+        let encoded: Buffer;
+        try {
+          encoded = encodeText(op.values.join('\r'));
+        } catch (err) {
+          ctx.fail('unsupported', 'unsupported-value-list-characters', err instanceof Error ? err.message : 'unsupported value list text characters');
+        }
+        if (encoded.length > 255) {
+          ctx.fail('unsupported', 'value-list-too-large', `encoded value list (${encoded.length} bytes) exceeds inline kv limit (255 bytes)`);
+        }
+
+        const VL = encPathInt(valueListId);
+        const nextMod = (valueListModCounts.get(valueListId) ?? 1) + 1;
+        valueListModCounts.set(valueListId, nextMod);
+
+        edits.push(
+          { op: 'put', path: [Buffer.of(33), Buffer.of(5), VL], key: { kind: 'kv', key: 3 }, data: encoded },
+          { op: 'put', path: [Buffer.of(33), Buffer.of(5), VL], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(nextMod) },
+          { op: 'put', path: [Buffer.of(33), Buffer.of(5), VL], key: { kind: 'kv', key: 31874, wide: true }, data: encodeText(accountName) },
+          { op: 'put', path: [Buffer.of(33), Buffer.of(5), VL], key: { kind: 'kv', key: 31875, wide: true }, data: timestampBytes },
+        );
+
+        results.push({
+          op: 'update_value_list',
+          id: valueListId,
+          valueListId,
+          name: vl.name,
+          values: [...op.values],
         });
       } else {
         const handler = EXTENSION_HANDLERS.get(rawOp.op);
@@ -1217,7 +1399,27 @@ export function planDesignTransaction(
 
     // Candidate verification readback through the native reader
     const verifyDb = new FmpDatabase(bufferSource(candidate));
-    for (const r of planned.results) {
+    const hasLayoutOp = planned.results.some(
+      (r) => r.op === 'upsert_layout_object' || r.op === 'update_layout_object' || r.op === 'delete_layout_object',
+    );
+    const verifiedLayouts = hasLayoutOp ? readLayoutDesigns(verifyDb.file, verifyDb.schema).layouts : [];
+    const findObjRec = (objs: readonly { id: number; children?: readonly { id: number; children?: unknown[] }[] }[], oid: number): boolean => {
+      for (const o of objs) {
+        if (o.id === oid) return true;
+        if (o.children && findObjRec(o.children as typeof objs, oid)) return true;
+      }
+      return false;
+    };
+    const deletedLayoutObjs = new Set<string>();
+    const lastRelUpdateIdx = new Map<string, number>();
+    const lastVlUpdateIdx = new Map<number, number>();
+    planned.results.forEach((r, idx) => {
+      if (r.op === 'delete_layout_object') deletedLayoutObjs.add(`${r.layoutId}:${r.objectId}`);
+      if (r.op === 'update_relationship') lastRelUpdateIdx.set(`${r.relationshipId}:${r.predicateIndex ?? 1}`, idx);
+      if (r.op === 'update_value_list' && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
+    });
+    for (let idx = 0; idx < planned.results.length; idx++) {
+      const r = planned.results[idx];
       if (r.op === 'add_table') {
         const t = verifyDb.schema.tables.find((x) => x.id === r.tableId);
         if (!t || t.name !== r.name) {
@@ -1244,6 +1446,32 @@ export function planDesignTransaction(
         const rel = verifyDb.schema.relationships.find((x) => x.id === r.relationshipId);
         if (!rel || rel.predicates.length === 0) {
           throw new NativeWriteError(`candidate verification failed: relationship ${r.relationshipId} missing or empty`);
+        }
+      } else if (r.op === 'update_relationship') {
+        if (lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
+        const rel = verifyDb.schema.relationships.find((x) => x.id === r.relationshipId);
+        const matched = rel?.predicates.some(
+          (p) => p.leftFieldId === r.leftFieldId && p.rightFieldId === r.rightFieldId && p.operator === r.operator,
+        );
+        if (!rel || !matched) {
+          throw new NativeWriteError(`candidate verification failed: relationship ${r.relationshipId} predicate mismatch`);
+        }
+      } else if (r.op === 'update_value_list') {
+        if (lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
+        const vl = verifyDb.schema.valueLists.find((x) => x.id === r.valueListId);
+        if (!vl || !vl.values || JSON.stringify(vl.values) !== JSON.stringify(r.values)) {
+          throw new NativeWriteError(`candidate verification failed: value list ${r.valueListId} mismatch`);
+        }
+      } else if (r.op === 'update_layout_object') {
+        if (deletedLayoutObjs.has(`${r.layoutId}:${r.objectId}`)) continue;
+        const lay = verifiedLayouts.find((x) => x.id === r.layoutId);
+        if (!lay || !findObjRec(lay.objects, r.objectId!)) {
+          throw new NativeWriteError(`candidate verification failed: layout object ${r.objectId} missing on layout ${r.layoutId}`);
+        }
+      } else if (r.op === 'delete_layout_object') {
+        const lay = verifiedLayouts.find((x) => x.id === r.layoutId);
+        if (lay && findObjRec(lay.objects, r.objectId!)) {
+          throw new NativeWriteError(`candidate verification failed: deleted layout object ${r.objectId} still present on layout ${r.layoutId}`);
         }
       }
     }

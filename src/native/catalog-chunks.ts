@@ -167,7 +167,8 @@ export type CatalogEntryKey =
   | { kind: 'kv'; key: number; wide?: boolean; rawKey?: Buffer }
   | { kind: 'segment'; index: number; wide?: boolean; rawKey?: Buffer }
   | { kind: 'kvlong'; key: Buffer }
-  | { kind: 'data'; matchData?: Buffer };
+  | { kind: 'data'; matchData?: Buffer }
+  | { kind: 'subtree' };
 
 export interface RawLeafEntry {
   path: Buffer[];
@@ -239,6 +240,7 @@ function keySegmentOf(k: CatalogEntryKey, dataForDataKind?: Uint8Array): Buffer 
     return Buffer.of(k.index);
   }
   if (k.kind === 'kvlong') return Buffer.from(k.key);
+  if (k.kind === 'subtree') return Buffer.alloc(0);
   return Buffer.from(k.matchData ?? dataForDataKind ?? Buffer.alloc(0));
 }
 
@@ -483,6 +485,7 @@ function entryMatchesKey(e: RawLeafEntry, path: readonly Buffer[], key: CatalogE
   if (key.kind === 'kvlong') {
     return e.entry.kind === 'kvlong' && sameBytes(e.entry.key, key.key);
   }
+  if (key.kind === 'subtree') return false;
   if (e.entry.kind !== 'data') return false;
   if (key.matchData) return sameBytes(e.entry.data, key.matchData);
   return true;
@@ -667,6 +670,94 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
   for (const edit of edits) {
     if (edit.op === 'put' && !edit.data) {
       throw new NativeWriteError('catalog put edit requires data bytes');
+    }
+    if (edit.op === 'put' && edit.key.kind === 'subtree') {
+      throw new NativeWriteError('catalog put edit cannot use subtree key');
+    }
+    if (edit.op === 'delete' && edit.key.kind === 'subtree') {
+      const prefix = edit.path;
+      if (prefix.length === 0) {
+        throw new NativeWriteError('refusing subtree delete with empty path');
+      }
+      const probeKey = [...prefix, Buffer.alloc(0)];
+      let block = 1;
+      while (w.level(block) > 0) {
+        const seps = decodeIndexPage(payload(w.buf, block));
+        let chosen = seps[0].child;
+        for (let i = 1; i < seps.length; i++) {
+          if (cmpRawKey(probeKey, sepRawKey(seps[i])) >= 0) chosen = seps[i].child;
+          else break;
+        }
+        block = chosen;
+      }
+      const startPrev = readHeader(w.buf, block).prev;
+      let curLeaf: number | undefined = startPrev || block;
+      while (curLeaf) {
+        const p = payload(w.buf, curLeaf);
+        const entries = decodeLeafEntries(p, usedLength(p));
+        const prevFirstKey = entries.length > 0 ? entrySortKey(entries[0]) : undefined;
+        const prevFirstBeginH = entries.length > 0 ? entries[0].hasBeginH : false;
+        const filtered = entries.filter(
+          (e) => !(e.path.length >= prefix.length && prefix.every((s, idx) => s.equals(e.path[idx]))),
+        );
+        const removedCount = entries.length - filtered.length;
+        const hdr = readHeader(w.buf, curLeaf);
+        if (removedCount > 0) {
+          if (filtered.length === 0) {
+            throw new NativeWriteError(`refusing subtree delete that would empty leaf block ${curLeaf}`);
+          }
+          let closeToDepth = 0;
+          if (hdr.next && filtered.length > 0) {
+            const np = payload(w.buf, hdr.next);
+            const nextEntries = decodeLeafEntries(np, usedLength(np));
+            if (nextEntries.length > 0) {
+              const lastPath = filtered[filtered.length - 1].path;
+              const nextFirstPath = nextEntries[0].path;
+              while (
+                closeToDepth < lastPath.length &&
+                closeToDepth < nextFirstPath.length &&
+                lastPath[closeToDepth].equals(nextFirstPath[closeToDepth])
+              ) {
+                closeToDepth++;
+              }
+              if (closeToDepth === lastPath.length && closeToDepth === nextFirstPath.length && nextEntries[0].hasBeginH) {
+                closeToDepth = Math.max(0, closeToDepth - 1);
+              }
+            }
+          }
+          const stream = encodeLeafEntries(filtered, closeToDepth);
+          const roundTrip = decodeLeafEntries(stream, stream.length);
+          if (roundTrip.length !== filtered.length) {
+            throw new NativeWriteError(`leaf ${curLeaf} round-trip entry count mismatch (${roundTrip.length} vs ${filtered.length})`);
+          }
+          if (stream.length <= PAYLOAD_SIZE - 2) {
+            w.setPayload(curLeaf, stream);
+          } else {
+            const splitRes = installSplitLeaf(w, curLeaf, stream);
+            newBlocks.push(...splitRes.newBlocks);
+          }
+          const firstAfter = decodeLeafEntries(payload(w.buf, curLeaf), usedLength(payload(w.buf, curLeaf)))[0];
+          if (firstAfter && hdr.prev !== 0) {
+            const afterFirstKey = entrySortKey(firstAfter);
+            const firstChanged =
+              !prevFirstKey ||
+              cmpRawKey(prevFirstKey, afterFirstKey) !== 0 ||
+              prevFirstBeginH !== firstAfter.hasBeginH;
+            if (firstChanged) {
+              updateFirstSeparator(w, curLeaf, firstAfter, newBlocks);
+            }
+          }
+        }
+        // Stop walking once the last remaining entry is strictly past `prefix`.
+        const tail = filtered.length > 0 ? filtered[filtered.length - 1] : undefined;
+        const pastPrefix =
+          tail !== undefined &&
+          !(tail.path.length >= prefix.length && prefix.every((s, idx) => s.equals(tail.path[idx]))) &&
+          cmpRawKey(tail.path, prefix) > 0;
+        if (pastPrefix && curLeaf !== startPrev) break;
+        curLeaf = hdr.next || undefined;
+      }
+      continue;
     }
     const seg = keySegmentOf(edit.key, edit.data);
     const fullKey = [...edit.path, seg];

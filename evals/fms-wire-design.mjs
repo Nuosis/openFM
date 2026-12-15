@@ -10,10 +10,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FmpDatabase, Node, bufferSource, buildTree, decodePayload, readSchemaFromTree, segmentOf } from '../vendor/fmp12-reader/src/index.ts';
+import { FmpDatabase, Node, bufferSource, buildTree, decodePayload, readLayoutDesigns, readLayoutDesignsFromTree, readSchemaFromTree, segmentOf } from '../vendor/fmp12-reader/src/index.ts';
 import { buildCatalog } from '../src/native/catalog.ts';
+import { catalogCollationWeights, mutateCatalog } from '../src/native/catalog-chunks.ts';
+import { encodeSerialKey, encodeText } from '../src/native/encode.ts';
 import { Presentation } from '../src/native/layouts.ts';
-import { planDesignEdits } from '../src/native/design-write.ts';
+import { planDesignEdits, planDesignTransaction } from '../src/native/design-write.ts';
 import '../src/native/design-calc.ts';
 import '../src/native/design-script.ts';
 import '../src/native/design-layout.ts';
@@ -205,6 +207,287 @@ function check(name, ok, detail = '') {
     !diskDec.error && diskDec.chunks.length === 2,
     `chunks=${diskDec.chunks.length}`,
   );
+}
+
+// ============================================================================
+// PART A2: Promoted Edit Primitives (Local .fmp12 + Remote SafeWirePlan)
+//  - update_relationship
+//  - update_value_list
+//  - upsert_layout_object (2-byte 0x00 0x00 param slot + chunked blob 7)
+//  - update_layout_object (scriptId, scriptParameterFormula, bounds, label, name)
+//  - delete_layout_object (top-level button, chunked blob 7 shrink, subtree delete)
+// ============================================================================
+{
+  const rawBuf = readFileSync(join(REPO, 'fixtures/originals/Charts-fmapp.fmp12'));
+  // Seed one custom value list [33, 5, 1] ("ReviewStatus") into a working local copy so we can test
+  // update_value_list end-to-end on BOTH local planDesignTransaction and remote compileSafeWirePlan.
+  const seeded = mutateCatalog(rawBuf, [
+    { op: 'put', path: [Buffer.of(33), Buffer.of(5), Buffer.of(1)], key: { kind: 'kv', key: 16 }, data: encodeText('ReviewStatus') },
+    { op: 'put', path: [Buffer.of(33), Buffer.of(5), Buffer.of(1)], key: { kind: 'kv', key: 3 }, data: encodeText('Ready\rReview') },
+    { op: 'put', path: [Buffer.of(33), Buffer.of(5), Buffer.of(1)], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(1) },
+  ]).file;
+
+  const makeSnap = (fBuf) => {
+    const db = new FmpDatabase(bufferSource(fBuf));
+    const root = buildTree(db.file, () => true);
+    const cat = buildCatalog(db.schema, 'Charts-fmapp', new Map());
+    const pres = Presentation.fromTree(root, db.schema, cat);
+    const snap = {
+      database: 'Charts-fmapp',
+      generation: { seq: 1, mtimeMs: 0, size: fBuf.length, inode: 0, openedAt: '' },
+      catalog: () => cat,
+      presentation: () => pres,
+      designSchema: () => db.schema,
+    };
+    return { db, root, cat, pres, snap };
+  };
+
+  const applyWirePlanToTree = (root, plan) => {
+    for (const sub of plan.newSubtrees) {
+      let cur = root;
+      for (const seg of sub.prefix) cur = cur?.children.get(segmentOf(seg));
+      assert.equal(cur, undefined, 'newSubtree must target strictly absent path');
+      mergeOpsIntoNode(root, sub.prefix.map((b) => segmentOf(b)), [sub.uploadOps]);
+    }
+    for (const leaf of plan.leafPuts) {
+      let cur = root;
+      for (let i = 0; i < leaf.fullPath.length - 1; i++) {
+        const seg = segmentOf(leaf.fullPath[i]);
+        let next = cur.children.get(seg);
+        if (!next) { next = new Node(); cur.children.set(seg, next); }
+        cur = next;
+      }
+      const lastRaw = leaf.fullPath[leaf.fullPath.length - 1];
+      if (leaf.value.length === 0) {
+        cur.data.push(lastRaw);
+      } else {
+        const kSeg = segmentOf(lastRaw);
+        if (typeof kSeg === 'number') {
+          if (leaf.value.length > 255) {
+            cur.kv.delete(kSeg);
+            cur.segments.set(kSeg, leaf.value);
+          } else {
+            cur.segments.delete(kSeg);
+            cur.kv.set(kSeg, leaf.value);
+          }
+        }
+      }
+    }
+    for (const del of plan.deletes) {
+      if (del.subtree) {
+        let parent = root;
+        for (let i = 0; i < del.fullPath.length - 1; i++) parent = parent?.children.get(segmentOf(del.fullPath[i]));
+        parent?.children.delete(segmentOf(del.fullPath[del.fullPath.length - 1]));
+      } else {
+        let cur = root;
+        for (let i = 0; i < del.fullPath.length - 1; i++) cur = cur?.children.get(segmentOf(del.fullPath[i]));
+        const lastSeg = segmentOf(del.fullPath[del.fullPath.length - 1]);
+        if (cur && typeof lastSeg === 'number') {
+          cur.kv.delete(lastSeg);
+          cur.segments.delete(lastSeg);
+        }
+      }
+    }
+  };
+
+  // Pick a real chunked blob 7 layout (Layout 15 "Home": 3029B -> 3 segments + 29B kv[4])
+  const s0 = makeSnap(seeded);
+  const chunkedLayoutId = 15;
+  const rel0 = s0.db.schema.relationships[0];
+  const leftOcc = s0.db.schema.tableOccurrences.find((o) => o.id === rel0.leftTableOccurrenceId);
+  const leftTable = s0.db.schema.tables.find((t) => t.id === leftOcc.baseTableId);
+  const altLeftField = leftTable.fields.find((f) => f.id !== rel0.predicates[0].leftFieldId && f.type !== 'container');
+  const scriptA = s0.db.schema.scripts[0].id;
+  const scriptB = s0.db.schema.scripts[1].id;
+  assert.ok(rel0 && altLeftField && scriptA && scriptB, 'Charts fixture must have relationship, alt field, and 2 scripts');
+
+  // Step 1: Create button with scriptParameterFormula on chunked layout 15 (exercises 2-byte [0x00, 0x00] slot + kv->segment growth!)
+  const createOps = [
+    {
+      op: 'upsert_layout_object',
+      handle: 'btn1',
+      layoutId: chunkedLayoutId,
+      kind: 'button',
+      name: 'PromotedBtn',
+      label: 'Run A',
+      scriptId: scriptA,
+      scriptParameterFormula: '"action_a"',
+      bounds: { top: 20, left: 20, bottom: 52, right: 160 },
+    },
+  ];
+  const localCreate = planDesignTransaction(seeded, s0.snap, createOps, 'Admin');
+  check('local-chunked-layout-button-create', localCreate.ok === true, localCreate.ok ? `objId=${localCreate.handles.btn1}` : localCreate.message);
+  const createdObjId = localCreate.handles.btn1;
+
+  // Verify the raw edit path uses 2-byte [0x00, 0x00] button param slot (NOT 1-byte [0x80])
+  const wireCreatePlanned = planDesignEdits(s0.root, s0.snap, createOps, 'Admin');
+  assert.equal(wireCreatePlanned.ok, true);
+  const paramSlotEdit = wireCreatePlanned.edits.find((e) => e.op === 'put' && e.path.length === 8 && e.path[5][0] === 17 && e.path[7][0] === 5);
+  check('button-param-slot-two-byte-0000', Boolean(paramSlotEdit && paramSlotEdit.path[6].equals(Buffer.from([0x00, 0x00]))), `slot=${paramSlotEdit?.path[6].toString('hex')}`);
+
+  // Step 2: Update relationship, update value list, AND update layout object (scriptA -> scriptB, param, label, name, bounds)
+  const s1 = makeSnap(localCreate.candidate);
+  const updateOps = [
+    {
+      op: 'update_relationship',
+      relationshipId: rel0.id,
+      leftFieldId: altLeftField.id,
+      operator: '≠',
+    },
+    {
+      op: 'update_value_list',
+      valueListId: 1,
+      values: ['Ready', 'Review', 'Approved', 'All'],
+    },
+    {
+      op: 'update_layout_object',
+      layoutId: chunkedLayoutId,
+      objectId: createdObjId,
+      name: 'PromotedBtnRenamed',
+      label: 'Run B',
+      scriptId: scriptB,
+      scriptParameterFormula: '"action_b"',
+      bounds: { top: 30, left: 40, bottom: 70, right: 200 },
+    },
+  ];
+
+  // Local .fmp12 atomic commit & reopen verification
+  const localUpdate = planDesignTransaction(localCreate.candidate, s1.snap, updateOps, 'Admin');
+  check('local-update-rel-vl-layout-obj', localUpdate.ok === true, localUpdate.ok ? `ops=${localUpdate.results.length}` : localUpdate.message);
+  const verifyUpdatedDb = new FmpDatabase(bufferSource(localUpdate.candidate));
+  const updRel = verifyUpdatedDb.schema.relationships.find((r) => r.id === rel0.id);
+  const updVl = verifyUpdatedDb.schema.valueLists.find((v) => v.id === 1);
+  const updLay = readLayoutDesigns(verifyUpdatedDb.file, verifyUpdatedDb.schema).layouts.find((l) => l.id === chunkedLayoutId);
+  const updBtn = updLay?.objects.find((o) => o.id === createdObjId);
+  check(
+    'local-update-readback-exact',
+    Boolean(
+      updRel?.predicates[0]?.leftFieldId === altLeftField.id &&
+      updRel?.predicates[0]?.operator === '≠' &&
+      JSON.stringify(updVl?.values) === JSON.stringify(['Ready', 'Review', 'Approved', 'All']) &&
+      updBtn?.name === 'PromotedBtnRenamed' &&
+      updBtn?.text === 'Run B' &&
+      updBtn?.action?.scriptId === scriptB &&
+      updBtn?.action?.parameter === '"action_b"' &&
+      updBtn?.bounds.left === 40 &&
+      updBtn?.bounds.right === 200,
+    ),
+    `rel=${updRel?.predicates[0]?.leftFieldId}/${updRel?.predicates[0]?.operator} vl=${updVl?.values?.join(',')} btn=${updBtn?.name}/${updBtn?.text}/s${updBtn?.action?.scriptId}/${updBtn?.action?.parameter}`,
+  );
+
+  // Remote SafeWirePlan round-trip for the exact same updateOps
+  const remoteUpdPlanned = planDesignEdits(s1.root, s1.snap, updateOps, 'Admin');
+  assert.equal(remoteUpdPlanned.ok, true);
+  const remoteUpdPlan = compileSafeWirePlan(remoteUpdPlanned.edits, s1.root);
+  applyWirePlanToTree(s1.root, remoteUpdPlan);
+  const remoteUpdSchema = readSchemaFromTree(s1.root, s1.db.header);
+  const remoteUpdLay = readLayoutDesignsFromTree(s1.root, remoteUpdSchema).layouts.find((l) => l.id === chunkedLayoutId);
+  const remoteUpdBtn = remoteUpdLay?.objects.find((o) => o.id === createdObjId);
+  check(
+    'wire-update-rel-vl-layout-obj',
+    Boolean(
+      remoteUpdSchema.relationships.find((r) => r.id === rel0.id)?.predicates[0]?.leftFieldId === altLeftField.id &&
+      JSON.stringify(remoteUpdSchema.valueLists.find((v) => v.id === 1)?.values) === JSON.stringify(['Ready', 'Review', 'Approved', 'All']) &&
+      remoteUpdBtn?.name === 'PromotedBtnRenamed' &&
+      remoteUpdBtn?.action?.scriptId === scriptB &&
+      remoteUpdBtn?.action?.parameter === '"action_b"',
+    ),
+    `newSubtrees=${remoteUpdPlan.newSubtrees.length} leafPuts=${remoteUpdPlan.leafPuts.length} deletes=${remoteUpdPlan.deletes.length}`,
+  );
+
+  // Step 3: Delete the layout button (chunked blob 7 shrinks segment[4] -> kv[4] + deletes companion subtree!)
+  const s2 = makeSnap(localUpdate.candidate);
+  const deleteOps = [{ op: 'delete_layout_object', layoutId: chunkedLayoutId, objectId: createdObjId }];
+  const localDelete = planDesignTransaction(localUpdate.candidate, s2.snap, deleteOps, 'Admin');
+  check('local-delete-layout-object', localDelete.ok === true, localDelete.ok ? `deleted=${createdObjId}` : localDelete.message);
+  const verifyDelDb = new FmpDatabase(bufferSource(localDelete.candidate));
+  const delLay = readLayoutDesigns(verifyDelDb.file, verifyDelDb.schema).layouts.find((l) => l.id === chunkedLayoutId);
+  const delRoot = buildTree(verifyDelDb.file, () => true);
+  check(
+    'local-delete-layout-object-clean',
+    Boolean(delLay && !delLay.objects.some((o) => o.id === createdObjId) && !delRoot.child(4, 5, chunkedLayoutId, 5, createdObjId)),
+    `objects=${delLay?.objects.length} companionGone=${!delRoot.child(4, 5, chunkedLayoutId, 5, createdObjId)}`,
+  );
+
+  // Remote SafeWirePlan for delete_layout_object: verify subtree deleteKey emitted + applied cleanly
+  const remoteDelPlanned = planDesignEdits(s2.root, s2.snap, deleteOps, 'Admin');
+  assert.equal(remoteDelPlanned.ok, true);
+  const remoteDelPlan = compileSafeWirePlan(remoteDelPlanned.edits, s2.root);
+  const hasCompanionSubtreeDel = remoteDelPlan.deletes.some((d) => d.subtree === true && d.fullPath.length === 5);
+  applyWirePlanToTree(s2.root, remoteDelPlan);
+  const remoteDelLay = readLayoutDesignsFromTree(s2.root, readSchemaFromTree(s2.root, s2.db.header)).layouts.find((l) => l.id === chunkedLayoutId);
+  check(
+    'wire-delete-layout-object-subtree',
+    Boolean(
+      hasCompanionSubtreeDel &&
+      remoteDelLay &&
+      !remoteDelLay.objects.some((o) => o.id === createdObjId) &&
+      !s2.root.child(4, 5, chunkedLayoutId, 5, createdObjId),
+    ),
+    `leafPuts=${remoteDelPlan.leafPuts.length} deletes=${remoteDelPlan.deletes.length}`,
+  );
+
+  // Negative control: refusing container object deletion (find a group/portal/tab object in Charts)
+  const containerLay = readLayoutDesigns(s0.db.file, s0.db.schema).layouts.find((l) =>
+    l.objects.some((o) => o.kind === 'group' || o.kind === 'portal' || o.kind === 'tab-control'),
+  );
+  const containerObj = containerLay?.objects.find((o) => o.kind === 'group' || o.kind === 'portal' || o.kind === 'tab-control');
+  if (containerLay && containerObj) {
+    const negDel = planDesignEdits(s0.root, s0.snap, [{ op: 'delete_layout_object', layoutId: containerLay.id, objectId: containerObj.id }], 'Admin');
+    check('delete-container-refused', !negDel.ok && negDel.code === 'delete-container-object-unsupported', negDel.ok ? 'unexpected ok' : negDel.code);
+  }
+
+  // B1 regression: batched rename -> rename and rename -> delete must not leave stale [4, 5, L, 8] object-name index entries
+  const hasNameIndexEntry = (treeRoot, layId, objName) => {
+    const wantKey = Buffer.concat([catalogCollationWeights(objName), Buffer.of(0, 0, 0)]);
+    const idxNode = treeRoot.child(4, 5, layId, 8);
+    return Boolean(idxNode?.kvLong.some((e) => Buffer.from(e.key).equals(wantKey)));
+  };
+  const sB1 = makeSnap(localCreate.candidate);
+  const b1RenameRename = planDesignTransaction(
+    localCreate.candidate,
+    sB1.snap,
+    [
+      { op: 'update_layout_object', layoutId: chunkedLayoutId, objectId: createdObjId, name: 'MidName' },
+      { op: 'update_layout_object', layoutId: chunkedLayoutId, objectId: createdObjId, name: 'FinalName' },
+    ],
+    'Admin',
+  );
+  assert.equal(b1RenameRename.ok, true);
+  const b1Tree1 = buildTree(new FmpDatabase(bufferSource(b1RenameRename.candidate)).file, () => true);
+  check(
+    'b1-batched-rename-rename-cleans-index',
+    !hasNameIndexEntry(b1Tree1, chunkedLayoutId, 'PromotedBtn') &&
+      !hasNameIndexEntry(b1Tree1, chunkedLayoutId, 'MidName') &&
+      hasNameIndexEntry(b1Tree1, chunkedLayoutId, 'FinalName'),
+    `mid=${hasNameIndexEntry(b1Tree1, chunkedLayoutId, 'MidName')} final=${hasNameIndexEntry(b1Tree1, chunkedLayoutId, 'FinalName')}`,
+  );
+  const b1RenameDelete = planDesignTransaction(
+    localCreate.candidate,
+    sB1.snap,
+    [
+      { op: 'update_layout_object', layoutId: chunkedLayoutId, objectId: createdObjId, name: 'TempBeforeDel' },
+      { op: 'delete_layout_object', layoutId: chunkedLayoutId, objectId: createdObjId },
+    ],
+    'Admin',
+  );
+  assert.equal(b1RenameDelete.ok, true);
+  const b1Tree2 = buildTree(new FmpDatabase(bufferSource(b1RenameDelete.candidate)).file, () => true);
+  check(
+    'b1-batched-rename-delete-cleans-index',
+    !hasNameIndexEntry(b1Tree2, chunkedLayoutId, 'PromotedBtn') &&
+      !hasNameIndexEntry(b1Tree2, chunkedLayoutId, 'TempBeforeDel'),
+    `temp=${hasNameIndexEntry(b1Tree2, chunkedLayoutId, 'TempBeforeDel')}`,
+  );
+
+  // B2 regression: long-text object (Charts layout 22 object 49, stored under child 1) must be refused instead of silently ignored
+  const b2LongText = planDesignEdits(
+    s0.root,
+    s0.snap,
+    [{ op: 'update_layout_object', layoutId: 22, objectId: 49, label: 'Should Fail' }],
+    'Admin',
+  );
+  check('b2-long-text-label-refused', !b2LongText.ok && b2LongText.code === 'long-text-label-unsupported', b2LongText.ok ? 'unexpected ok' : b2LongText.code);
 }
 
 // ============================================================================
