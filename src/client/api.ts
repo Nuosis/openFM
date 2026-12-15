@@ -44,8 +44,11 @@ export interface WriteRecordResult {
 export interface Page {
   viewId?: string;
   revision?: string;
+  layoutId?: number;
   foundCount?: number;
   totalCount?: number;
+  offset?: number;
+  quickFind?: string;
   records: RecordData[];
   next?: string;
 }
@@ -258,6 +261,7 @@ export const inspect = (id: string, kind: string, nativeId: number, tableId?: nu
 export interface ViewRequest {
   layoutId: number;
   find: FindRequest | null;
+  quickFind?: string;
   sort: SortKey[];
   pageSize: number;
 }
@@ -310,33 +314,57 @@ export const applyDesignTransaction = (id: string, body: { operations: any[]; ex
 
 export interface RunButtonResult {
   executed: true;
+  mode?: 'native' | 'remote-fms';
   scriptId: number;
   scriptName: string;
   layoutId: number;
-  objectId: number;
+  objectId?: number;
+  trigger?: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad';
   generation: number;
   recordId?: number;
   modId?: number | null;
   values?: Record<string, string | number | null>;
   replayed?: boolean;
   navigateLayoutId?: number;
+  viewAs?: 'form' | 'list' | 'table';
+  navigateRecord?: 'first' | 'last' | 'next' | 'prev' | number;
+  showAllRecords?: boolean;
+  relatedTarget?: { occurrenceId: number; layoutId?: number };
   dialog?: { title: string; message: string; buttons: string[] };
   exitResult?: string | null;
+  scriptError?: string;
+  globalVariables?: Record<string, string>;
 }
 
-export const runButtonScript = (id: string, body: { layoutId: number; objectId: number; recordId?: number; expectedModId?: number; transactionId?: string }) =>
+export type RunTriggerResult = RunButtonResult | { executed: false; reason: 'no-trigger' };
+
+export const runButtonScript = (id: string, body: { layoutId: number; objectId: number; recordId?: number; expectedModId?: number; transactionId?: string; globalVariables?: Record<string, string> }) =>
   call<RunButtonResult>('POST', `${db(id)}/scripts/run-button`, body);
+
+export const runTriggerScript = (id: string, body: { trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad'; layoutId?: number; recordId?: number; globalVariables?: Record<string, string> }) =>
+  call<RunTriggerResult>('POST', `${db(id)}/scripts/run-trigger`, body);
+
+export const setSessionGlobal = (id: string, tableId: number, fieldId: number, value: string | number | null, repetition = 1) =>
+  call<{ tableId: number; fieldId: number; repetition: number; value: string | null }>('PUT', `${db(id)}/globals/${tableId}/${fieldId}`, { value, repetition });
 
 export async function openView(id: string, req: ViewRequest, signal?: AbortSignal): Promise<Page> {
   return normPage((await call<any>('POST', `${db(id)}/views`, req, signal)).data);
 }
 
-export async function updateView(id: string, viewId: string, change: { find?: FindRequest | null; sort?: SortKey[]; currentRecordId?: number }, signal?: AbortSignal): Promise<Page> {
+export async function updateView(id: string, viewId: string, change: { find?: FindRequest | null; quickFind?: string | null; showAll?: boolean; sort?: SortKey[]; currentRecordId?: number }, signal?: AbortSignal): Promise<Page> {
   return normPage((await call<any>('PATCH', `${db(id)}/views/${encodeURIComponent(viewId)}`, change, signal)).data);
 }
 
 export async function records(id: string, viewId: string, cursor: string | undefined, signal?: AbortSignal): Promise<Page> {
   return normPage((await call<any>('GET', `${db(id)}/views/${encodeURIComponent(viewId)}/records${q(cursor)}`, undefined, signal)).data, cursor);
+}
+
+export async function jumpRecords(id: string, viewId: string, target: 'last' | number, signal?: AbortSignal): Promise<Page> {
+  return normPage((await call<any>('GET', `${db(id)}/views/${encodeURIComponent(viewId)}/records?jump=${encodeURIComponent(String(target))}`, undefined, signal)).data);
+}
+
+export async function openRelatedView(id: string, viewId: string, body: { recordId: number; occurrenceId: number; targetLayoutId?: number; pageSize?: number }, signal?: AbortSignal): Promise<Page> {
+  return normPage((await call<any>('POST', `${db(id)}/views/${encodeURIComponent(viewId)}/related`, body, signal)).data);
 }
 
 export async function portal(id: string, viewId: string, recordId: number, objectId: number, cursor: string | undefined, signal?: AbortSignal): Promise<Page> {
@@ -394,8 +422,11 @@ function normPage(d: any, used?: string): Page {
   return {
     viewId: d?.viewId,
     revision: d?.revision === undefined ? undefined : String(d.revision),
+    layoutId: count(d?.layoutId),
     foundCount: count(d?.foundCount),
     totalCount: count(d?.totalCount),
+    offset: count(d?.offset),
+    quickFind: typeof d?.quickFind === 'string' ? d.quickFind : undefined,
     records: Array.isArray(list) ? list.map(normRecord) : [],
     next: nextOf(d, used),
   };

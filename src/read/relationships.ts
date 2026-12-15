@@ -5,7 +5,8 @@
 // - '=' matches keys as FileMaker's index does for the field type: text keys are case-insensitive, one key per
 //   return-separated line, empty never matches; numbers by exact decimal value; dates/times/timestamps by value.
 //   A multi-predicate relationship requires every predicate to match. '×' (cartesian) relates every record.
-// - A global on the left side reads the session's saved global (C1a never edits globals). A global, unstored
+// - A global on the left side reads the session's value: the scope's session global (U1-2) when the resolver is scoped
+//   and the scope set one, else the file's saved global. A global, unstored
 //   calculation, summary or container used as a match key on the right side is refused (FileMaker cannot index it).
 // - Stored text that cannot be typed as its field type is a decode error for any join that needs it.
 import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
@@ -13,6 +14,7 @@ import type { Cancellation, CatalogField, NativeRecord, NativeValue } from '../n
 import type { RelationshipSupport } from '../native/layouts.ts';
 import { pathBetween } from '../native/layouts.ts';
 import { ReadError, unsupported } from './errors.ts';
+import { overlayGlobalValues, sessionGlobals, type SessionGlobalStore } from './session-globals.ts';
 
 export interface Budget {
   /** Remaining record visits for this request; exhausting it is an explicit 429, never a partial answer. */
@@ -26,11 +28,15 @@ export const DEFAULT_LIMITS = {
 
 const caches = new WeakMap<Snapshot, Resolver>();
 
-/** The resolver for a snapshot (one per generation; caches table scans and key indexes). */
-export function resolverFor(snapshot: Snapshot): Resolver {
+/**
+ * The resolver for a snapshot (one per generation; caches table scans and key indexes). With a scope, a view of that
+ * resolver that reads the scope's session globals from `globalsStore` (default: the shared store) and shares the
+ * snapshot resolver's scans and indexes. Without a scope, the snapshot resolver itself (saved globals only).
+ */
+export function resolverFor(snapshot: Snapshot, scope?: string, globalsStore: SessionGlobalStore = sessionGlobals): Resolver {
   let r = caches.get(snapshot);
   if (!r) caches.set(snapshot, (r = new Resolver(snapshot)));
-  return r;
+  return scope === undefined ? r : r.forScope(scope, globalsStore);
 }
 
 /** Invalidate any cached Resolver for a snapshot whose underlying materialized tables were refreshed. */
@@ -59,17 +65,46 @@ export function matchKeys(values: NativeValue[], table: number, field: number, r
 
 export class Resolver {
   readonly snapshot: Snapshot;
-  private readonly tables = new Map<number, NativeRecord[]>();
-  private readonly byId = new Map<number, Map<number, NativeRecord>>();
-  private readonly text = new Map<number, Map<number, Map<number, string[]>>>();
-  private readonly indexes = new Map<string, Map<string, NativeRecord[]>>();
+  // Shared by a resolver and its scoped views. Indexes cover right-side (related) keys only, which are never globals,
+  // so a scope's session globals cannot change them.
+  private readonly tables: Map<number, NativeRecord[]>;
+  private readonly byId: Map<number, Map<number, NativeRecord>>;
+  private readonly text: Map<number, Map<number, Map<number, string[]>>>;
+  private readonly indexes: Map<string, Map<string, NativeRecord[]>>;
   readonly occurrenceTable: Map<number, number>;
   readonly relationships: Map<number, RelationshipSupport>;
+  /** Set on a scoped view: whose session globals `values` reads. */
+  readonly scope: string | undefined;
+  private readonly globalsStore: SessionGlobalStore | undefined;
 
-  constructor(snapshot: Snapshot) {
+  constructor(snapshot: Snapshot, scoped?: { base: Resolver; scope: string; globalsStore: SessionGlobalStore }) {
     this.snapshot = snapshot;
-    this.occurrenceTable = new Map(snapshot.catalog().occurrences.filter((o) => o.local).map((o) => [o.id, o.tableId]));
-    this.relationships = snapshot.presentation().relationships;
+    if (scoped) {
+      const b = scoped.base;
+      if (b.snapshot !== snapshot) throw new Error('a scoped resolver must share its base resolver\'s snapshot');
+      this.tables = b.tables;
+      this.byId = b.byId;
+      this.text = b.text;
+      this.indexes = b.indexes;
+      this.occurrenceTable = b.occurrenceTable;
+      this.relationships = b.relationships;
+      this.scope = scoped.scope;
+      this.globalsStore = scoped.globalsStore;
+    } else {
+      this.tables = new Map();
+      this.byId = new Map();
+      this.text = new Map();
+      this.indexes = new Map();
+      this.occurrenceTable = new Map(snapshot.catalog().occurrences.filter((o) => o.local).map((o) => [o.id, o.tableId]));
+      this.relationships = snapshot.presentation().relationships;
+      this.scope = undefined;
+      this.globalsStore = undefined;
+    }
+  }
+
+  /** A view reading `scope`'s session globals; shares this resolver's scans and indexes (values are read live). */
+  forScope(scope: string, globalsStore: SessionGlobalStore = sessionGlobals): Resolver {
+    return new Resolver(this.snapshot, { base: this, scope, globalsStore });
   }
 
   field(tableId: number, fieldId: number): CatalogField | undefined {
@@ -106,13 +141,19 @@ export class Resolver {
     return this.byId.get(tableId)!.get(id);
   }
 
-  /** Values of a field on a record: saved globals for global fields, stored values otherwise. */
+  /**
+   * Values of a field on a record. Global fields: the scope's session values over the saved globals on a scoped view
+   * (a session value needs no saved one), the saved globals otherwise. Other fields: stored values.
+   */
   values(tableId: number, fieldId: number, rec: NativeRecord | undefined): NativeValue[] {
     const f = this.field(tableId, fieldId);
     if (f?.global) {
       const g = this.snapshot.savedGlobals().get(tableId)?.get(fieldId);
-      if (!g || g.capability.status !== 'supported') throw unsupported('global', `saved global ${tableId}/${fieldId} is not available`);
-      return g.values;
+      const saved = g && g.capability.status === 'supported' ? g.values : undefined;
+      const overrides = this.scope !== undefined ? this.globalsStore?.get(this.scope, tableId, fieldId) : undefined;
+      if (overrides?.size) return overlayGlobalValues(saved ?? [], overrides, f.repetitions);
+      if (!saved) throw unsupported('global', `saved global ${tableId}/${fieldId} is not available`);
+      return saved;
     }
     return rec?.values.get(fieldId) ?? [];
   }

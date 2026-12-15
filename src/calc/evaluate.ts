@@ -17,7 +17,7 @@
 import type { Node } from '../../vendor/fmp12-calc/src/parser.ts';
 import { canonicalDecimal, compareDecimal } from '../native/values.ts';
 import type { NativeRecord } from '../native/types.ts';
-import { prepare, type FieldRef, type Prepared } from './capabilities.ts';
+import { JSON_TYPE_CONSTANTS, isScriptVariableName, prepare, type FieldRef, type Prepared } from './capabilities.ts';
 import { LIMITS, type CalcContext, type CalcValue } from './context.ts';
 
 export class CalcRefusal extends Error {
@@ -277,7 +277,15 @@ function evalNode(ctx: CalcContext, p: Prepared, n: Node): CalcValue {
         if (!ctx.view) throw new CalcRefusal('get-requires-found-set-context');
         return num(String(n.param === 'RecordNumber' ? ctx.view.recordNumber : ctx.view.foundCount));
       }
-      throw new CalcRefusal('get-function-not-supported');
+      return scriptGet(ctx, n.param);
+    case 'var': {
+      // Wave U1A: only script-mode preparation admits var nodes ($local / $$global and JSON type constants).
+      const lower = n.name.toLowerCase();
+      const jsonType = JSON_TYPE_CONSTANTS.get(lower);
+      if (jsonType !== undefined) return num(String(jsonType));
+      if (!isScriptVariableName(n.name)) throw new CalcRefusal('unbound-name');
+      return ctx.variables?.get(lower) ?? NULL;
+    }
     case 'field': {
       const ref = p.refs.get(n);
       if (!ref) throw new CalcRefusal('field-unbound');
@@ -344,11 +352,426 @@ function evalNode(ctx: CalcContext, p: Prepared, n: Node): CalcValue {
         case 'Lower': { const t = asText(evalNode(ctx, p, args[0])).toLowerCase(); return t ? { t: 'text', v: t } : NULL; }
         case 'Trim': { const t = asText(evalNode(ctx, p, args[0])).replace(/^ +| +$/g, ''); return t ? { t: 'text', v: t } : NULL; }
       }
-      throw new CalcRefusal('function-not-supported');
+      return scriptFunction(ctx, p, n.name, args);
     }
     default:
       throw new CalcRefusal('formula-node-not-supported');
   }
+}
+
+// ---- Wave U1A script-mode Get parameters and functions ----
+// Admitted only by prepare(..., { scriptMode: true }) (capabilities.ts SCRIPT_GET_PARAMS / SCRIPT_FUNCTIONS).
+// Declared semantics, FileMaker parity NOT ASSESSED: text positions count Unicode code points; Position and
+// PatternCount match case-insensitively (PatternCount counts overlapping matches); Substitute is case-sensitive;
+// value lists split on CR, LF or CRLF and drop one trailing empty value; Round is half away from zero; Mod takes the
+// divisor's sign; JSON output is compact with object keys sorted; malformed JSON yields FileMaker's "? ..." error text.
+// Get ( CurrentDate / CurrentTime / CurrentTimestamp ) read the frozen evaluation time in UTC (no client time zone
+// is known); Get ( SystemPlatform ) is 4 (FileMaker WebDirect, the closest browser-client platform).
+
+const textValue = (t: string): CalcValue => {
+  if (t.length > LIMITS.maxTextLength) throw new CalcRefusal('text-size-budget');
+  return t === '' ? NULL : { t: 'text', v: t };
+};
+
+function scriptGet(ctx: CalcContext, param: string): CalcValue {
+  const h = ctx.host;
+  switch (param) {
+    case 'ScriptParameter': return textValue(h.scriptParameter ?? '');
+    case 'ScriptResult': return textValue(h.scriptResult ?? '');
+    case 'LastError': return num(String(h.lastError ?? 0));
+    case 'LayoutName':
+      if (h.layoutName === undefined) throw new CalcRefusal('get-layout-name-unavailable');
+      return textValue(h.layoutName);
+    case 'TotalRecordCount':
+      if (h.totalRecordCount === undefined) throw new CalcRefusal('get-total-record-count-unavailable');
+      return num(String(h.totalRecordCount));
+    case 'SystemPlatform': return num('4');
+    case 'CurrentDate': case 'CurrentTime': case 'CurrentTimestamp': {
+      const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ctx.evaluationTime);
+      if (!m) throw new CalcRefusal('evaluation-time-unavailable');
+      if (param === 'CurrentDate') return { t: 'date', v: m[1] };
+      if (param === 'CurrentTime') return { t: 'time', v: m[2] };
+      return { t: 'timestamp', v: `${m[1]} ${m[2]}` };
+    }
+  }
+  throw new CalcRefusal('get-function-not-supported');
+}
+
+const chars = (t: string): string[] => Array.from(t);
+const lowerChars = (t: string): string[] => Array.from(t, (c) => c.toLowerCase());
+
+/** Integer argument (truncated toward zero); empty is 0. Bounded to a safe range. */
+function intArg(v: CalcValue): number {
+  const d = asNumber(v);
+  if (d === undefined) return 0;
+  const i = d.split('.')[0];
+  const n = Number(i === '-0' ? '0' : i);
+  if (!Number.isSafeInteger(n)) throw new CalcRefusal('integer-argument-range');
+  return n;
+}
+
+function splitValues(t: string): string[] {
+  if (t === '') return [];
+  const out = t.split(/\r\n|\r|\n/);
+  if (out.length && out[out.length - 1] === '') out.pop();
+  return out;
+}
+const joinValues = (vs: string[]): CalcValue => textValue(vs.length ? vs.join('\r') + '\r' : '');
+
+function matchAt(hay: string[], needle: string[], at: number): boolean {
+  for (let j = 0; j < needle.length; j++) if (hay[at + j] !== needle[j]) return false;
+  return true;
+}
+
+function position(text: string, search: string, start: number, occurrence: number): number {
+  const hay = lowerChars(text), needle = lowerChars(search);
+  if (!needle.length || occurrence === 0 || start < 1 || start > hay.length) return 0;
+  let seen = 0;
+  if (occurrence > 0) {
+    for (let i = start - 1; i + needle.length <= hay.length; i++) if (matchAt(hay, needle, i) && ++seen === occurrence) return i + 1;
+  } else {
+    for (let i = Math.min(start - 1, hay.length - needle.length); i >= 0; i--) if (matchAt(hay, needle, i) && ++seen === -occurrence) return i + 1;
+  }
+  return 0;
+}
+
+/** Round a decimal to `places` fractional digits (negative: tens, hundreds, ...). */
+function roundDecimal(d: string, places: number, mode: 'round' | 'floor' | 'ceiling'): string {
+  if (Math.abs(places) > 400) throw new CalcRefusal('round-places-range');
+  const { n, s } = parts(d);
+  if (s <= places) return d;
+  const div = 10n ** BigInt(s - places);
+  let q = n / div;
+  const r = n % div;
+  if (mode === 'round') { if ((r < 0n ? -r : r) * 2n >= div) q += n < 0n ? -1n : 1n; }
+  else if (mode === 'floor') { if (r < 0n) q -= 1n; }
+  else if (r > 0n) q += 1n;
+  return places >= 0 ? text(q, places) : text(q * 10n ** BigInt(-places), 0);
+}
+
+function modDecimal(a: string, b: string): string {
+  const x = parts(a), y = parts(b);
+  const s = Math.max(x.s, y.s);
+  const X = x.n * 10n ** BigInt(s - x.s), Y = y.n * 10n ** BigInt(s - y.s);
+  if (Y === 0n) throw new CalcRefusal('division-by-zero');
+  let r = X % Y;
+  if (r !== 0n && (r < 0n) !== (Y < 0n)) r += Y;
+  return text(r, s);
+}
+
+function getAsNumber(v: CalcValue): CalcValue {
+  if (v.t === 'number' || v.t === 'null') return v;
+  const t = asText(v);
+  const exact = canonicalDecimal(t.trim());
+  if (exact !== undefined) return num(exact);
+  let digits = '', dot = false, neg = false;
+  for (const c of t) {
+    if (c >= '0' && c <= '9') digits += c;
+    else if (c === '.' && !dot) { dot = true; digits += digits ? '.' : '0.'; }
+    else if (c === '-' && !/\d/.test(digits)) neg = true;
+  }
+  if (!/\d/.test(digits)) return NULL;
+  const d = canonicalDecimal((neg ? '-' : '') + digits.replace(/\.$/, ''));
+  return d === undefined ? NULL : num(d);
+}
+
+// ---- JSON (bounded) ----
+const MAX_JSON_DEPTH = 64;
+class JsonRaw {
+  readonly raw: string;
+  constructor(raw: string) { this.raw = raw; }
+}
+type Json = null | boolean | number | string | JsonRaw | Json[] | { [k: string]: Json };
+type JsonResult = { ok: true; value: Json } | { ok: false; error: string };
+
+function jsonDepth(t: string): number {
+  let depth = 0, max = 0, inStr = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{' || c === '[') { if (++depth > max) max = depth; }
+    else if (c === '}' || c === ']') depth--;
+  }
+  return max;
+}
+
+function parseJson(t: string): JsonResult {
+  if (t.length > LIMITS.maxTextLength) throw new CalcRefusal('text-size-budget');
+  if (jsonDepth(t) > MAX_JSON_DEPTH) throw new CalcRefusal('json-depth-budget');
+  try {
+    return { ok: true, value: JSON.parse(t) as Json };
+  } catch (e) {
+    return { ok: false, error: `? ${e instanceof Error ? e.message : 'Invalid JSON'}` };
+  }
+}
+
+function serializeJson(v: Json, depth = 0): string {
+  if (depth > MAX_JSON_DEPTH) throw new CalcRefusal('json-depth-budget');
+  if (v === null) return 'null';
+  if (v instanceof JsonRaw) return v.raw;
+  if (typeof v === 'string' || typeof v === 'boolean') return JSON.stringify(v);
+  if (typeof v === 'number') return Number.isFinite(v) ? (canonicalDecimal(String(v)) ?? String(v)) : 'null';
+  if (Array.isArray(v)) return `[${v.map((x) => serializeJson(x, depth + 1)).join(',')}]`;
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${serializeJson(v[k], depth + 1)}`).join(',')}}`;
+}
+
+/** "a.b[2].c", "[0]", "" (root) -> path. */
+function jsonPath(key: string): (string | number)[] | undefined {
+  const out: (string | number)[] = [];
+  const re = /\[(\d+)\]|\.?([^.[\]]+)/y;
+  let i = 0;
+  while (i < key.length) {
+    re.lastIndex = i;
+    const m = re.exec(key);
+    if (!m || m[0] === '') return undefined;
+    out.push(m[1] !== undefined ? Number(m[1]) : m[2]);
+    i = re.lastIndex;
+  }
+  return out;
+}
+
+function jsonAt(root: Json, path: (string | number)[]): Json | undefined {
+  let cur: Json | undefined = root;
+  for (const k of path) {
+    if (cur === null || cur === undefined || typeof cur !== 'object' || cur instanceof JsonRaw) return undefined;
+    if (typeof k === 'number') { if (!Array.isArray(cur)) return undefined; cur = cur[k]; }
+    else { if (Array.isArray(cur) || !Object.hasOwn(cur, k)) return undefined; cur = (cur as Record<string, Json>)[k]; }
+  }
+  return cur;
+}
+
+function jsonToCalc(v: Json | undefined): CalcValue {
+  if (v === undefined || v === null) return NULL;
+  if (typeof v === 'string') return textValue(v);
+  if (typeof v === 'boolean') return num(v ? '1' : '0');
+  if (typeof v === 'number') return Number.isFinite(v) ? num(canonicalDecimal(String(v)) ?? '0') : NULL;
+  return textValue(serializeJson(v));
+}
+const jsonText = (v: Json): string => (typeof v === 'string' ? v : serializeJson(v));
+
+function jsonContainer(ctx: CalcContext, p: Prepared, jsonArg: Node, key: Node | undefined): JsonResult & { path?: (string | number)[] } {
+  const parsed = parseJson(asText(evalNode(ctx, p, jsonArg)));
+  if (!parsed.ok) return parsed;
+  const path = jsonPath(key ? asText(evalNode(ctx, p, key)) : '');
+  if (!path) return { ok: false, error: '? Invalid JSON key' };
+  return { ...parsed, path };
+}
+
+function jsonSetValue(value: CalcValue, type: number): JsonResult {
+  switch (type) {
+    case 1: return { ok: true, value: asText(value) };
+    case 2: {
+      const d = asNumber(value);
+      return { ok: true, value: d === undefined ? null : new JsonRaw(d) };
+    }
+    case 5: return { ok: true, value: truthy(value) };
+    case 6: return { ok: true, value: null };
+    case 0: case 3: case 4: {
+      const t = asText(value);
+      if (t === '' && type !== 0) return { ok: true, value: type === 3 ? {} : [] };
+      const parsed = parseJson(t);
+      if (!parsed.ok) return parsed;
+      if (type === 3 && (parsed.value === null || typeof parsed.value !== 'object' || Array.isArray(parsed.value))) return { ok: false, error: '? Value is not a JSON object' };
+      if (type === 4 && !Array.isArray(parsed.value)) return { ok: false, error: '? Value is not a JSON array' };
+      return parsed;
+    }
+  }
+  throw new CalcRefusal('json-type-unsupported');
+}
+
+function jsonSet(root: Json, path: (string | number)[], value: Json): Json | undefined {
+  if (!path.length) return value;
+  const fresh = (k: string | number): Json => (typeof k === 'number' ? [] : {});
+  let base: Json = root === null || typeof root !== 'object' || root instanceof JsonRaw ? fresh(path[0]) : root;
+  const top = base;
+  for (let i = 0; i < path.length; i++) {
+    const k = path[i];
+    const last = i === path.length - 1;
+    if (typeof k === 'number') {
+      if (!Array.isArray(base)) return undefined;
+      if (k > 100_000) throw new CalcRefusal('json-index-budget');
+      while (base.length < k) base.push(null);
+      if (last) base[k] = value;
+      else {
+        const nx: Json = base[k];
+        base[k] = nx !== null && typeof nx === 'object' && !(nx instanceof JsonRaw) && Array.isArray(nx) === (typeof path[i + 1] === 'number') ? nx : fresh(path[i + 1]);
+        base = base[k];
+      }
+    } else {
+      if (Array.isArray(base) || base === null || typeof base !== 'object' || base instanceof JsonRaw) return undefined;
+      const obj = base as Record<string, Json>;
+      if (last) obj[k] = value;
+      else {
+        const nx: Json | undefined = Object.hasOwn(obj, k) ? obj[k] : undefined;
+        obj[k] = nx !== undefined && nx !== null && typeof nx === 'object' && !(nx instanceof JsonRaw) && Array.isArray(nx) === (typeof path[i + 1] === 'number') ? nx : fresh(path[i + 1]);
+        base = obj[k];
+      }
+    }
+  }
+  return top;
+}
+
+function scriptFunction(ctx: CalcContext, p: Prepared, name: string, args: Node[]): CalcValue {
+  const arity = (min: number, max = min) => { if (args.length < min || args.length > max) throw new CalcRefusal(`${name}-arity`); };
+  const T = (i: number) => asText(evalNode(ctx, p, args[i]));
+  const I = (i: number) => intArg(evalNode(ctx, p, args[i]));
+  if (args.length === 0 && JSON_TYPE_CONSTANTS.has(name.toLowerCase())) return num(String(JSON_TYPE_CONSTANTS.get(name.toLowerCase())));
+  switch (name) {
+    case 'Left': { arity(2); const c = chars(T(0)); return textValue(c.slice(0, Math.max(0, I(1))).join('')); }
+    case 'Right': { arity(2); const c = chars(T(0)); const k = Math.max(0, I(1)); return textValue(k ? c.slice(-k).join('') : ''); }
+    case 'Middle': {
+      arity(3);
+      const c = chars(T(0));
+      const start = Math.max(1, I(1)), k = Math.max(0, I(2));
+      return textValue(c.slice(start - 1, start - 1 + k).join(''));
+    }
+    case 'Position': { arity(4); return num(String(position(T(0), T(1), I(2), I(3)))); }
+    case 'PatternCount': {
+      arity(2);
+      const hay = lowerChars(T(0)), needle = lowerChars(T(1));
+      let count = 0;
+      if (needle.length) for (let i = 0; i + needle.length <= hay.length; i++) { if ((i & 1023) === 0) step(ctx); if (matchAt(hay, needle, i)) count++; }
+      return num(String(count));
+    }
+    case 'Substitute': {
+      if (args.length < 2) throw new CalcRefusal('Substitute-arity');
+      let t = T(0);
+      const pairs: [Node, Node][] = [];
+      if (args.length === 3 && args[1].k !== 'call') pairs.push([args[1], args[2]]);
+      else if (args.length === 3 && args[1].k === 'call' && args[1].name !== '[]') pairs.push([args[1], args[2]]);
+      else for (const a of args.slice(1)) {
+        if (a.k !== 'call' || a.name !== '[]' || a.args.length !== 2) throw new CalcRefusal('Substitute-arity');
+        pairs.push([a.args[0], a.args[1]]);
+      }
+      for (const [s, r] of pairs) {
+        const search = asText(evalNode(ctx, p, s)), repl = asText(evalNode(ctx, p, r));
+        if (search === '') continue;
+        const parts = t.split(search);
+        if (t.length + (parts.length - 1) * Math.max(0, repl.length - search.length) > LIMITS.maxTextLength) throw new CalcRefusal('text-size-budget');
+        t = parts.join(repl);
+      }
+      return textValue(t);
+    }
+    case 'ValueCount': { arity(1); return num(String(splitValues(T(0)).length)); }
+    case 'GetValue': { arity(2); const v = splitValues(T(0))[I(1) - 1]; return textValue(v ?? ''); }
+    case 'LeftValues': { arity(2); return joinValues(splitValues(T(0)).slice(0, Math.max(0, I(1)))); }
+    case 'RightValues': { arity(2); const vs = splitValues(T(0)); const k = Math.max(0, I(1)); return joinValues(k ? vs.slice(-k) : []); }
+    case 'MiddleValues': {
+      arity(3);
+      const vs = splitValues(T(0));
+      const start = Math.max(1, I(1)), k = Math.max(0, I(2));
+      return joinValues(vs.slice(start - 1, start - 1 + k));
+    }
+    case 'FilterValues': {
+      arity(2);
+      const keep = new Set(splitValues(T(1)).map((v) => v.toLowerCase()));
+      return joinValues(splitValues(T(0)).filter((v) => keep.has(v.toLowerCase())));
+    }
+    case 'Char': {
+      arity(1);
+      const d = asNumber(evalNode(ctx, p, args[0]));
+      if (d === undefined) return NULL;
+      let n = BigInt(d.split('.')[0].replace('-', ''));
+      let out = '';
+      while (n > 0n) {
+        const cp = Number(n % 100000n);
+        n /= 100000n;
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) throw new CalcRefusal('char-code-range');
+        if (cp) out += String.fromCodePoint(cp);
+        if (out.length > LIMITS.maxTextLength) throw new CalcRefusal('text-size-budget');
+      }
+      return textValue(out);
+    }
+    case 'Code': {
+      arity(1);
+      const c = chars(T(0));
+      if (!c.length) return NULL;
+      if (c.length > 10_000) throw new CalcRefusal('text-size-budget');
+      let n = 0n;
+      for (let i = c.length - 1; i >= 0; i--) n = n * 100000n + BigInt(c[i].codePointAt(0)!);
+      return num(n.toString());
+    }
+    case 'Mod': {
+      arity(2);
+      const a = asNumber(evalNode(ctx, p, args[0])), b = asNumber(evalNode(ctx, p, args[1]));
+      if (b === undefined) throw new CalcRefusal('division-by-zero');
+      return num(modDecimal(a ?? '0', b));
+    }
+    case 'Round': {
+      arity(2);
+      const a = asNumber(evalNode(ctx, p, args[0]));
+      return a === undefined ? NULL : num(roundDecimal(a, I(1), 'round'));
+    }
+    case 'Ceiling': case 'Floor': {
+      arity(1);
+      const a = asNumber(evalNode(ctx, p, args[0]));
+      return a === undefined ? NULL : num(roundDecimal(a, 0, name === 'Floor' ? 'floor' : 'ceiling'));
+    }
+    case 'Min': case 'Max': {
+      if (!args.length) throw new CalcRefusal(`${name}-arity`);
+      let best: string | undefined;
+      for (const a of args) {
+        const v = asNumber(evalNode(ctx, p, a));
+        if (v === undefined) continue;
+        if (best === undefined || (name === 'Min' ? compareDecimal(v, best) < 0 : compareDecimal(v, best) > 0)) best = v;
+      }
+      return best === undefined ? NULL : num(best);
+    }
+    case 'Exact': { arity(2); return bool(T(0) === T(1)); }
+    case 'GetAsText': { arity(1); return textValue(T(0)); }
+    case 'GetAsNumber': { arity(1); return getAsNumber(evalNode(ctx, p, args[0])); }
+    case 'Choose': {
+      if (args.length < 2) throw new CalcRefusal('Choose-arity');
+      const i = I(0);
+      return i >= 0 && i + 1 < args.length ? evalNode(ctx, p, args[i + 1]) : NULL;
+    }
+    case 'JSONGetElement': {
+      arity(2);
+      const c = jsonContainer(ctx, p, args[0], args[1]);
+      if (!c.ok) return textValue(c.error);
+      return jsonToCalc(jsonAt(c.value, c.path!));
+    }
+    case 'JSONListKeys': case 'JSONListValues': {
+      arity(2);
+      const c = jsonContainer(ctx, p, args[0], args[1]);
+      if (!c.ok) return textValue(c.error);
+      const at = jsonAt(c.value, c.path!);
+      if (at === undefined || at === null || typeof at !== 'object' || at instanceof JsonRaw) return textValue('? Element is not an object or array');
+      if (name === 'JSONListKeys') return textValue((Array.isArray(at) ? at.map((_, i) => String(i)) : Object.keys(at).sort()).join('\r'));
+      const vals = Array.isArray(at) ? at : Object.keys(at).sort().map((k) => (at as Record<string, Json>)[k]);
+      return textValue(vals.map(jsonText).join('\r'));
+    }
+    case 'JSONSetElement': {
+      if (args.length < 2) throw new CalcRefusal('JSONSetElement-arity');
+      const triples: [Node, Node, Node][] = [];
+      if (args.length === 4 && !(args[1].k === 'call' && args[1].name === '[]')) triples.push([args[1], args[2], args[3]]);
+      else for (const a of args.slice(1)) {
+        if (a.k !== 'call' || a.name !== '[]' || a.args.length !== 3) throw new CalcRefusal('JSONSetElement-arity');
+        triples.push([a.args[0], a.args[1], a.args[2]]);
+      }
+      const src = T(0);
+      let root: Json;
+      if (src.trim() === '') root = null;
+      else {
+        const parsed = parseJson(src);
+        if (!parsed.ok) return textValue(parsed.error);
+        root = parsed.value;
+      }
+      for (const [k, v, ty] of triples) {
+        const path = jsonPath(asText(evalNode(ctx, p, k)));
+        if (!path) return textValue('? Invalid JSON key');
+        const value = jsonSetValue(evalNode(ctx, p, v), intArg(evalNode(ctx, p, ty)));
+        if (!value.ok) return textValue(value.error);
+        const next = jsonSet(root, path, value.value);
+        if (next === undefined) return textValue('? Key does not match the JSON structure');
+        root = next;
+      }
+      return textValue(root === null ? '{}' : serializeJson(root));
+    }
+    case '[]': throw new CalcRefusal('bracket-list-outside-function');
+  }
+  throw new CalcRefusal('function-not-supported');
 }
 
 /** Evaluate an admitted formula in a context. */

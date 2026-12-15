@@ -213,7 +213,7 @@ const PORTAL = fixture('fixtures/originals/PortalSec-schema.fmp12');
   const gtlCalc = { kind: 'button', action: { stepId: 6, step: 'Go to Layout', params: { layoutDestination: 'name', layoutCalculation: '"X"' } } };
   report.check(S, 'Go to Layout by calculation stays refused', objectKindCapability(gtlCalc).status === 'unsupported' && buttonNavigation(gtlCalc.action) === undefined, {});
   const gtrr = { kind: 'button', action: { stepId: 74, step: 'Go to Related Record', params: { tableOccurrence: { id: 131, name: 'Children' }, useLayout: true, layout: { id: 2, name: 'L' }, newWindow: true } } };
-  report.check(S, 'Go to Related Record: decodes navigation target but remains unsupported until related found-set navigation exists', objectKindCapability(gtrr).status === 'unsupported' && JSON.stringify(buttonNavigation(gtrr.action)) === '{"kind":"related","occurrenceId":131,"layoutId":2,"newWindow":true}', { cap: objectKindCapability(gtrr), nav: buttonNavigation(gtrr.action) });
+  report.check(S, 'Go to Related Record: decodes navigation target and is supported', objectKindCapability(gtrr).status === 'supported' && JSON.stringify(buttonNavigation(gtrr.action)) === '{"kind":"related","occurrenceId":131,"layoutId":2,"newWindow":true}', { cap: objectKindCapability(gtrr), nav: buttonNavigation(gtrr.action) });
   const seg = { kind: 'popover-button' };
   report.check(S, 'popover button without action supported', objectKindCapability(seg).status === 'supported', {});
   const toks = mergeTokens('<<A::B>> <<C>> <<##>> <<@@>> <<$x>> <<::>>');

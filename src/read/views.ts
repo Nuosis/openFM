@@ -140,6 +140,83 @@ export function realTemporal(v: string): boolean {
  */
 export const noDigits = (raw: string) => !/[0-9]/.test(raw);
 
+// ---- Quick Find ----
+
+export const QUICK_FIND_LIMITS = { maxQueryLength: 256, maxTokens: 6 } as const;
+
+/** Whitespace-separated tokens; a double-quoted run is one phrase token (an unclosed quote runs to the end). */
+export function quickFindTokens(query: string): string[] {
+  const q = query.trim();
+  if (q.length > QUICK_FIND_LIMITS.maxQueryLength) throw invalid(`Quick Find text is limited to ${QUICK_FIND_LIMITS.maxQueryLength} characters`);
+  const out: string[] = [];
+  const re = /"([^"]*)"?|(\S+)/g;
+  for (let m = re.exec(q); m; m = re.exec(q)) {
+    const t = (m[1] ?? m[2] ?? '').trim();
+    if (t) out.push(t);
+  }
+  if (out.length > QUICK_FIND_LIMITS.maxTokens) throw invalid(`Quick Find takes at most ${QUICK_FIND_LIMITS.maxTokens} words or phrases`);
+  return out;
+}
+
+function quickCriterion(token: string, f: { occurrenceId: number; fieldId: number; type: string }): Criterion | undefined {
+  const { occurrenceId, fieldId, type } = f;
+  if (type === 'text') return { occurrenceId, fieldId, op: 'contains', value: token };
+  if (type === 'number') return canonicalDecimal(token) !== undefined ? { occurrenceId, fieldId, op: '=', value: token } : undefined;
+  if (type === 'date' || type === 'time' || type === 'timestamp') return ISO[type].test(token) && realTemporal(token) ? { occurrenceId, fieldId, op: '=', value: token } : undefined;
+  return undefined;
+}
+
+/**
+ * Quick Find over a layout's searchable fields (layout order): every token must match at least one field
+ * ({and: [{or: ...} per token]}). Text fields use 'contains'; number fields '=' when the token is a decimal;
+ * date/time/timestamp fields '=' when the token is a valid ISO value of that type. Each token's OR list is capped
+ * at max(1, floor(maxCriteria / tokens)) applicable fields in layout order, so the result always passes parseFind.
+ * A token no field can take matches no record (an empty/not-empty contradiction on the first field). Returns
+ * undefined for an empty query (clears Quick Find).
+ */
+export function buildQuickFindGroup(
+  query: string,
+  searchableFields: ReadonlyArray<{ occurrenceId: number; fieldId: number; type: string }>,
+): FindGroup | undefined {
+  if (typeof query !== 'string') throw invalid('Quick Find text must be a string');
+  const tokens = quickFindTokens(query);
+  if (!tokens.length) return undefined;
+  if (!searchableFields.length) throw invalid('This layout has no fields Quick Find can search');
+  const cap = Math.max(1, Math.floor(VIEW_LIMITS.maxCriteria / tokens.length));
+  const groups: FindNode[] = tokens.map((token) => {
+    const or: Criterion[] = [];
+    for (const f of searchableFields) {
+      if (or.length >= cap) break;
+      const c = quickCriterion(token, f);
+      if (c) or.push(c);
+    }
+    if (or.length) return { or };
+    const { occurrenceId, fieldId } = searchableFields[0];
+    return { and: [{ occurrenceId, fieldId, op: 'empty' }, { occurrenceId, fieldId, op: 'not-empty' }] };
+  });
+  return { and: groups };
+}
+
+/** Record ids from `ids` (order kept) that are in `allowIds`: a GTRR / restricted found set. */
+export function filterByRecordIds(ids: readonly number[], allowIds: ReadonlySet<number>): number[] {
+  return ids.filter((id) => allowIds.has(id));
+}
+
+/** Show All on a candidate revision: drops find, Quick Find and any record-id restriction (the caller recomputes). */
+export function clearViewFilters(candidate: View): View {
+  delete candidate.find;
+  delete candidate.quickFind;
+  delete candidate.restrictRecordIds;
+  return candidate;
+}
+
+/** Offset of the page holding the 1-based record index (clamped to 1..foundCount); 0 when empty. */
+export function pageOffsetForIndex(foundCount: number, pageSize: number, oneBasedIndex: number): number {
+  if (foundCount <= 0 || pageSize <= 0) return 0;
+  const i = Math.min(foundCount, Math.max(1, Math.trunc(Number.isFinite(oneBasedIndex) ? oneBasedIndex : 1)));
+  return Math.floor((i - 1) / pageSize) * pageSize;
+}
+
 // ---- matching ----
 
 function words(s: string): string[] {
@@ -252,6 +329,10 @@ export interface View {
   /** For a staged revision: the revisionId it was staged from. */
   baseRevisionId?: string;
   find?: FindGroup;
+  /** Quick Find text currently applied (its group is ANDed with `find` by the caller). */
+  quickFind?: string;
+  /** GTRR / restricted found set: only these record ids may appear in foundIds. Show All clears it. */
+  restrictRecordIds?: readonly number[];
   sort: SortKey[];
   pageSize: number;
   foundIds: number[];
@@ -289,7 +370,7 @@ export class ViewStore {
    * resolve to another revision) and the revisionId it was staged from (compare-and-swap base).
    */
   stageRevision(base: View): View {
-    return { ...base, sort: [...base.sort], revision: base.revision + 1, revisionId: randomBytes(12).toString('base64url'), baseRevisionId: base.revisionId, lastUsed: Date.now() };
+    return { ...base, sort: [...base.sort], ...(base.restrictRecordIds ? { restrictRecordIds: [...base.restrictRecordIds] } : {}), revision: base.revision + 1, revisionId: randomBytes(12).toString('base64url'), baseRevisionId: base.revisionId, lastUsed: Date.now() };
   }
 
   /**
@@ -329,6 +410,22 @@ export class ViewStore {
     const body = Buffer.from(JSON.stringify({ v: view.id, r: view.revisionId, g: view.generation, k: kind, o: offset, ...extra })).toString('base64url');
     const mac = createHmac('sha256', this.key).update(view.scope).update('\u0000').update(body).digest('base64url').slice(0, 32);
     return `${body}.${mac}`;
+  }
+
+  /** Records cursor starting at `offset` (clamped into the found set), for jump-to-record and Last. */
+  cursorForOffset(view: View, offset: number): string {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw invalid('offset must be a non-negative integer');
+    return this.cursor(view, 'records', Math.min(offset, Math.max(0, view.foundIds.length - 1)));
+  }
+
+  /** Records cursor for the page holding the 1-based record index (clamped to 1..foundCount). */
+  cursorForRecordIndex(view: View, oneBasedIndex: number): string {
+    return this.cursor(view, 'records', pageOffsetForIndex(view.foundIds.length, view.pageSize, oneBasedIndex));
+  }
+
+  /** Records cursor for the page holding the last found record. */
+  lastRecordCursor(view: View): string {
+    return this.cursorForRecordIndex(view, view.foundIds.length);
   }
 
   readCursor(view: View, kind: string, cursor: string | undefined, extra: Record<string, number> = {}): number {

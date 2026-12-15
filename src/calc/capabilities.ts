@@ -22,6 +22,31 @@ export const GET_PARAMS = new Set(['AccountPrivilegeSetName', 'WindowMode', 'Rec
 export const BINARY = new Set(['+', '-', '*', '&', '=', '≠', '<>', '<', '>', '≤', '<=', '≥', '>=', 'and', 'or', 'xor']);
 export const UNARY = new Set(['-', 'not', '+']);
 
+/**
+ * Wave U1A script mode (PrepareOptions.scriptMode): pure, deterministic text/number/value-list/JSON functions,
+ * Get parameters of a running script, division and $local / $$global variables. Admitted only for formulas of
+ * script steps and button/trigger parameters; ordinary layout/field formulas keep the C1a/C1b allowlist above.
+ */
+export const SCRIPT_FUNCTIONS = new Set([
+  'Left', 'Right', 'Middle', 'Position', 'PatternCount', 'Substitute',
+  'ValueCount', 'GetValue', 'LeftValues', 'RightValues', 'MiddleValues', 'FilterValues',
+  'Char', 'Code', 'Mod', 'Round', 'Ceiling', 'Floor', 'Min', 'Max', 'Exact',
+  'GetAsText', 'GetAsNumber', 'Choose',
+  'JSONGetElement', 'JSONSetElement', 'JSONListKeys', 'JSONListValues',
+  // Bracketed argument lists: Substitute ( t ; [ a ; b ] ; [ c ; d ] ), JSONSetElement ( j ; [ k ; v ; type ] ; ... ).
+  '[]',
+]);
+export const SCRIPT_GET_PARAMS = new Set([
+  'ScriptParameter', 'ScriptResult', 'LastError', 'LayoutName', 'TotalRecordCount',
+  'AccountName', 'CurrentDate', 'CurrentTime', 'CurrentTimestamp', 'SystemPlatform',
+]);
+/** JSON type constants (JSONSetElement's type argument), parsed as bare names. */
+export const JSON_TYPE_CONSTANTS: ReadonlyMap<string, number> = new Map([
+  ['jsonraw', 0], ['jsonstring', 1], ['jsonnumber', 2], ['jsonobject', 3], ['jsonarray', 4], ['jsonboolean', 5], ['jsonnull', 6],
+]);
+/** `$local` / `$$global` script variable name (no repetition suffix). */
+export const isScriptVariableName = (name: string): boolean => /^\$\$?[^\s$\[\]]+$/.test(name);
+
 export interface FieldRef {
   occurrenceId: number;
   tableId: number;
@@ -64,21 +89,28 @@ function names(snapshot: Snapshot, contextOcc: number) {
 export interface PrepareOptions {
   /** Enable record-access policy calculation extras (Get(AccountName) and division '/'). */
   allowPolicyExtras?: boolean;
+  /**
+   * Wave U1A: a script step / button / trigger formula. Admits SCRIPT_GET_PARAMS, SCRIPT_FUNCTIONS, division '/',
+   * JSON type constants and `$var` / `$$var` references (evaluated from CalcContext.variables). Without it, prepare()
+   * behaves exactly as before.
+   */
+  scriptMode?: boolean;
 }
 
 /** Parse and bind a formula in a context occurrence; cached per snapshot. */
 export function prepare(snapshot: Snapshot, text: string, contextOcc: number, opts?: PrepareOptions): Preparation {
   let m = cache.get(snapshot);
   if (!m) cache.set(snapshot, (m = new Map()));
-  const key = `${opts?.allowPolicyExtras ? 'P:' : 'C:'}${contextOcc}\u0000${text}`;
+  const script = opts?.scriptMode === true;
+  const key = `${opts?.allowPolicyExtras ? 'P:' : 'C:'}${script ? 'S:' : ''}${contextOcc}\u0000${text}`;
   const hit = m.get(key);
   if (hit) return hit;
-  const result = bind(snapshot, text, contextOcc, opts?.allowPolicyExtras === true);
+  const result = bind(snapshot, text, contextOcc, opts?.allowPolicyExtras === true, script);
   m.set(key, result);
   return result;
 }
 
-function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyExtras: boolean): Preparation {
+function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyExtras: boolean, scriptMode = false): Preparation {
   if (/<(Field|Table|Function) Missing>/.test(text)) return { status: 'unsupported', reason: 'formula-references-deleted-object' };
   if (/⟨[^⟩]*⟩/.test(text)) return { status: 'unsupported', reason: 'formula-not-decoded' };
   let ast: Node;
@@ -96,19 +128,22 @@ function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyE
   const walk = (n: Node, inAggregate: boolean): Preparation | undefined => {
     switch (n.k) {
       case 'num': case 'str': return undefined;
-      case 'var': return fail('unbound-name');
+      case 'var':
+        if (scriptMode && !n.rep && (isScriptVariableName(n.name) || JSON_TYPE_CONSTANTS.has(n.name.toLowerCase()))) return undefined;
+        return fail('unbound-name');
       case 'let': return fail('let-not-supported');
       case 'get':
-        return GET_PARAMS.has(n.param) || (allowPolicyExtras && n.param === 'AccountName')
+        return GET_PARAMS.has(n.param) || (allowPolicyExtras && n.param === 'AccountName') || (scriptMode && SCRIPT_GET_PARAMS.has(n.param))
           ? undefined
           : fail('get-function-not-supported');
       case 'unary': return UNARY.has(n.op) ? walk(n.a, inAggregate) : fail('operator-not-supported');
       case 'bin':
-        return BINARY.has(n.op) || (allowPolicyExtras && n.op === '/')
+        return BINARY.has(n.op) || ((allowPolicyExtras || scriptMode) && n.op === '/')
           ? walk(n.a, inAggregate) ?? walk(n.b, inAggregate)
           : fail('operator-not-supported');
       case 'call': {
-        if (!FUNCTIONS.has(n.name)) return fail('function-not-supported');
+        if (scriptMode && n.args.length === 0 && JSON_TYPE_CONSTANTS.has(n.name.toLowerCase())) return undefined;
+        if (!FUNCTIONS.has(n.name) && !(scriptMode && SCRIPT_FUNCTIONS.has(n.name))) return fail('function-not-supported');
         const agg = AGGREGATES.has(n.name);
         for (const a of n.args) { const r = walk(a, agg); if (r) return r; }
         return undefined;

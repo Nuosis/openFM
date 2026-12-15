@@ -259,6 +259,10 @@ export interface PresentationCatalog {
   layouts: LayoutSummary[];
   valueLists: ValueListDescriptor[];
   themes: ThemeSummary[];
+  fileOptions?: {
+    openLayoutId?: number;
+    hasOnFirstWindowOpen?: boolean;
+  };
 }
 
 /** Server-side formula references kept beside a render object (never serialized to clients). */

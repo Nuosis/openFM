@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import type { Host } from '../native/host.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import type { Cancellation } from '../native/types.ts';
+import type { FmsRemoteRuntimeConfig } from '../fms-wire/remote-runtime.ts';
 import type { Principal } from '../auth/accounts.ts';
 import { authorize, authorizeWritePolicy } from '../auth/authorize.ts';
 import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
@@ -39,6 +40,8 @@ export interface ReadRequestContext {
   readOnly?: boolean;
   /** Independent design-write capability (allows remote FMS design writes while record writes remain read-only). */
   designWriteAllowed?: boolean;
+  /** Optional policy-pinned remote FMS Data API / OData runtime config for oversized remote table paging. */
+  remoteRuntime?: FmsRemoteRuntimeConfig;
 }
 
 export interface ReadService {
@@ -46,6 +49,8 @@ export interface ReadService {
   openView(ctx: ReadRequestContext, request: unknown): unknown;
   updateView(ctx: ReadRequestContext, viewId: string, change: unknown): unknown;
   readRecords(ctx: ReadRequestContext, viewId: string, cursor: string | undefined): unknown;
+  jumpRecords?(ctx: ReadRequestContext, viewId: string, target: 'last' | number): unknown;
+  openRelatedView?(ctx: ReadRequestContext, viewId: string, req: { recordId: number; occurrenceId: number; targetLayoutId?: number; pageSize?: number }): unknown;
   readPortal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor: string | undefined): unknown;
   readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined): unknown;
   discardScope?(scope: string): void;
@@ -201,6 +206,7 @@ export class ReadOperations {
       occurrences: visibleOccurrences.map((o) => ({ id: o.id, name: o.name, tableId: o.tableId, local: o.local })),
       relationships: visibleRelationships.map((r) => ({ id: r.id, leftOccurrenceId: r.leftOccurrenceId, rightOccurrenceId: r.rightOccurrenceId, navigable: r.navigable, ...(r.refusal ? { refusal: r.refusal } : {}), predicates: r.navigable ? r.predicates.map((p) => ({ leftFieldId: p.leftFieldId, rightFieldId: p.rightFieldId, operator: p.operator })) : undefined })),
       layouts,
+      ...(ctx.snapshot.presentation(ctx.cancellation).catalog().fileOptions ? { fileOptions: ctx.snapshot.presentation(ctx.cancellation).catalog().fileOptions } : {}),
       operations: { read: true, find: true, sort: true, write: this.writeAdmitted(ctx), inspect: this.designAdmitted(ctx), designWrite: this.designAdmitted(ctx) && (ctx.designWriteAllowed ?? !ctx.readOnly) },
     };
   }
@@ -238,6 +244,16 @@ export class ReadOperations {
   }
   async openView(ctx: ReadRequestContext, request: unknown) { return this.need('views').openView(ctx, request); }
   async updateView(ctx: ReadRequestContext, viewId: string, change: unknown) { return this.need('views').updateView(ctx, viewId, change); }
+  async jumpRecords(ctx: ReadRequestContext, viewId: string, target: 'last' | number) {
+    const svc = this.need('views');
+    if (!svc.jumpRecords) throw unsupported('jump', 'Direct record jumping is not available');
+    return svc.jumpRecords(ctx, viewId, target);
+  }
+  async openRelated(ctx: ReadRequestContext, viewId: string, req: { recordId: number; occurrenceId: number; targetLayoutId?: number; pageSize?: number }) {
+    const svc = this.need('views');
+    if (!svc.openRelatedView) throw unsupported('related', 'Go to Related Record is not available');
+    return svc.openRelatedView(ctx, viewId, req);
+  }
   async records(ctx: ReadRequestContext, viewId: string, cursor?: string) { return this.need('views').readRecords(ctx, viewId, cursor); }
   async portal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor?: string) { return this.need('views').readPortal(ctx, viewId, recordId, objectId, cursor); }
   async valueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor?: string) { return this.need('views').readValueList(ctx, viewId, listId, cursor); }

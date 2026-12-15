@@ -24,8 +24,9 @@ import { asClientError, ClientError, denied, invalid, notFound, readOnly, signIn
 import { publishTwoPhase, ReadOperations, type ReadRequestContext } from './read-adapter.ts';
 import { envelope, errorEnvelope, json } from './serialize.ts';
 import { executeDesignWrite } from './design-write.ts';
-import { executeLayoutButtonScript } from '../native/script-run.ts';
+import { executeLayoutButtonScript, executeTriggerScript } from '../native/script-run.ts';
 import { executeClientWrite } from './write.ts';
+import { parseGlobalInput, sessionGlobals } from '../read/session-globals.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 
 export const CLIENT_ROOT = '/api/client/v1';
@@ -255,8 +256,12 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/inspect\/scripts$/, 'databases/{dbId}/inspect/scripts'],
   [/^databases\/[^/]+\/inspect\/calculation\/[^/]+\/evaluate$/, 'databases/{dbId}/inspect/calculation/{id}/evaluate'],
   [/^databases\/[^/]+\/records(\/[^/]+)?$/, 'databases/{dbId}/records'],
+  [/^databases\/[^/]+\/scripts\/run-button$/, 'databases/{dbId}/scripts/run-button'],
+  [/^databases\/[^/]+\/scripts\/run-trigger$/, 'databases/{dbId}/scripts/run-trigger'],
+  [/^databases\/[^/]+\/globals\/[^/]+\/[^/]+$/, 'databases/{dbId}/globals/{id}/{id}'],
   [/^databases\/[^/]+\/views$/, 'databases/{dbId}/views'],
   [/^databases\/[^/]+\/views\/[^/]+$/, 'databases/{dbId}/views/{viewId}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/related$/, 'databases/{dbId}/views/{viewId}/related'],
   [/^databases\/[^/]+\/views\/[^/]+\/records$/, 'databases/{dbId}/views/{viewId}/records'],
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}'],
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}'],
@@ -713,6 +718,7 @@ export class ClientRouter {
     if (!binding) throw unauthenticated();
     const scope = binding.scope;
     const drop = () => {
+      sessionGlobals.clearScope(binding.scope);
       this.s.sessions.unbind(token, 'browser', dbId);
     };
     const lease = useBinding(this.s, binding, ctx, drop);
@@ -734,6 +740,7 @@ export class ClientRouter {
         scope,
         readOnly: isReadOnly,
         designWriteAllowed: !isConfigReadOnly,
+        ...(isRemoteBinding(binding) ? { remoteRuntime: this.s.fmsWire?.getRuntimeConfig(binding) } : {}),
       };
       const out = (result: unknown, code = 200) => publishTwoPhase(result, (data) => {
         // Budget, size and generation are checked on the final serialized response before anything is published;
@@ -752,9 +759,6 @@ export class ClientRouter {
       if (stateChanging) {
         this.checkOrigin(req);
         if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
-      }
-      if (isRemoteBinding(binding) && resource === 'scripts') {
-        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server layout-button script execution is not yet enabled on this route');
       }
       if (resource === 'records') {
         if (method === 'POST' && segs.length === 3) {
@@ -944,6 +948,48 @@ export class ClientRouter {
         const res = await executeLayoutButtonScript(this.s, binding, body, ctx, rc.cancellation, drop);
         return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
       }
+      if (resource === 'scripts' && id === 'run-trigger' && segs.length === 4 && method === 'POST') {
+        const body = (await readJson(req, this.s.config.limits.maxWriteBodyBytes)) as Record<string, unknown>;
+        releaseLease();
+        const res = await executeTriggerScript(this.s, binding, body, ctx, rc.cancellation, drop);
+        return send(200, envelope(ctx.requestId, res, { generation: 'generation' in res ? res.generation : binding.generation }));
+      }
+      if (resource === 'globals' && segs.length === 5 && method === 'PUT') {
+        readAuthorized(this.s, binding.principal, ctx);
+        this.s.ops.access(rc);
+        const tableId = intId(id, 'tableId');
+        const fieldId = intId(sub, 'fieldId');
+        const tableAuth = authorize(binding.principal, 'read', { database: lease.snapshot.database, tableId }, lease.snapshot);
+        if (tableAuth.effect !== 'allow') throw denied('This table is not available to this account');
+        const table = lease.snapshot.catalog().tables.find((t) => t.id === tableId);
+        const field = table?.fields.find((f) => f.id === fieldId);
+        if (!table || !field) throw notFound('No such field');
+        if (binding.principal.profile.kind === 'custom' && !isFieldReadable(tablePolicyOf(binding.principal.profile, tableId), fieldId)) {
+          throw denied('This field is not available to this account');
+        }
+        if (!field.global || field.kind !== 'normal' || field.type === 'container') {
+          throw invalid('Only non-container normal global fields can hold session values');
+        }
+        const body = await readJson(req, this.s.config.client.maxBodyBytes);
+        const rawVal = body.value === undefined ? null : body.value;
+        if (rawVal !== null && typeof rawVal !== 'string' && typeof rawVal !== 'number') {
+          throw invalid('value must be a string, number, or null');
+        }
+        const rep = body.repetition === undefined ? 1 : body.repetition;
+        const maxRep = Math.max(1, field.repetitions ?? 1);
+        if (typeof rep !== 'number' || !Number.isSafeInteger(rep) || rep < 1 || rep > maxRep) {
+          throw invalid(`repetition must be an integer between 1 and ${maxRep}`);
+        }
+        const typed = parseGlobalInput(rawVal, field.type, lease.snapshot.dateOrder());
+        sessionGlobals.set(binding.scope, tableId, fieldId, typed, rep);
+        this.s.ops.discardScope(binding.scope);
+        return out({
+          tableId,
+          fieldId,
+          repetition: rep,
+          value: typed.t === 'null' ? null : typed.t === 'unparsed' ? typed.raw : typed.v,
+        });
+      }
       readAuthorized(this.s, binding.principal, ctx);
 
       if (resource === 'catalog' && segs.length === 3 && method === 'GET') return out(await this.s.ops.catalog(rc));
@@ -1086,9 +1132,27 @@ export class ClientRouter {
         const viewId = id;
         if (!viewId || viewId.length > 100) throw invalid('viewId is required');
         const cursor = url.searchParams.get('cursor') ?? undefined;
-        if ([...url.searchParams.keys()].some((k) => k !== 'cursor')) throw invalid('Only the cursor parameter is accepted');
+        const jumpParam = url.searchParams.get('jump') ?? undefined;
+        if ([...url.searchParams.keys()].some((k) => k !== 'cursor' && k !== 'jump')) throw invalid('Only cursor or jump parameters are accepted');
+        if (cursor !== undefined && jumpParam !== undefined) throw invalid('cursor and jump cannot be combined');
+        if (segs.length === 5 && sub === 'related' && method === 'POST') {
+          if (cursor !== undefined || jumpParam !== undefined) throw invalid('POST /views/{viewId}/related takes no query parameters');
+          const relBody = await readJson(req, this.s.config.client.maxBodyBytes);
+          if (lease.snapshot.prepareForLayout && typeof relBody.targetLayoutId === 'number') {
+            await lease.snapshot.prepareForLayout(relBody.targetLayoutId);
+          }
+          return out(await this.s.ops.openRelated(rc, viewId, relBody), 201);
+        }
+        if (segs.length === 5 && sub === 'records' && method === 'GET') {
+          if (jumpParam !== undefined) {
+            const target = jumpParam === 'last' ? 'last' : intId(jumpParam, 'jump');
+            if (target !== 'last' && target < 1) throw invalid('jump must be "last" or an integer >= 1');
+            return out(await this.s.ops.jumpRecords(rc, viewId, target));
+          }
+          return out(await this.s.ops.records(rc, viewId, cursor));
+        }
+        if (jumpParam !== undefined) throw invalid('jump is only accepted on view records');
         if (segs.length === 4 && method === 'PATCH') return out(await this.s.ops.updateView(rc, viewId, await readJson(req, this.s.config.client.maxBodyBytes)));
-        if (segs.length === 5 && sub === 'records' && method === 'GET') return out(await this.s.ops.records(rc, viewId, cursor));
         if (segs.length === 8 && sub === 'records' && leaf === 'portals' && method === 'GET') return out(await this.s.ops.portal(rc, viewId, intId(subId, 'recordId'), intId(leafId, 'objectId'), cursor));
         if (segs.length === 6 && sub === 'value-lists' && method === 'GET') return out(await this.s.ops.valueList(rc, viewId, intId(subId, 'listId'), cursor));
       }

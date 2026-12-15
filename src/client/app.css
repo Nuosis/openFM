@@ -355,3 +355,17 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .fm-portal-row-active { background: #dbe9ff; }
 .fm-portal-row-delete { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; line-height: 16px; border-radius: 3px; border: 1px solid #b83b3e; background: #fff; color: #9c2b2e; font-size: 12px; z-index: 4; }
 .fm-portal-row-delete:hover { background: #9c2b2e; color: #fff; }
+.fm-quicknav { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.fm-qn-viewas { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.fm-qn-viewas-btn { border: 0; border-radius: 0; padding: 3px 8px; font-size: 12px; background: transparent; color: var(--muted); }
+.fm-qn-viewas-btn + .fm-qn-viewas-btn { border-left: 1px solid var(--line); }
+.fm-qn-viewas-btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.fm-qn-position { display: inline-flex; align-items: center; gap: 4px; }
+.fm-qn-jump { width: 52px; padding: 2px 5px; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
+.fm-qn-count { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fm-qn-last { padding: 2px 6px; font-size: 12px; }
+.fm-qn-showall { padding: 3px 8px; font-size: 12px; }
+.fm-qn-search { position: relative; display: inline-flex; align-items: center; }
+.fm-quickfind { width: 148px; padding: 3px 22px 3px 8px; font-size: 12px; }
+.fm-qn-clear { position: absolute; right: 3px; border: 0; background: transparent; color: var(--muted); padding: 0 4px; font-size: 13px; line-height: 1; }
+.fm-global-edit { border-style: dashed; }

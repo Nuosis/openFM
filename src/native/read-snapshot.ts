@@ -30,6 +30,7 @@ export interface ReadSnapshot {
   /** Optional async pre-materialization hooks for remote wire snapshots (called before sync publishTwoPhase). */
   prepareTable?(tableId: number): Promise<boolean | void>;
   prepareForLayout?(layoutId: number): Promise<boolean | void>;
+  isTableOversized?(tableId: number): boolean;
   onMaterializationChanged?(fn: () => void): () => void;
 
   /** Web-safe image of container blob [tableId, 31, 5, blobId] (src/native/media.ts); remote snapshots answer only cached entries. */

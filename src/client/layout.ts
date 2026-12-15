@@ -34,6 +34,8 @@ export interface RenderEnv {
   inspectField?(binding: any): void;
   /** Present only when the server admits native record writes for this file (C1c). */
   editField?(recordId: number, fieldId: number, value: string, el: HTMLElement): void;
+  /** Session-scoped global field edit (commits immediately to in-memory server store without writing the file). */
+  editGlobal?(tableId: number, fieldId: number, value: string, repetition?: number): void;
   saveRecord?(recordId?: number): void;
   /** Execute a supported Perform Script button object on the layout (C3). */
   runButton?(obj: any, recordId?: number): void;
@@ -196,6 +198,8 @@ interface EditTarget {
   multiline: boolean;
   recordId: number;
   dirty: boolean;
+  /** Global fields commit on blur/Enter/choice change rather than keeping a record draft. */
+  isGlobal?: boolean;
   /** Text shown in the control (pending draft, else the stored value). */
   current: string;
   write(value: string, el: HTMLElement): void;
@@ -207,11 +211,38 @@ function scalarField(env: RenderEnv, tableId: number | undefined, fieldId: numbe
   return field && field.kind === 'normal' && !field.global && (field.repetitions ?? 1) === 1 && field.type !== 'container' ? field : undefined;
 }
 
-/** Where an edit of this field control goes: the current record (draft) or a portal row (env hook); else read-only. */
+function editableGlobalField(env: RenderEnv, occurrenceId: number, fieldId: number): { tableId: number; field: any } | undefined {
+  const tableId = env.file.occurrenceTables.get(occurrenceId);
+  if (tableId === undefined) return undefined;
+  const field = env.file.tables.find((t) => t.id === tableId)?.fields?.find((f: any) => f.id === fieldId);
+  return field && field.kind === 'normal' && field.global === true && field.type !== 'container' ? { tableId, field } : undefined;
+}
+
+/** Where an edit of this field control goes: a session global, the current record (draft), or a portal row; else read-only. */
 function editTarget(obj: any, rec: RecordData | undefined, env: RenderEnv, v: unknown): EditTarget | undefined {
   const b = obj.binding;
-  if (!rec || !b || (b.repetitions ?? 1) !== 1 || obj.concealed || obj.portal) return undefined;
+  if (!b || (b.repetitions ?? 1) !== 1 || obj.concealed || obj.portal) return undefined;
   const multiline = obj.bounds.bottom - obj.bounds.top > 34;
+  // Session-editable global fields work on any occurrence (even when no record is loaded or binding is read-only).
+  if (env.editGlobal) {
+    const g = editableGlobalField(env, b.occurrenceId, b.fieldId);
+    if (g) {
+      const rep = b.repetition ?? 1;
+      let latest = rawText(v) ?? '';
+      let committed = latest;
+      return {
+        fieldId: g.field.id, type: g.field.type, multiline, recordId: rec?.recordId ?? 0, dirty: false, isGlobal: true,
+        current: latest,
+        write: (value) => { latest = value; },
+        save: () => {
+          if (latest === committed) return;
+          committed = latest;
+          env.editGlobal!(g.tableId, g.field.id, latest, rep);
+        },
+      };
+    }
+  }
+  if (!rec) return undefined;
   const row = portalRowOf(rec);
   if (row) {
     if (!env.editPortalRow || b.occurrenceId !== row.portal.portal?.occurrenceId) return undefined;
@@ -288,7 +319,10 @@ function choiceControl(obj: any, target: EditTarget, list: { entries: any[] }, e
   const args: ChoiceControlArgs = {
     display, fieldId: target.fieldId, recordId: target.recordId, value: target.current,
     entries: list.entries.filter((e: any) => !e.separator).map((e: any) => ({ value: e.value, display: e.display })),
-    label, dirty: target.dirty, onChange: (next, el) => target.write(next, el),
+    label, dirty: target.dirty, onChange: (next, el) => {
+      target.write(next, el);
+      if (target.isGlobal) target.save();
+    },
   };
   const el = env.renderChoiceControl ? env.renderChoiceControl(args) : builtInChoice(args);
   el.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -334,17 +368,20 @@ function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?:
   if (editable && choice && list?.status === 'ready') return choiceControl(obj, editable, list, env, label);
   if (editable && (display === 'edit' || display === 'dropdown' || display === 'popup')) {
     const recId = editable.recordId;
-    const cls = `fm-field fm-editable${editable.dirty ? ' fm-dirty' : ''}`;
+    const cls = `fm-field fm-editable${editable.isGlobal ? ' fm-global-edit' : ''}${editable.dirty ? ' fm-dirty' : ''}`;
     const ctrl = editable.multiline
       ? (h('textarea', { class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
       : (h('input', { type: 'text', class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
     ctrl.value = editable.current;
     ctrl.addEventListener('input', () => editable.write(ctrl.value, ctrl));
+    if (editable.isGlobal) {
+      ctrl.addEventListener('blur', () => editable.save());
+    }
     ctrl.addEventListener('keydown', (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         editable.save();
-      } else if (!editable.multiline && e.key === 'Enter' && (portalRowOf(rec) || (env.view.draftRecordId === recId && env.view.draft.size > 0))) {
+      } else if (!editable.multiline && e.key === 'Enter' && (editable.isGlobal || portalRowOf(rec) || (env.view.draftRecordId === recId && env.view.draft.size > 0))) {
         e.preventDefault();
         editable.save();
       }
@@ -895,14 +932,15 @@ function subSummaryObjects(objects: any[]): any[] {
 /** Render the layout for the view's current record (form), the loaded records (list) or a table. */
 export function renderLayout(env: RenderEnv): HTMLElement {
   const { model } = env.view;
+  const activeView: 'form' | 'list' | 'table' = env.view.viewAs ?? model.view ?? 'form';
   const width = layoutWidth(model);
   const parts: any[] = [...(model.parts ?? [])].sort((a, b) => a.top - b.top);
-  const canvas = h('div', { class: 'fm-canvas', 'data-layout-id': model.layoutId, 'data-theme-id': model.themeId ?? '', 'data-view': model.view });
+  const canvas = h('div', { class: 'fm-canvas', 'data-layout-id': model.layoutId, 'data-theme-id': model.themeId ?? '', 'data-view': activeView });
   const themeName = model.themeId !== undefined ? (env.file.themes.get(model.themeId)?.name ?? env.file.themes.get(model.themeId)?.displayName) : undefined;
   if (themeName) canvas.dataset.themeName = themeName;
   canvas.style.width = `${width}px`;
   // Right-anchored objects follow the window: the canvas fills the available width, never narrower than the layout.
-  const stretch = model.view !== 'table' && hasRightAnchor(walk(model.objects));
+  const stretch = activeView !== 'table' && hasRightAnchor(walk(model.objects));
   if (stretch) {
     canvas.style.width = '100%';
     canvas.style.minWidth = `${width}px`;
@@ -912,7 +950,7 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   applyBox(canvas, stylePart(model.resolvedStyle, 'self'));
   const rec = env.view.records[env.view.index];
   const body = parts.find((p) => p.kind === 'body');
-  if (model.view === 'form' || !body) {
+  if (activeView === 'form' || !body) {
     const height = parts.reduce((m, p) => Math.max(m, p.top + p.height), 0);
     canvas.style.height = `${height}px`;
     for (const p of parts) canvas.append(partBand(p, p.top, width, stretch));
@@ -927,7 +965,7 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   // Sub-summary parts never draw as fixed bands: in list view they repeat per group of the sorted break field.
   const before = parts.filter((p) => p.top < body.top && !isSubSummary(p));
   const after = parts.filter((p) => p.top > body.top && !isSubSummary(p));
-  const subs = model.view === 'list' ? activeSubSummaries(parts, env) : [];
+  const subs = activeView === 'list' ? activeSubSummaries(parts, env) : [];
   const leading = subs.filter((p) => p.kind === 'sub-summary-leading');
   const trailing = subs.filter((p) => p.kind === 'sub-summary-trailing');
   let y = 0;
@@ -944,7 +982,7 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     drawObjects(canvas, byPart.get(p) ?? [], rec, env, 0, p.top - y);
     y += p.height;
   }
-  if (model.view === 'table') {
+  if (activeView === 'table') {
     const grid = renderTable(env, byPart.get(body) ?? []);
     grid.style.top = `${y}px`;
     canvas.append(grid);

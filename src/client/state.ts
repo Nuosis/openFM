@@ -52,6 +52,12 @@ export interface FileState {
   writable: boolean;
   /** Server's design-write decision for this principal (catalog operations.designWrite); never decided here. */
   designWrite: boolean;
+  /** Optional File Options startup metadata from catalog. */
+  fileOptions?: { openLayoutId?: number; hasOnFirstWindowOpen?: boolean };
+  /** Session $$global variables carried across script executions in this tab. */
+  globalVariables: Record<string, string>;
+  /** Whether OnFirstWindowOpen has already been triggered for this file in this tab. */
+  openedOnce?: boolean;
   themes: Map<number, any>;
 }
 
@@ -83,10 +89,17 @@ export interface ViewState {
   loading: boolean;
   foundCount: number;
   totalCount?: number;
+  /** 0-based offset of `records[0]` within the full found set (nonzero after jump/last). */
+  offset: number;
   records: RecordData[];
   next?: string;
   index: number;
+  /** User- or script-selected View As override (defaults to `model.view`). */
+  viewAs?: 'form' | 'list' | 'table';
   find: FindRequest | null;
+  quickFind?: string;
+  /** True when the current view is restricted to a related found set (GTRR). */
+  restricted?: boolean;
   sort: SortKey[];
   tabs: Map<number, number>;
   lists: Map<number, ListState>;
@@ -117,7 +130,7 @@ export const state = {
 export const labelKey = (occurrenceId: number, fieldId: number) => `${occurrenceId}:${fieldId}`;
 
 export function newView(layoutId: number, model: any): ViewState {
-  return { layoutId, model, loading: true, foundCount: 0, records: [], index: 0, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), draft: new Map() };
+  return { layoutId, model, loading: true, foundCount: 0, offset: 0, records: [], index: 0, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), draft: new Map() };
 }
 
 /** Location hash: #/<fileId>/<layoutId>[/inspect/<kind>/<id>[/<tableId>]]. Only ids, never data. */

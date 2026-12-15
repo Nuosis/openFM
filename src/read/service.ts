@@ -26,7 +26,13 @@ import { LIMITS } from '../calc/context.ts';
 import { denied, invalid, notFound, ReadError, unsupported } from './errors.ts';
 import { resolverFor, type Budget, type Resolver } from './relationships.ts';
 import { entries } from './value-lists.ts';
-import { assertResolvable, criteria, validateCriterion, matches, newBudget, parseFind, parseSort, sortRecords, ViewStore, VIEW_LIMITS, type FindGroup, type SortKey, type View } from './views.ts';
+import {
+  assertResolvable, buildQuickFindGroup, clearViewFilters, criteria, filterByRecordIds, matches, newBudget,
+  parseFind, parseSort, sortRecords, validateCriterion, ViewStore, VIEW_LIMITS,
+  type FindGroup, type SortKey, type View,
+} from './views.ts';
+import type { FmsRemoteRuntimeConfig } from '../fms-wire/remote-runtime.ts';
+import { buildDataApiFindQuery, convertRemoteRecordsToNative, remoteFetchPage } from '../fms-wire/remote-read.ts';
 
 /** Matches src/client-api/read-adapter.ts ReadRequestContext. */
 export interface ReadRequestContext {
@@ -35,6 +41,7 @@ export interface ReadRequestContext {
   requestId: string;
   cancellation: Cancellation;
   scope: string;
+  remoteRuntime?: FmsRemoteRuntimeConfig;
 }
 
 /**
@@ -96,8 +103,8 @@ interface Env {
   evaluationTime: string;
 }
 
-const VIEW_KEYS = new Set(['layoutId', 'find', 'sort', 'pageSize']);
-const CHANGE_KEYS = new Set(['find', 'sort', 'currentRecordId', 'pageSize']);
+const VIEW_KEYS = new Set(['layoutId', 'find', 'quickFind', 'sort', 'pageSize']);
+const CHANGE_KEYS = new Set(['find', 'quickFind', 'showAll', 'sort', 'currentRecordId', 'pageSize']);
 
 function admit(ctx: ReadRequestContext): PresentationAccess {
   const r = presentationAccess(ctx.snapshot, ctx.principal);
@@ -117,9 +124,47 @@ function model(ctx: ReadRequestContext, access: PresentationAccess, layoutId: nu
 function envFor(ctx: ReadRequestContext, access: PresentationAccess, m: RenderModel): Env {
   const set = ctx.snapshot.security().privilegeSets?.child(ctx.principal.privilegeSetId);
   return {
-    ctx, access, model: m, resolver: resolverFor(ctx.snapshot), budget: newBudget(), steps: { left: LIMITS.stepsPerRequest },
+    ctx, access, model: m, resolver: resolverFor(ctx.snapshot, ctx.scope), budget: newBudget(), steps: { left: LIMITS.stepsPerRequest },
     host: { accountPrivilegeSetName: set?.name ?? '', windowMode: 0 }, summaries: new Map(), evaluationTime: new Date().toISOString(),
   };
+}
+
+/** Collect searchable layout fields in display order for Quick Find (respecting field readability). */
+function searchableFieldsFor(env: Env, m: RenderModel, localOnly = false): Array<{ occurrenceId: number; fieldId: number; type: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ occurrenceId: number; fieldId: number; type: string }> = [];
+  const walk = (objs: readonly RenderObject[]) => {
+    for (const o of objs) {
+      if (o.kind === 'field' && o.binding && o.binding.capability.status === 'supported' && !o.concealed) {
+        const occ = o.binding.occurrenceId;
+        if (localOnly && occ !== m.occurrenceId) continue;
+        const fid = o.binding.fieldId;
+        const key = `${occ}:${fid}`;
+        if (!seen.has(key)) {
+          const table = env.resolver.occurrenceTable.get(occ);
+          const f = table !== undefined ? env.resolver.field(table, fid) : undefined;
+          if (
+            table !== undefined && f && !f.global && f.type !== 'container' && f.type !== 'unknown' &&
+            f.kind !== 'summary' && !(f.kind === 'calculation' && !f.stored) &&
+            isFieldReadable(tablePolicyOf(env.ctx.principal.profile, table), fid)
+          ) {
+            seen.add(key);
+            out.push({ occurrenceId: occ, fieldId: fid, type: f.type });
+          }
+        }
+      }
+      if (o.children?.length && o.kind !== 'portal') walk(o.children);
+    }
+  };
+  walk(m.objects);
+  return out;
+}
+
+function combineFind(env: Env, m: RenderModel, find: FindGroup | undefined, quickFind: string | undefined, localOnly = false): FindGroup | undefined {
+  const qf = quickFind !== undefined && quickFind.trim() !== ''
+    ? buildQuickFindGroup(quickFind, searchableFieldsFor(env, m, localOnly))
+    : undefined;
+  return qf && find ? { and: [find, qf] } : qf ?? find;
 }
 
 /** C1b B2: bind the view's found set to the request (positions for Get ( RecordNumber ) / Get ( FoundCount )). */
@@ -176,7 +221,12 @@ function reachValues(env: Env, rec: NativeRecord, occ: number, fieldId: number):
   return { table, values: recs.map((r) => env.resolver.values(table, fieldId, r)) };
 }
 
-function computeFound(env: Env, find: FindGroup | undefined, sort: SortKey[]): { found: NativeRecord[]; total: number } {
+function computeFound(
+  env: Env,
+  find: FindGroup | undefined,
+  sort: SortKey[],
+  restrictRecordIds?: readonly number[],
+): { found: NativeRecord[]; total: number } {
   // The whole tree is bound and validated before any record is read, so short-circuiting can never skip an invalid
   // criterion (review CP2-6).
   for (const c of criteria(find)) {
@@ -187,12 +237,19 @@ function computeFound(env: Env, find: FindGroup | undefined, sort: SortKey[]): {
   const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
   const rawAll = env.resolver.records(env.model.tableId!, env.ctx.cancellation);
   const all = canView ? rawAll.filter((r) => canView(env.model.tableId!, r)) : rawAll;
+  const baseSet = restrictRecordIds ? all.filter((r) => restrictRecordIds.includes(r.id)) : all;
   const access = { reach: (r: NativeRecord, o: number, f: number) => reachValues(env, r, o, f) };
-  let found = find ? all.filter((r) => { env.ctx.cancellation.check(); return matches(find, r, access); }) : all;
+  let found = find ? baseSet.filter((r) => { env.ctx.cancellation.check(); return matches(find, r, access); }) : baseSet;
   found = sortRecords(found, sort, (r, k) => {
     const rv = reachValues(env, r, k.occurrenceId, k.fieldId);
     return { table: rv.table, value: rv.values[0]?.[0] ?? { t: 'null' } };
   }, env.ctx.cancellation);
+  if (restrictRecordIds && !sort.length) {
+    const allowed = new Set(found.map((r) => r.id));
+    const orderedIds = filterByRecordIds(restrictRecordIds, allowed);
+    const byId = new Map(found.map((r) => [r.id, r]));
+    found = orderedIds.map((id) => byId.get(id)!).filter(Boolean);
+  }
   return { found, total: all.length };
 }
 
@@ -588,6 +645,60 @@ export class ReadService {
     };
   }
 
+  private async remotePage(
+    ctx: ReadRequestContext,
+    env: Env,
+    view: View,
+    m: RenderModel,
+    offset: number,
+  ) {
+    const cfg = ctx.remoteRuntime;
+    if (!cfg) throw unsupported('remote-paging', 'Remote runtime configuration unavailable for oversized table');
+    const table = ctx.snapshot.catalog().tables.find((t) => t.id === m.tableId!);
+    if (!table) throw notFound('Table not found');
+    const effectiveFind = combineFind(env, m, view.find, view.quickFind, true);
+    for (const c of criteria(effectiveFind)) {
+      checkQueryField(env, c.occurrenceId, c.fieldId, 'find');
+      validateCriterion(c, env.resolver.field(env.resolver.tableOf(c.occurrenceId), c.fieldId)!.type);
+    }
+    for (const k of view.sort) checkQueryField(env, k.occurrenceId, k.fieldId, 'sort');
+    const dataApiFind = effectiveFind ? buildDataApiFindQuery(effectiveFind, m.occurrenceId!, table) : undefined;
+    if (effectiveFind && !dataApiFind) {
+      throw unsupported('remote-find', 'This find criteria cannot be executed directly against an oversized remote table');
+    }
+    const dataApiSort = view.sort.length
+      ? view.sort.map((k) => {
+          const f = env.resolver.field(env.resolver.tableOf(k.occurrenceId), k.fieldId);
+          if (!f || k.occurrenceId !== m.occurrenceId) throw unsupported('remote-sort', 'Sorting an oversized remote table requires local fields');
+          return { fieldName: f.name, sortOrder: k.direction === 'descending' ? 'descend' as const : 'ascend' as const };
+        })
+      : undefined;
+    const res = await remoteFetchPage(cfg, {
+      layoutName: m.name,
+      tableName: table.name,
+      tableId: table.id,
+      offset: offset + 1,
+      limit: view.pageSize,
+      ...(dataApiFind ? { find: dataApiFind } : {}),
+      ...(dataApiSort ? { sort: dataApiSort } : {}),
+    });
+    const conv = convertRemoteRecordsToNative(table, res.records, res.source === 'data-api' ? 'MDY' : 'DMY');
+    // Render cells from converted NativeRecords (all field-level and calculation permissions still apply).
+    const records = conv.records.map((rec, i) => {
+      env.positions = new Map([[rec.id, offset + i + 1]]);
+      return recordOut(env, m.objects, m.occurrenceId!, rec);
+    });
+    const next = offset + res.records.length < res.foundCount ? this.store.cursor(view, 'records', offset + view.pageSize) : undefined;
+    const prev = offset > 0 ? this.store.cursor(view, 'records', Math.max(0, offset - view.pageSize)) : undefined;
+    return {
+      viewId: view.id, revision: view.revision, layoutId: view.layoutId, generation: view.generation, ephemeral: true,
+      remotePaged: true, foundCount: res.foundCount, totalCount: res.totalCount, pageSize: view.pageSize, offset,
+      currentRecordId: conv.records[0]?.id ?? null, currentIndex: conv.records.length ? offset : null,
+      find: view.find ?? null, ...(view.quickFind ? { quickFind: view.quickFind } : {}), sort: view.sort, records,
+      ...(next ? { nextCursor: next } : {}), ...(prev ? { previousCursor: prev } : {}),
+    };
+  }
+
   openView(ctx: ReadRequestContext, request: unknown) {
     const access = admit(ctx);
     if (typeof request !== 'object' || request === null || Array.isArray(request)) throw invalid('view request must be an object');
@@ -596,14 +707,29 @@ export class ReadService {
     if (typeof req.layoutId !== 'number' || !Number.isSafeInteger(req.layoutId) || req.layoutId <= 0) throw invalid('layoutId is required');
     const pageSize = req.pageSize === undefined ? VIEW_LIMITS.defaultPageSize : req.pageSize;
     if (typeof pageSize !== 'number' || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > VIEW_LIMITS.maxPageSize) throw invalid(`pageSize must be 1..${VIEW_LIMITS.maxPageSize}`);
+    if (req.quickFind !== undefined && typeof req.quickFind !== 'string') throw invalid('quickFind must be a string');
+    const quickFind = typeof req.quickFind === 'string' && req.quickFind.trim() ? req.quickFind.trim() : undefined;
     const find = parseFind(req.find);
     const sort = parseSort(req.sort);
     const m = model(ctx, access, req.layoutId);
     const env = envFor(ctx, access, m);
-    const { found, total } = computeFound(env, find, sort);
+    if (ctx.snapshot.isTableOversized?.(m.tableId!)) {
+      const view = this.store.stageNew({
+        scope: ctx.scope, database: ctx.snapshot.database, accountId: ctx.principal.accountId, generation: ctx.snapshot.generation.seq,
+        layoutId: m.layoutId, ...(find ? { find } : {}), ...(quickFind ? { quickFind } : {}), sort, pageSize, foundIds: [], currentRecordId: null, totalCount: 0,
+      });
+      return this.remotePage(ctx, env, view, m, 0).then((page) => {
+        view.totalCount = page.totalCount;
+        view.foundIds = Array.from({ length: Math.min(page.foundCount, 1_000_000) }, (_, i) => i + 1);
+        view.currentRecordId = page.currentRecordId;
+        return this.pending(page as ReturnType<ReadService['page']>, () => this.store.commitNew(view));
+      });
+    }
+    const effectiveFind = combineFind(env, m, find, quickFind);
+    const { found, total } = computeFound(env, effectiveFind, sort);
     const view = this.store.stageNew({
       scope: ctx.scope, database: ctx.snapshot.database, accountId: ctx.principal.accountId, generation: ctx.snapshot.generation.seq,
-      layoutId: m.layoutId, ...(find ? { find } : {}), sort, pageSize, foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
+      layoutId: m.layoutId, ...(find ? { find } : {}), ...(quickFind ? { quickFind } : {}), sort, pageSize, foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
     });
     return this.pending(this.page(env, view, 0), () => this.store.commitNew(view));
   }
@@ -616,16 +742,36 @@ export class ReadService {
     if (Object.keys(c).some((k) => !CHANGE_KEYS.has(k))) throw invalid('unknown key in view change');
     if ('pageSize' in c && (typeof c.pageSize !== 'number' || !Number.isSafeInteger(c.pageSize) || c.pageSize < 1 || c.pageSize > VIEW_LIMITS.maxPageSize)) throw invalid(`pageSize must be 1..${VIEW_LIMITS.maxPageSize}`);
     if ('currentRecordId' in c && (typeof c.currentRecordId !== 'number' || !Number.isSafeInteger(c.currentRecordId))) throw invalid('currentRecordId must be a record id');
-    const find = 'find' in c ? parseFind(c.find) : base.find;
-    const sort = 'sort' in c ? parseSort(c.sort) : base.sort;
+    if ('quickFind' in c && c.quickFind !== null && typeof c.quickFind !== 'string') throw invalid('quickFind must be a string or null');
+    if ('showAll' in c && typeof c.showAll !== 'boolean') throw invalid('showAll must be a boolean');
     const m = model(ctx, access, base.layoutId);
     const env = envFor(ctx, access, m);
     // Everything below works on a candidate; `base` (the published revision) is never modified.
     const next = this.store.stageRevision(base);
     if ('pageSize' in c) next.pageSize = c.pageSize as number;
-    if ('find' in c || 'sort' in c) {
-      const { found, total } = computeFound(env, find, sort);
+    if (c.showAll === true) clearViewFilters(next);
+    const find = c.showAll === true ? undefined : ('find' in c ? parseFind(c.find) : next.find);
+    const quickFind = c.showAll === true
+      ? undefined
+      : ('quickFind' in c ? (typeof c.quickFind === 'string' && c.quickFind.trim() ? c.quickFind.trim() : undefined) : next.quickFind);
+    const sort = 'sort' in c ? parseSort(c.sort) : next.sort;
+    const recompute = c.showAll === true || 'find' in c || 'quickFind' in c || 'sort' in c;
+    if (ctx.snapshot.isTableOversized?.(m.tableId!)) {
       if (find) next.find = find; else delete next.find;
+      if (quickFind) next.quickFind = quickFind; else delete next.quickFind;
+      next.sort = sort;
+      return this.remotePage(ctx, env, next, m, 0).then((page) => {
+        next.totalCount = page.totalCount;
+        next.foundIds = Array.from({ length: Math.min(page.foundCount, 1_000_000) }, (_, i) => i + 1);
+        next.currentRecordId = page.currentRecordId;
+        return this.pending(page as ReturnType<ReadService['page']>, () => this.store.commitRevision(next));
+      });
+    }
+    if (recompute) {
+      const effectiveFind = combineFind(env, m, find, quickFind);
+      const { found, total } = computeFound(env, effectiveFind, sort, next.restrictRecordIds);
+      if (find) next.find = find; else delete next.find;
+      if (quickFind) next.quickFind = quickFind; else delete next.quickFind;
       next.sort = sort;
       next.foundIds = found.map((r) => r.id);
       next.totalCount = total;
@@ -644,7 +790,64 @@ export class ReadService {
     const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
     const offset = this.store.readCursor(view, 'records', cursor);
     const m = model(ctx, access, view.layoutId);
-    return this.page(envFor(ctx, access, m), view, offset);
+    const env = envFor(ctx, access, m);
+    if (ctx.snapshot.isTableOversized?.(m.tableId!)) {
+      return this.remotePage(ctx, env, view, m, offset);
+    }
+    return this.page(env, view, offset);
+  }
+
+  jumpRecords(ctx: ReadRequestContext, viewId: string, target: 'last' | number) {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const cursor = target === 'last' ? this.store.lastRecordCursor(view) : this.store.cursorForRecordIndex(view, target);
+    const offset = this.store.readCursor(view, 'records', cursor);
+    const m = model(ctx, access, view.layoutId);
+    const env = envFor(ctx, access, m);
+    if (ctx.snapshot.isTableOversized?.(m.tableId!)) {
+      return this.remotePage(ctx, env, view, m, offset);
+    }
+    return this.page(env, view, offset);
+  }
+
+  openRelatedView(
+    ctx: ReadRequestContext,
+    viewId: string,
+    req: { recordId: number; occurrenceId: number; targetLayoutId?: number; pageSize?: number },
+  ) {
+    const access = admit(ctx);
+    const base = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const srcModel = model(ctx, access, base.layoutId);
+    if (ctx.snapshot.isTableOversized?.(srcModel.tableId!)) {
+      throw unsupported('gtrr-oversized', 'Go to Related Record is not supported from an oversized remote table yet');
+    }
+    if (!base.foundIds.includes(req.recordId)) throw notFound('That record is not in this view');
+    const srcEnv = envFor(ctx, access, srcModel);
+    const srcRec = srcEnv.resolver.record(srcModel.tableId!, req.recordId, ctx.cancellation);
+    if (!srcRec) throw notFound('Source record not found');
+    authorizeReach(srcEnv, srcModel.occurrenceId!, req.occurrenceId);
+    const targetTable = srcEnv.resolver.tableOf(req.occurrenceId);
+    const canViewTarget = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    const related = srcEnv.resolver
+      .related(srcModel.occurrenceId!, srcRec, req.occurrenceId, ctx.cancellation, srcEnv.budget)
+      .filter((r) => !canViewTarget || canViewTarget(targetTable, r));
+    const layouts = listLayouts(ctx.snapshot, access, ctx.cancellation);
+    const targetLayout = req.targetLayoutId !== undefined
+      ? layouts.find((l) => l.id === req.targetLayoutId && l.capability.status === 'supported')
+      : layouts.find((l) => l.occurrenceId === req.occurrenceId && l.capability.status === 'supported')
+        ?? layouts.find((l) => l.tableId === targetTable && l.capability.status === 'supported');
+    if (!targetLayout) throw notFound('No supported target layout found for related occurrence');
+    const m = model(ctx, access, targetLayout.id);
+    if (m.tableId !== targetTable) throw invalid('Target layout is based on a different table than the related occurrence');
+    const pageSize = req.pageSize ?? base.pageSize;
+    const env = envFor(ctx, access, m);
+    const restrictRecordIds = related.map((r) => r.id);
+    const { found, total } = computeFound(env, undefined, [], restrictRecordIds);
+    const view = this.store.stageNew({
+      scope: ctx.scope, database: ctx.snapshot.database, accountId: ctx.principal.accountId, generation: ctx.snapshot.generation.seq,
+      layoutId: m.layoutId, sort: [], pageSize, restrictRecordIds, foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
+    });
+    return this.pending(this.page(env, view, 0), () => this.store.commitNew(view));
   }
 
   readPortal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor: string | undefined) {

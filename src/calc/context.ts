@@ -13,6 +13,16 @@ export interface HostValues {
   accountPrivilegeSetName: string;
   /** Get ( WindowMode ): the client is always in Browse mode (0). */
   windowMode: 0;
+  /** Wave U1A (script mode only): Get ( ScriptParameter ) of the running script; empty when absent. */
+  scriptParameter?: string;
+  /** Wave U1A: Get ( ScriptResult ), the last Perform Script sub-script's Exit Script result; empty when absent. */
+  scriptResult?: string;
+  /** Wave U1A: Get ( LastError ) of the previous script step (0 when absent). */
+  lastError?: number;
+  /** Wave U1A: Get ( LayoutName ) of the script's current layout. Refused when absent. */
+  layoutName?: string;
+  /** Wave U1A: Get ( TotalRecordCount ) of the current layout's table. Refused when absent. */
+  totalRecordCount?: number;
 }
 
 /**
@@ -53,6 +63,11 @@ export interface CalcContext {
   /** Unstored calculation fields being evaluated (cycle detection). */
   active: Set<string>;
   depth: number;
+  /**
+   * Wave U1A: script variables visible to a script-mode formula, keyed by lowercase name including the `$` / `$$`
+   * prefix (`$local` from the running frame, `$$global` from the session). An unset variable evaluates to empty.
+   */
+  variables?: Map<string, CalcValue>;
 }
 
 export const LIMITS = {

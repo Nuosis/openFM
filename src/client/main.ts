@@ -11,6 +11,7 @@ import { renderChoiceControl } from './record-controls.ts';
 import { renderScriptsWorkspace, type ScriptsWorkspaceHandle } from './scripts-view.ts';
 import { renderRelationshipGraph, type RelationshipGraphHandle } from './graph-view.ts';
 import { renderDatabaseWorkspace, type DatabaseSubTab, type DatabaseViewHandle } from './database-view.ts';
+import { createQuickNav, type ViewAsMode } from './quick-nav.ts';
 import { clearDraft, hasDraft, labelKey, newView, readHash, state, writeHash, type FileState, type ViewState } from './state.ts';
 import { applyShellTheme, setShellTheme, shellTheme, styleGaps } from './theme.ts';
 
@@ -702,7 +703,11 @@ async function addFile(info: api.DbInfo): Promise<void> {
   const prior = state.files.get(info.id);
   const file: FileState = {
     id: info.id, name: info.name, generation: ls.generation ?? info.generation, layouts: ls.data ?? [], labels, occurrences, occurrenceTables,
-    tables: cat.data?.tables ?? [], relationships: cat.data?.relationships ?? [], inspect: cat.data?.operations?.inspect === true, writable: cat.data?.operations?.write === true, designWrite: cat.data?.operations?.designWrite === true, themes: prior?.themes ?? new Map(),
+    tables: cat.data?.tables ?? [], relationships: cat.data?.relationships ?? [], inspect: cat.data?.operations?.inspect === true, writable: cat.data?.operations?.write === true, designWrite: cat.data?.operations?.designWrite === true,
+    fileOptions: cat.data?.fileOptions,
+    globalVariables: prior?.globalVariables ?? {},
+    openedOnce: prior?.openedOnce,
+    themes: prior?.themes ?? new Map(),
   };
   state.files.set(info.id, file);
   syncFileSelect();
@@ -825,7 +830,8 @@ async function selectFile(id: string, layoutId?: number): Promise<void> {
   clear(ui.layout);
   for (const l of file.layouts) ui.layout.append(h('option', { value: String(l.id), text: l.name }));
   showWork();
-  const target = file.layouts.find((l) => l.id === layoutId) ?? file.layouts[0];
+  const initialLayoutId = layoutId ?? file.fileOptions?.openLayoutId;
+  const target = file.layouts.find((l) => l.id === initialLayoutId) ?? file.layouts[0];
   if (!target) {
     state.view = undefined;
     writeHash(id);
@@ -835,7 +841,12 @@ async function selectFile(id: string, layoutId?: number): Promise<void> {
     return;
   }
   ui.layout.value = String(target.id);
+  const firstOpen = !file.openedOnce;
+  file.openedOnce = true;
   await openLayout(target.id);
+  if (firstOpen && layoutId === undefined && file.fileOptions?.hasOnFirstWindowOpen && state.fileId === id) {
+    await fireTrigger('OnFirstWindowOpen', target.id, state.view?.records[state.view.index]?.recordId);
+  }
 }
 
 ui.file.addEventListener('change', () => {
@@ -924,6 +935,14 @@ function env(): RenderEnv | undefined {
     ui.layout.value = String(layoutId);
     void openLayout(layoutId);
   };
+  const openRelated = (obj: any, recordId?: number) => {
+    const nav = obj?.action?.navigation;
+    if (nav?.kind !== 'related' || typeof nav.occurrenceId !== 'number') return;
+    void openRelatedTarget(nav.occurrenceId, nav.layoutId, recordId);
+  };
+  const editGlobal = (tableId: number, fieldId: number, value: string, repetition = 1) => {
+    void saveSessionGlobal(file, tableId, fieldId, value, repetition);
+  };
   const editPortalRow = file.writable ? (portalObj: any, _parentRecordId: number, rowRecordId: number, fieldId: number, value: string) => {
     const tableId = portalObj?.portal?.tableId ?? portalObj?.tableId;
     if (tableId === undefined) return;
@@ -944,9 +963,11 @@ function env(): RenderEnv | undefined {
     loadMore: () => void loadMore(),
     inspectField,
     editField,
+    editGlobal,
     saveRecord: (recordId?: number) => void saveCurrentRecord(recordId),
     runButton,
     navigateLayout,
+    openRelated,
     renderChoiceControl,
     editPortalRow,
     deletePortalRow,
@@ -1042,7 +1063,7 @@ function fieldChoices(view: ViewState, file: FileState): FieldChoice[] {
   return [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
 }
 
-async function openLayout(layoutId: number): Promise<void> {
+async function openLayout(layoutId: number, opts?: { initialViewAs?: ViewAsMode; preloadedPage?: api.Page; restricted?: boolean; skipTriggers?: boolean }): Promise<void> {
   const fileId = state.fileId;
   const file = fileId ? state.files.get(fileId) : undefined;
   if (!file || !fileId) return;
@@ -1072,14 +1093,41 @@ async function openLayout(layoutId: number): Promise<void> {
   }
   if (!state.latest.current('layout', ticket)) return;
   const view = newView(layoutId, model);
+  if (opts?.initialViewAs) view.viewAs = opts.initialViewAs;
+  if (opts?.restricted) view.restricted = true;
   state.view = view;
-  render();
-  await runView(view, null, []);
+  if (opts?.preloadedPage) {
+    const page = opts.preloadedPage;
+    view.viewId = page.viewId;
+    view.revision = page.revision;
+    view.records = page.records;
+    view.next = page.next;
+    view.offset = page.offset ?? 0;
+    view.foundCount = page.foundCount ?? page.records.length;
+    view.totalCount = page.totalCount;
+    view.index = 0;
+    view.loading = false;
+    render();
+  } else {
+    render();
+    await runView(view, null, []);
+  }
+  if (state.view !== view) return;
   void loadLists(view);
+  if (!opts?.skipTriggers) {
+    const triggers: any[] = view.model.layoutTriggers ?? [];
+    const recId = view.records[view.index]?.recordId;
+    if (triggers.some((t) => t.event === 'OnLayoutEnter')) {
+      await fireTrigger('OnLayoutEnter', layoutId, recId);
+    }
+    if (state.view === view && recId !== undefined && triggers.some((t) => t.event === 'OnRecordLoad')) {
+      await fireTrigger('OnRecordLoad', layoutId, view.records[view.index]?.recordId);
+    }
+  }
 }
 
 /** Open (or revise) the server view with a find and sort; the first page replaces what is shown. */
-async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[]): Promise<void> {
+async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[], opts?: { quickFind?: string | null; showAll?: boolean }): Promise<void> {
   const fileId = state.fileId!;
   const { ticket, signal } = state.latest.begin('view');
   view.loading = true;
@@ -1087,10 +1135,16 @@ async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[
   renderStatus();
   try {
     let page: api.Page;
-    const req = { layoutId: view.layoutId, find, sort, pageSize: pageSizeFor(view.model) };
+    const nextQuickFind = opts?.showAll ? undefined : (opts && 'quickFind' in opts ? (opts.quickFind || undefined) : view.quickFind);
+    const req = { layoutId: view.layoutId, find: opts?.showAll ? null : find, ...(nextQuickFind ? { quickFind: nextQuickFind } : {}), sort, pageSize: pageSizeFor(view.model) };
     if (view.viewId) {
       try {
-        page = await api.updateView(fileId, view.viewId, { find, sort }, signal);
+        page = await api.updateView(
+          fileId,
+          view.viewId,
+          opts?.showAll ? { showAll: true, sort } : { find, ...(opts && 'quickFind' in opts ? { quickFind: opts.quickFind } : {}), sort },
+          signal,
+        );
       } catch (e) {
         // An expired view is reopened; any other refusal stands.
         if (!(e instanceof ApiError) || !(e.status === 404 || (e.status === 410 && e.code !== 'stale-generation'))) throw e;
@@ -1100,8 +1154,11 @@ async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[
     if (!state.latest.current('view', ticket) || state.view !== view) return;
     view.viewId = page.viewId ?? view.viewId;
     view.revision = page.revision;
-    view.find = find;
+    view.find = opts?.showAll ? null : find;
+    view.quickFind = page.quickFind ?? nextQuickFind;
+    if (opts?.showAll) view.restricted = false;
     view.sort = sort;
+    view.offset = page.offset ?? 0;
     view.records = page.records;
     view.next = page.next;
     view.foundCount = page.foundCount ?? page.records.length;
@@ -1178,6 +1235,136 @@ async function loadMore(): Promise<boolean> {
   }
 }
 
+async function jumpToRecord(target: 'last' | number): Promise<void> {
+  const view = state.view;
+  const fileId = state.fileId;
+  if (!view?.viewId || !fileId) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before changing records');
+    return;
+  }
+  const { ticket, signal } = state.latest.begin('records');
+  try {
+    const page = await api.jumpRecords(fileId, view.viewId, target, signal);
+    if (!state.latest.current('records', ticket) || state.view !== view) return;
+    const offset = page.offset ?? 0;
+    view.offset = offset;
+    view.records = page.records;
+    view.next = page.next;
+    if (page.foundCount !== undefined) view.foundCount = page.foundCount;
+    if (page.totalCount !== undefined) view.totalCount = page.totalCount;
+    view.index = target === 'last'
+      ? Math.max(0, page.records.length - 1)
+      : Math.max(0, Math.min(page.records.length - 1, target - 1 - offset));
+    view.portals.clear();
+    render();
+    const recId = view.records[view.index]?.recordId;
+    if (recId !== undefined && (view.model.layoutTriggers ?? []).some((t: any) => t.event === 'OnRecordLoad')) {
+      void fireTrigger('OnRecordLoad', view.layoutId, recId);
+    }
+  } catch (e) {
+    if (handle(e, fileId)) return;
+    notice(e instanceof ApiError ? e.message : 'Could not jump to record');
+  }
+}
+
+async function openRelatedTarget(occurrenceId: number, targetLayoutId?: number, recordId?: number): Promise<void> {
+  const view = state.view;
+  const fileId = state.fileId;
+  if (!view?.viewId || !fileId) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before navigating to related records');
+    return;
+  }
+  const recId = recordId ?? view.records[view.index]?.recordId;
+  if (recId === undefined) {
+    notice('No current record to follow relationship from');
+    return;
+  }
+  try {
+    const page = await api.openRelatedView(fileId, view.viewId, {
+      recordId: recId,
+      occurrenceId,
+      ...(targetLayoutId !== undefined ? { targetLayoutId } : {}),
+    });
+    const destLayout = page.layoutId ?? targetLayoutId;
+    if (destLayout === undefined) {
+      notice('No target layout available for related records');
+      return;
+    }
+    ui.layout.value = String(destLayout);
+    await openLayout(destLayout, { preloadedPage: page, restricted: true });
+  } catch (e) {
+    if (!handle(e, fileId)) notice(e instanceof ApiError ? e.message : 'Could not open related records');
+  }
+}
+
+async function saveSessionGlobal(file: FileState, tableId: number, fieldId: number, value: string, repetition = 1): Promise<void> {
+  const currentView = state.view;
+  if (hasDraft(currentView)) {
+    notice('Save or revert your record edits before changing a global field');
+    render();
+    return;
+  }
+  try {
+    await api.setSessionGlobal(file.id, tableId, fieldId, value === '' ? null : value, repetition);
+    const view = state.view;
+    if (state.fileId === file.id && view) {
+      const keepRecId = view.records[view.index]?.recordId;
+      view.viewId = undefined;
+      await runView(view, view.find, view.sort);
+      if (state.view === view && keepRecId !== undefined) {
+        const idx = view.records.findIndex((r) => r.recordId === keepRecId);
+        if (idx >= 0) {
+          view.index = idx;
+          render();
+        }
+      }
+    }
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Could not update global field');
+  }
+}
+
+const quickNav = createQuickNav({
+  onViewAs: (mode) => {
+    const view = state.view;
+    if (!view) return;
+    view.viewAs = mode;
+    render();
+  },
+  onJumpRecord: (oneBasedIndex) => {
+    const view = state.view;
+    if (!view) return;
+    const localIdx = oneBasedIndex - 1 - view.offset;
+    if (localIdx >= 0 && localIdx < view.records.length) {
+      select(localIdx);
+    } else {
+      void jumpToRecord(oneBasedIndex);
+    }
+  },
+  onLastRecord: () => void jumpToRecord('last'),
+  onQuickFind: (query) => {
+    const view = state.view;
+    if (!view) return;
+    if (hasDraft(view)) {
+      notice('Save or revert your edits before searching');
+      return;
+    }
+    void runView(view, view.find, view.sort, { quickFind: query || null });
+  },
+  onShowAll: () => {
+    const view = state.view;
+    if (!view) return;
+    if (hasDraft(view)) {
+      notice('Save or revert your edits before showing all records');
+      return;
+    }
+    void runView(view, null, view.sort, { showAll: true });
+  },
+});
+ui.layoutBar.querySelector('.browse')?.after(quickNav.el);
+
 function select(index: number): void {
   const view = state.view;
   if (!view || index < 0 || index >= view.records.length) return;
@@ -1185,12 +1372,27 @@ function select(index: number): void {
     notice('Save or revert your edits before changing records');
     return;
   }
+  const prevRecId = view.records[view.index]?.recordId;
   view.index = index;
   render();
+  const nextRecId = view.records[index]?.recordId;
+  if (nextRecId !== undefined && nextRecId !== prevRecId && (view.model.layoutTriggers ?? []).some((t: any) => t.event === 'OnRecordLoad')) {
+    void fireTrigger('OnRecordLoad', view.layoutId, nextRecId);
+  }
 }
 
-ui.first.addEventListener('click', () => select(0));
-ui.prev.addEventListener('click', () => state.view && select(state.view.index - 1));
+ui.first.addEventListener('click', () => {
+  const view = state.view;
+  if (!view) return;
+  if (view.offset > 0) void jumpToRecord(1);
+  else select(0);
+});
+ui.prev.addEventListener('click', () => {
+  const view = state.view;
+  if (!view) return;
+  if (view.index > 0) select(view.index - 1);
+  else if (view.offset > 0) void jumpToRecord(view.offset);
+});
 ui.next.addEventListener('click', async () => {
   const view = state.view;
   if (!view) return;
@@ -1257,6 +1459,80 @@ function writableTableFields(file: FileState, tableId: number | undefined): any[
   return (table?.fields ?? []).filter((f: any) => f.kind === 'normal' && !f.global && (f.repetitions ?? 1) === 1 && f.type !== 'container');
 }
 
+let triggerDepth = 0;
+
+async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallbackRecordId?: number, quiet = false): Promise<void> {
+  if (d.globalVariables) file.globalVariables = { ...d.globalVariables };
+  const directLayoutSwitch = !d.relatedTarget && d.navigateLayoutId !== undefined && d.navigateLayoutId !== state.view?.layoutId;
+  const mutated = d.generation > file.generation || d.mode === 'remote-fms' || d.values !== undefined || d.modId !== undefined;
+  if (d.generation > file.generation) file.generation = d.generation;
+  if (mutated && !directLayoutSwitch) {
+    await reloadViewAfterWrite(d.generation, d.recordId ?? fallbackRecordId);
+  }
+  if (d.relatedTarget) {
+    await openRelatedTarget(d.relatedTarget.occurrenceId, d.relatedTarget.layoutId, d.recordId ?? fallbackRecordId);
+  } else if (d.navigateLayoutId !== undefined && d.navigateLayoutId !== state.view?.layoutId) {
+    ui.layout.value = String(d.navigateLayoutId);
+    await openLayout(d.navigateLayoutId, { initialViewAs: d.viewAs, skipTriggers: triggerDepth >= 3 });
+  } else if (d.viewAs && state.view) {
+    state.view.viewAs = d.viewAs;
+    render();
+  }
+  if (d.showAllRecords && state.view) {
+    await runView(state.view, null, state.view.sort, { showAll: true });
+  }
+  if (d.navigateRecord !== undefined && state.view) {
+    const v = state.view;
+    if (d.navigateRecord === 'first') {
+      if (v.offset > 0) await jumpToRecord(1);
+      else select(0);
+    } else if (d.navigateRecord === 'last') {
+      await jumpToRecord('last');
+    } else if (d.navigateRecord === 'prev') {
+      if (v.index > 0) select(v.index - 1);
+      else if (v.offset > 0) await jumpToRecord(v.offset);
+    } else if (d.navigateRecord === 'next') {
+      if (v.index + 1 < v.records.length) select(v.index + 1);
+      else if (v.next && (await loadMore()) && state.view === v) select(v.index + 1);
+    } else if (typeof d.navigateRecord === 'number' && d.navigateRecord >= 1) {
+      await jumpToRecord(d.navigateRecord);
+    }
+  }
+  if (d.dialog) {
+    notice(`${d.dialog.title}: ${d.dialog.message}`);
+  } else if (d.exitResult !== undefined && d.exitResult !== null && d.exitResult !== '') {
+    notice(`${d.scriptName}: ${d.exitResult}`);
+  } else if (!quiet) {
+    notice(`Script "${d.scriptName}" completed`);
+  }
+}
+
+async function fireTrigger(trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad', layoutId: number, recordId?: number): Promise<void> {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!file || triggerDepth >= 3) return;
+  triggerDepth++;
+  try {
+    const res = await api.runTriggerScript(file.id, {
+      trigger,
+      layoutId,
+      ...(recordId !== undefined ? { recordId } : {}),
+      globalVariables: file.globalVariables,
+    });
+    if (state.fileId !== file.id) return;
+    if (res.data.executed) {
+      await applyScriptOutcome(file, res.data, recordId, true);
+    }
+  } catch (e) {
+    if (!handle(e, file.id)) {
+      if (e instanceof ApiError && e.status !== 403 && e.code !== 'script-step-unsupported') {
+        notice(`${trigger}: ${e.message}`);
+      }
+    }
+  } finally {
+    triggerDepth--;
+  }
+}
+
 async function executeButtonScript(obj: any, recordId?: number): Promise<void> {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   const view = state.view;
@@ -1275,22 +1551,9 @@ async function executeButtonScript(obj: any, recordId?: number): Promise<void> {
       layoutId: view.layoutId,
       objectId: obj.id,
       ...(rec ? { recordId: rec.recordId, expectedModId: rec.modId } : {}),
+      globalVariables: file.globalVariables,
     });
-    const d = res.data;
-    if (d.generation > file.generation) {
-      await reloadViewAfterWrite(d.generation, d.recordId ?? rec?.recordId);
-    }
-    if (d.navigateLayoutId !== undefined && d.navigateLayoutId !== view.layoutId) {
-      ui.layout.value = String(d.navigateLayoutId);
-      await openLayout(d.navigateLayoutId);
-    }
-    if (d.dialog) {
-      notice(`${d.dialog.title}: ${d.dialog.message}`);
-    } else if (d.exitResult !== undefined && d.exitResult !== null && d.exitResult !== '') {
-      notice(`${d.scriptName}: ${d.exitResult}`);
-    } else {
-      notice(`Script "${d.scriptName}" completed`);
-    }
+    await applyScriptOutcome(file, res.data, rec?.recordId, false);
   } catch (e) {
     if (!handle(e, file.id)) {
       notice(e instanceof ApiError ? e.message : 'Script execution failed');
@@ -1576,8 +1839,11 @@ function renderStatus(): void {
   const nodes: Node[] = [];
   if (view.loading) nodes.push(h('p', { class: 'note', text: 'Loading…' }));
   if (view.unavailable) nodes.push(h('p', { class: 'warn', role: 'alert', text: `Records unavailable: ${view.unavailable}` }));
-  else if (!view.loading && view.find && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
-  for (const t of view.model.layoutTriggers ?? []) nodes.push(h('p', { class: 'warn', text: `${t.event} script not run: the found set and record may differ from FileMaker.` }));
+  else if (!view.loading && (view.find || view.quickFind) && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
+  for (const t of view.model.layoutTriggers ?? []) {
+    if (t.event === 'OnLayoutEnter' || t.event === 'OnRecordLoad') continue;
+    nodes.push(h('p', { class: 'warn', text: `${t.event} script not run: the found set and record may differ from FileMaker.` }));
+  }
   const gaps = capabilityGaps(view.model, env());
   if (gaps.length) {
     const list = h('ul');
@@ -1598,7 +1864,8 @@ function syncControls(): void {
   const view = state.view;
   const usable = !!view && !view.unavailable && !!view.viewId;
   const n = view?.foundCount ?? 0;
-  ui.first.disabled = !usable || !view!.records.length || view!.index === 0;
+  const absIndex = usable && view!.records.length ? view!.offset + view!.index : -1;
+  ui.first.disabled = !usable || !view!.records.length || absIndex <= 0;
   ui.prev.disabled = ui.first.disabled;
   ui.next.disabled = !usable || (view!.index + 1 >= view!.records.length && !view!.next);
   ui.findBtn.disabled = !view || !!view.unavailable;
@@ -1615,17 +1882,27 @@ function syncControls(): void {
   ui.revertRecBtn.disabled = !canWrite || !dirty || writeBusy;
   ui.delRecBtn.hidden = !canWrite || !rec;
   ui.delRecBtn.disabled = !canWrite || !rec || writeBusy;
-  ui.pos.textContent = usable ? (n ? `${view!.index + 1} / ${n}` : '0 / 0') : '– / –';
+  ui.pos.textContent = usable ? (n ? `${absIndex + 1} / ${n}` : '0 / 0') : '– / –';
   ui.pos.dataset.recordId = rec ? String(rec.recordId) : '';
   const info: string[] = [];
   if (usable) {
-    if (view!.find) info.push(view!.totalCount !== undefined ? `found (${view!.totalCount} total)` : 'found');
+    if (view!.find || view!.quickFind || view!.restricted) info.push(view!.totalCount !== undefined ? `found (${view!.totalCount} total)` : 'found');
     else info.push('total');
     info.push(view!.sort.length ? 'sorted' : 'unsorted');
   }
   ui.setInfo.textContent = info.join(' · ');
   ui.findBtn.classList.toggle('active', !!view?.find);
   ui.sortBtn.classList.toggle('active', !!view?.sort.length);
+  quickNav.update({
+    viewAs: view?.viewAs ?? view?.model?.view ?? 'form',
+    viewsAllowed: view?.model?.viewsAllowed,
+    currentIndex: absIndex,
+    foundCount: usable ? n : undefined,
+    totalCount: usable ? view?.totalCount : undefined,
+    quickFind: view?.quickFind,
+    hasFilter: !!(view?.find || view?.quickFind || view?.restricted),
+    disabled: !usable || view?.loading || writeBusy,
+  });
 }
 
 function render(): void {

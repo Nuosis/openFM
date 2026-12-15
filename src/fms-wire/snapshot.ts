@@ -44,6 +44,8 @@ export class FmsWireSnapshot implements ReadSnapshot {
   private dateStyleCache?: DateStyle;
   private dateStyleConfirmed = false;
   private readonly inFlightTables = new Map<number, Promise<boolean>>();
+  /** Tables whose record subtree exceeded `maxSubtreeBytes`; their records are served by paged remote reads. */
+  private readonly oversizedTables = new Set<number>();
   private readonly materializationListeners = new Set<() => void>();
   private readonly media = new MediaCache(128, 16 * 1024 * 1024);
   private readonly inFlightMedia = new Map<string, Promise<MediaAsset | undefined>>();
@@ -158,11 +160,24 @@ export class FmsWireSnapshot implements ReadSnapshot {
       throw new NativeError('closed', `${this.database} remote FMS connection closed`);
     }
     if (!forceRefresh && this.store.hasTableRecords(tableId)) return false;
+    // A table already known to exceed the subtree budget is not re-downloaded on every view open; callers page it
+    // remotely (isTableOversized).
+    if (this.oversizedTables.has(tableId)) return false;
     let pending = this.inFlightTables.get(tableId);
     if (!pending) {
       pending = (async () => {
         const key = encodeHbamKey([tableId, 5]);
-        const dl = await downloadCompleteSubtree(this.client, key, this.limits.maxSubtreeBytes);
+        let dl: Awaited<ReturnType<typeof downloadCompleteSubtree>>;
+        try {
+          dl = await downloadCompleteSubtree(this.client, key, this.limits.maxSubtreeBytes);
+        } catch (e) {
+          if (e instanceof FmsWireError && e.code === 'resource-limit') {
+            this.oversizedTables.add(tableId);
+            return false;
+          }
+          throw e;
+        }
+        // setTableRecords still enforces maxMaterializedBytes for tables that fit the subtree budget.
         const changed = this.store.setTableRecords(tableId, dl.status === 2 ? dl.opsBuffers : [], dl.totalBytes);
         // Always invalidate cached Resolver so newly loaded or refreshed records are visible immediately (B2).
         invalidateResolver(this);
@@ -187,6 +202,11 @@ export class FmsWireSnapshot implements ReadSnapshot {
       this.inFlightTables.set(tableId, pending);
     }
     return await pending;
+  }
+
+  /** True when the table's record subtree exceeded `maxSubtreeBytes`; page its records via `remoteFetchPage`. */
+  isTableOversized(tableId: number): boolean {
+    return this.oversizedTables.has(tableId);
   }
 
   /**

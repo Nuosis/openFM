@@ -208,7 +208,7 @@ export function objectKindCapability(o: Pick<ReaderObject, 'kind' | 'action' | '
       if (o.action.stepId === 1 && o.action.scriptId !== undefined) return SUPPORTED;
       const nav = buttonNavigation(o.action);
       if (nav?.kind === 'layout') return SUPPORTED;
-      if (nav?.kind === 'related') return unsupported('go-to-related-record-not-supported');
+      if (nav?.kind === 'related') return SUPPORTED;
       return unsupported('script-action-not-run');
     }
     case 'chart': return unsupported('chart');
@@ -268,7 +268,14 @@ export class Presentation {
       const capability = !d ? unsupported('layout-design-undecoded') : !o ? unsupported('layout-occurrence-missing') : !o.local ? unsupported('layout-occurrence-external') : SUPPORTED;
       return { id: l.id, name: l.name, ...(o ? { occurrenceId: o.id, tableId: o.tableId } : {}), view: d?.view ?? 'form', ...(d?.themeId !== undefined ? { themeId: d.themeId } : {}), capability };
     });
-    this.summary = { layouts, valueLists: lists, themes };
+    const fo = schema.fileOptions;
+    const fileOptions = fo && (fo.openLayoutId !== undefined || fo.onFirstWindowOpen?.scriptId !== undefined)
+      ? {
+          ...(fo.openLayoutId !== undefined ? { openLayoutId: fo.openLayoutId } : {}),
+          ...(fo.onFirstWindowOpen?.scriptId !== undefined ? { hasOnFirstWindowOpen: true } : {}),
+        }
+      : undefined;
+    this.summary = { layouts, valueLists: lists, themes, ...(fileOptions ? { fileOptions } : {}) };
   }
 
   static fromTree(root: Node, schema: Schema, catalog: Catalog, cancel?: Cancellation): Presentation {
@@ -277,6 +284,31 @@ export class Presentation {
 
   catalog(): PresentationCatalog {
     return this.summary;
+  }
+
+  /** Server-side button script-parameter formula (never serialized on RenderObject). */
+  buttonParameter(layoutId: number, objectId: number): string | undefined {
+    const d = this.readerDesigns.get(layoutId);
+    if (!d) return undefined;
+    const find = (objs: readonly ReaderObject[]): ReaderObject | undefined => {
+      for (const o of objs) {
+        if (o.id === objectId) return o;
+        if (o.children?.length) {
+          const hit = find(o.children);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+    const p = find(d.objects)?.action?.parameter;
+    return typeof p === 'string' && p.length > 0 ? p : undefined;
+  }
+
+  /** Server-side layout trigger parameter formula (never serialized on RenderModel). */
+  triggerParameter(layoutId: number, event: string): string | undefined {
+    const d = this.readerDesigns.get(layoutId);
+    const p = d?.triggers?.find((t) => t.event === event)?.parameter;
+    return typeof p === 'string' && p.length > 0 ? p : undefined;
   }
 
   valueList(id: number): ValueListDescriptor | undefined {

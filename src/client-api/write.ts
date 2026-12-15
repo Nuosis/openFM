@@ -26,6 +26,7 @@ import {
 import { ClientError, denied, invalid, notFound, readOnly, stale, unsupported } from './errors.ts';
 import type { Shared } from './router.ts';
 import { isRemoteBinding } from './source.ts';
+import { sessionGlobals } from '../read/session-globals.ts';
 
 export interface ClientWriteContext {
   requestId: string;
@@ -258,6 +259,7 @@ function advanceBindingAfterCommit(
     binding.generation = nextSnap.generation.seq;
     binding.principal = updatedPrincipal;
     binding.scope = newScope();
+    sessionGlobals.migrateScope(oldScope, binding.scope);
     s.ops.discardScope(oldScope);
 
     const table = nextSnap.catalog().tables.find((t) => t.id === tableId);

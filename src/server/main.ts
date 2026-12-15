@@ -9,6 +9,7 @@ import { CLIENT_ROOT, ClientRouter, FailureLimiter, type Shared } from '../clien
 import { ADMIN_ROOT, AdminRouter } from '../admin/router.ts';
 import { loadAdminCredentialsFile } from '../admin/auth.ts';
 import { ReadOperations } from '../client-api/read-adapter.ts';
+import { sessionGlobals } from '../read/session-globals.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
@@ -52,6 +53,7 @@ const ops = await ReadOperations.load(host, resolve(new URL('../..', import.meta
 logs.event('client.read-service', { source: ops.source });
 const sessions = new SessionStore({ idleMs: (config.client.sessionIdleSeconds ?? config.client.sessionIdleMinutes * 60) * 1000, absoluteMs: (config.client.sessionAbsoluteSeconds ?? config.client.sessionAbsoluteMinutes * 60) * 1000, agentMs: (config.client.agentTokenSeconds ?? config.client.agentTokenMinutes * 60) * 1000, maxSessions: config.client.maxSessions }, (binding, why) => {
   ops.discardScope(binding.scope);
+  sessionGlobals.clearScope(binding.scope);
   fmsWire.disposeBinding(binding);
   logs.event('client.binding-disposed', { db: binding.dbId, reason: why });
 });
