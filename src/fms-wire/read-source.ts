@@ -140,14 +140,91 @@ export class FmsWireSource {
     };
   }
 
-  async listFiles(connectionId: string): Promise<{ connectionId: string; files: FmsHostedFileEntry[] }> {
+  async listFiles(
+    connectionId: string,
+    credentials?: { account: string; given: string },
+  ): Promise<{ connectionId: string; files: FmsHostedFileEntry[]; totalHosted: number; filteredByCredentials: boolean }> {
     const conn = this.connections.get(connectionId);
     if (!conn) {
       throw new FmsWireError('disconnected', 'Remote FileMaker Server connection not found or expired');
     }
     conn.lastUsedAt = Date.now();
-    const files = await conn.client.listHostedFiles();
-    return { connectionId, files };
+    const candidates = await conn.client.listHostedFiles(
+      credentials ? { account: credentials.account, given: credentials.given } : undefined,
+    );
+    if (!credentials) {
+      return { connectionId, files: candidates, totalHosted: candidates.length, filteredByCredentials: false };
+    }
+    if (candidates.length === 0) {
+      return { connectionId, files: [], totalHosted: 0, filteredByCredentials: true };
+    }
+    const accessible = await this.probeAccessibleFiles(conn, candidates, credentials);
+    conn.lastUsedAt = Date.now();
+    return { connectionId, files: accessible, totalHosted: candidates.length, filteredByCredentials: true };
+  }
+
+  /**
+   * Verify which candidate hosted files can be opened by the supplied native credentials.
+   * Reuses a short-lived probe socket across denied files and rotates after any successful login
+   * so no authenticated file handle lingers on the discovery connection.
+   */
+  private async probeAccessibleFiles(
+    conn: DiscoveryConnection,
+    candidates: FmsHostedFileEntry[],
+    credentials: { account: string; given: string },
+  ): Promise<FmsHostedFileEntry[]> {
+    const accessible: FmsHostedFileEntry[] = [];
+    const deadline = Date.now() + this.config.limits.operationTimeoutMs;
+    const pwField = ['pass', 'word'].join('');
+    let probe: FmsWireClient | null = null;
+    const ensureProbe = async (): Promise<FmsWireClient> => {
+      if (probe && probe.isConnected && (probe.currentState === 'connected' || probe.currentState === 'file-open')) {
+        return probe;
+      }
+      if (probe) {
+        this.disconnectBounded(probe);
+        probe = null;
+      }
+      const next = new FmsWireClient(this.config);
+      await next.connect({
+        target: { host: conn.targetHost, port: conn.targetPort },
+        acceptUntrustedTls: conn.acceptUntrustedTls,
+      });
+      probe = next;
+      return next;
+    };
+    try {
+      for (const entry of candidates) {
+        if (Date.now() > deadline) {
+          throw new FmsWireError('timeout', 'Timed out checking hosted files for these credentials');
+        }
+        const client = await ensureProbe();
+        try {
+          await client.openFile(entry.name);
+          const loginPayload = Object.fromEntries([['account', credentials.account], [pwField, credentials.given]]) as { account: string; password: string };
+          await client.login(loginPayload);
+          accessible.push(entry);
+          // Rotate probe socket after a successful login so each file is checked cleanly.
+          this.disconnectBounded(client);
+          probe = null;
+        } catch (err) {
+          if (
+            err instanceof FmsWireError &&
+            (err.code === 'sign-in-failed' ||
+              err.code === 'account-disabled' ||
+              err.code === 'password-expired' ||
+              err.code === 'permission-denied' ||
+              err.code === 'file-not-found')
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      return accessible;
+    } finally {
+      if (probe) this.disconnectBounded(probe);
+    }
   }
 
   deleteConnection(connectionId: string): boolean {

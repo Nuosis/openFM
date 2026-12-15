@@ -171,11 +171,18 @@ export function loadConfig(path: string): ServerConfig {
       ...(h.label ? { label: h.label } : {}),
     });
   }
+  if ('allowPublicHosts' in rawFmsWire && typeof rawFmsWire.allowPublicHosts !== 'boolean') {
+    fail(path, 'fmsWire.allowPublicHosts must be boolean');
+  }
   const fmsLimits = { ...DEFAULT_FMS_WIRE_LIMITS, ...(rawFmsWire.limits ?? {}) };
   for (const [k, v] of Object.entries(fmsLimits)) {
     if (!Number.isInteger(v) || (v as number) < 1) fail(path, `fmsWire.limits.${k} must be a positive integer`);
   }
-  const fmsWire: FmsWireConfig = { allowedHosts, limits: fmsLimits };
+  const fmsWire: FmsWireConfig = {
+    allowedHosts,
+    allowPublicHosts: rawFmsWire.allowPublicHosts !== false,
+    limits: fmsLimits,
+  };
   return { ...(raw as ServerConfig), limits, client, admin, fmsWire };
 }
 

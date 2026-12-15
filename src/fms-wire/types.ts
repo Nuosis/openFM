@@ -23,7 +23,7 @@ export interface FmsAllowedHostConfig {
   allowedCidrs?: string[];
   /** Optional path to a PEM CA bundle for trusting a private/self-signed FMS certificate. */
   caFile?: string;
-  /** Operator opt-in permitting user-confirmed unverified TLS for this specific host only. Default false. */
+  /** Operator opt-in permitting user-confirmed unverified TLS for this specific host only. Default false for configured entries. */
   allowInsecureTlsOptIn?: boolean;
   /** Optional human label shown in the client UI. */
   label?: string;
@@ -39,8 +39,10 @@ export interface FmsWireLimitsConfig {
 }
 
 export interface FmsWireConfig {
-  /** Explicit allowlist of remote FileMaker Server hosts. Empty by default (fail-closed). */
+  /** Optional operator host presets and overrides (e.g., allowedCidrs for private/LAN targets, caFile, or label). */
   allowedHosts: FmsAllowedHostConfig[];
+  /** Allow connecting to arbitrary public FileMaker Server hosts not listed in allowedHosts (SSRF private/loopback/metadata blocks still enforced). Default true. */
+  allowPublicHosts?: boolean;
   limits: FmsWireLimitsConfig;
 }
 

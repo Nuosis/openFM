@@ -1,7 +1,7 @@
-// SSRF & destination allowlist policy for outbound FileMaker Server connections.
+// SSRF & destination policy for outbound FileMaker Server connections.
 // Resolves DNS once, validates every candidate A/AAAA record, normalizes IPv4-mapped IPv6,
 // rejects loopback/link-local/multicast/unspecified/cloud-metadata addresses, and requires
-// explicit operator allowlist entries for every host (and explicit CIDR entries for private IPs).
+// explicit operator allowedCidrs entries for private/LAN IPs while allowing public FMS hosts.
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { FmsWireError } from './errors.ts';
@@ -156,23 +156,29 @@ function isPrivate(ip: string, family: 4 | 6): boolean {
 }
 
 /**
- * Validate a target against the operator allowlist, resolve DNS once, validate every returned IP,
- * and return the pinned IP to connect to (while keeping the configured hostname for TLS SNI).
+ * Validate a target against SSRF/network policy (plus optional operator overrides in allowedHosts),
+ * resolve DNS once, validate every returned IP, and return the pinned IP to connect to
+ * (while keeping the requested hostname for TLS SNI).
  */
 export async function resolveAndValidateTarget(
   target: FmsTarget,
   config: FmsWireConfig,
 ): Promise<ValidatedDestination> {
   const hostLower = target.host.toLowerCase();
-  const entry = config.allowedHosts.find(
+  const configured = config.allowedHosts.find(
     (h) => h.host.toLowerCase() === hostLower && (h.port ?? 5003) === target.port,
   );
-  if (!entry) {
+  if (!configured && config.allowPublicHosts === false) {
     throw new FmsWireError(
       'host-not-allowed',
       `FileMaker Server ${target.host}:${target.port} is not in the configured allowedHosts policy`,
     );
   }
+  const entry: FmsAllowedHostConfig = configured ?? {
+    host: hostLower,
+    port: target.port,
+    allowInsecureTlsOptIn: true,
+  };
 
   let rawAddresses: Array<{ address: string; family: number }>;
   const literalFam = isIP(target.host);

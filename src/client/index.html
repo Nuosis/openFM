@@ -44,39 +44,44 @@
 </header>
 <main>
   <section id="signin" class="signin" hidden>
-    <form id="signin-form" autocomplete="on">
+    <div class="signin-card">
       <div class="signin-brand"><img src="openfm-mark.svg" alt="openFM" width="44" height="44"><h1>open<strong>FM</strong></h1></div>
-      <div class="source-tabs" role="tablist" aria-label="Source">
-        <button id="src-local" type="button" role="tab" aria-selected="true" class="active">openFM</button>
-        <button id="src-fms" type="button" role="tab" aria-selected="false">FileMaker Server</button>
-      </div>
-      <div id="local-fields">
-        <label>File <input name="database" type="text" required maxlength="100" autocomplete="off" spellcheck="false"></label>
-      </div>
-      <div id="fms-fields" hidden>
-        <div id="fms-chips" class="fms-chips" hidden></div>
-        <label>Host
-          <div class="fms-host-row">
-            <input id="fms-host" name="fmsHost" type="text" maxlength="255" placeholder="host:5003" autocomplete="off" spellcheck="false">
-            <button id="fms-connect" type="button">Connect</button>
-          </div>
+      <form id="signin-form" autocomplete="on">
+        <div id="server-chips" class="fms-chips" hidden></div>
+        <label>Server address
+          <input id="server-address" name="serverAddress" type="text" required maxlength="255" placeholder="host:5003 or openFM" autocomplete="off" spellcheck="false">
         </label>
         <label id="fms-tls-wrap" class="fms-tls-opt" hidden>
           <input id="fms-untrusted" type="checkbox"> Allow unverified certificate
         </label>
-        <p id="fms-status" class="fms-status" hidden></p>
-        <label id="fms-file-wrap" hidden>Hosted file
-          <select id="fms-file" name="fmsFile"></select>
+        <label>User name <input id="signin-account" name="account" type="text" required maxlength="256" autocomplete="username" spellcheck="false"></label>
+        <label>Password
+          <input id="signin-cred" name="credential" type="password" maxlength="512" autocomplete="current-password">
         </label>
+        <p id="signin-status" class="fms-status" hidden></p>
+        <p id="signin-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="signin-cancel" type="button" hidden>Cancel</button>
+          <button id="signin-continue" type="submit" class="primary">Continue</button>
+        </div>
+      </form>
+      <div id="file-picker" class="file-picker" hidden>
+        <div class="file-picker-head">
+          <div class="file-picker-meta">
+            <strong id="files-server-title"></strong>
+            <span id="files-summary" class="muted"></span>
+          </div>
+          <button id="files-change" type="button">Change</button>
+        </div>
+        <input id="files-filter" class="files-filter" type="search" placeholder="Filter files…" aria-label="Filter files" hidden>
+        <div id="files-list" class="file-list" role="listbox" aria-label="Available FileMaker files" tabindex="0"></div>
+        <p id="files-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="files-cancel" type="button" hidden>Cancel</button>
+          <button id="files-open" type="button" class="primary" disabled>Open file</button>
+        </div>
       </div>
-      <label>Account <input name="account" type="text" required maxlength="256" autocomplete="username" spellcheck="false"></label>
-      <label>Password <input name="credential" type="password" maxlength="512" autocomplete="current-password"></label>
-      <p id="signin-error" class="error" role="alert" hidden></p>
-      <div class="actions">
-        <button id="signin-cancel" type="button" hidden>Cancel</button>
-        <button type="submit" class="primary">Sign in</button>
-      </div>
-    </form>
+    </div>
   </section>
   <section id="work" class="work" hidden>
     <div id="panel" class="panel-host" hidden></div>

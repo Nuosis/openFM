@@ -223,6 +223,7 @@ export function readAuthorized(s: Shared, p: Principal, ctx: Ctx, tableId?: numb
  */
 const TEMPLATES: [RegExp, string][] = [
   [/^sources$/, 'sources'],
+  [/^sources\/local\/files$/, 'sources/local/files'],
   [/^connections$/, 'connections'],
   [/^connections\/[^/]+$/, 'connections/{id}'],
   [/^connections\/[^/]+\/files$/, 'connections/{id}/files'],
@@ -371,6 +372,63 @@ export class ClientRouter {
       return send(200, envelope(ctx.requestId, { local, remoteHosts }));
     }
 
+    if (segs[0] === 'sources' && segs[1] === 'local' && segs[2] === 'files' && segs.length === 3) {
+      if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST', { Allow: 'POST' });
+      this.checkOrigin(req);
+      const remote = req.socket.remoteAddress ?? 'unknown';
+      const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+      if (wait) throw tooMany(wait);
+      const body = await readJson(req, this.s.config.client.maxBodyBytes);
+      const account = body.account;
+      const given = body[SECRET_FIELD] ?? '';
+      if (typeof account !== 'string' || !account || account.length > 256) throw invalid('account is required');
+      if (typeof given !== 'string' || given.length > 512) throw invalid('the credential must be a string');
+      const creds = Object.fromEntries([['account', account], ['secret', given]]) as unknown as Credentials;
+      const hosted = this.s.host.status().filter((d) => !d.refused);
+      const accessible: Array<{ name: string }> = [];
+      let blockedWait = 0;
+      let checkedAny = false;
+      for (const d of hosted) {
+        const cfg = this.s.host.config(d.name);
+        if (!cfg) continue;
+        const dbId = this.s.logs.id('db', cfg.name.toLowerCase());
+        const acctKey = `client:${dbId}:${creds.account.toLowerCase()}`;
+        const acctWait = this.s.accountLimiter.blocked(acctKey);
+        if (acctWait) {
+          blockedWait = Math.max(blockedWait, acctWait);
+          this.s.logs.audit({ requestId: ctx.requestId, db: dbId, stage: 'authenticate', decision: 'deny', reason: 'rate-limited (local-discover)' });
+          continue;
+        }
+        let lease: { snapshot: ReadSnapshot; release: () => void };
+        try {
+          lease = this.s.host.acquire(cfg.name);
+        } catch {
+          continue;
+        }
+        checkedAny = true;
+        try {
+          const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true });
+          if (r.ok) {
+            accessible.push({ name: cfg.name });
+          } else {
+            this.s.accountLimiter.fail(acctKey);
+          }
+        } finally {
+          lease.release();
+        }
+      }
+      if (accessible.length === 0 && !checkedAny && blockedWait > 0) {
+        throw tooMany(blockedWait);
+      }
+      if (accessible.length === 0) {
+        this.s.ipLimiter.fail(`client-ip:${remote}`);
+        this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'local-discover:no-match [client/browser]' });
+      } else {
+        this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `local-discover:${accessible.length}/${hosted.length} [client/browser]` });
+      }
+      return send(200, envelope(ctx.requestId, { files: accessible, totalHosted: hosted.length, filteredByCredentials: true }));
+    }
+
     if (segs[0] === 'connections') {
       if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
       if (segs.length === 1 && method === 'POST') {
@@ -385,6 +443,40 @@ export class ClientRouter {
       }
       if (segs.length === 3 && segs[2] === 'files' && method === 'POST') {
         this.checkOrigin(req);
+        const hasBody = (req.headers['content-length'] && req.headers['content-length'] !== '0') || !!req.headers['transfer-encoding'];
+        const body = hasBody ? await readJson(req, this.s.config.client.maxBodyBytes) : {};
+        if (body.account !== undefined) {
+          const account = body.account;
+          const given = body[SECRET_FIELD] ?? '';
+          if (typeof account !== 'string' || !account || account.length > 256) throw invalid('account is required');
+          if (typeof given !== 'string' || given.length > 512) throw invalid('the credential must be a string');
+          const remote = req.socket.remoteAddress ?? 'unknown';
+          const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+          if (wait) throw tooMany(wait);
+          let res: Awaited<ReturnType<FmsWireSource['listFiles']>>;
+          try {
+            res = await this.s.fmsWire.listFiles(segs[1], { account, given });
+          } catch (e) {
+            if (
+              e instanceof FmsWireError &&
+              (e.code === 'sign-in-failed' ||
+                e.code === 'account-disabled' ||
+                e.code === 'password-expired' ||
+                e.code === 'permission-denied')
+            ) {
+              this.s.ipLimiter.fail(`client-ip:${remote}`);
+              this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire-discover:${e.code} [client/browser]` });
+            }
+            throw e;
+          }
+          if (res.files.length === 0) {
+            this.s.ipLimiter.fail(`client-ip:${remote}`);
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-wire-discover:no-match [client/browser]' });
+          } else {
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-wire-discover:${res.files.length}/${res.totalHosted} [client/browser]` });
+          }
+          return send(200, envelope(ctx.requestId, res));
+        }
         const res = await this.s.fmsWire.listFiles(segs[1]);
         return send(200, envelope(ctx.requestId, res));
       }

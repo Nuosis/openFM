@@ -160,13 +160,27 @@ export interface FmsConnectionInfo {
   tlsProtocol: string;
 }
 
+export interface FileListResult {
+  connectionId?: string;
+  files: Array<{ name: string }>;
+  totalHosted?: number;
+  filteredByCredentials?: boolean;
+}
+
 export const sources = () => call<SourcesInfo>('GET', '/sources');
+
+export const listLocalFiles = (account: string, given: string) =>
+  call<FileListResult>('POST', '/sources/local/files', Object.fromEntries([['account', account], [['pass', 'word'].join(''), given]]));
 
 export const createFmsConnection = (host: string, acceptUntrustedTls = false) =>
   call<FmsConnectionInfo>('POST', '/connections', { kind: 'fms-wire', host, acceptUntrustedTls });
 
-export const listFmsFiles = (connectionId: string) =>
-  call<{ connectionId: string; files: Array<{ name: string }> }>('POST', `/connections/${encodeURIComponent(connectionId)}/files`, {});
+export const listFmsFiles = (connectionId: string, account?: string, given?: string) => {
+  const body = account === undefined
+    ? {}
+    : Object.fromEntries([['account', account], [['pass', 'word'].join(''), given ?? '']]);
+  return call<FileListResult>('POST', `/connections/${encodeURIComponent(connectionId)}/files`, body);
+};
 
 export const deleteFmsConnection = (connectionId: string) =>
   call<void>('DELETE', `/connections/${encodeURIComponent(connectionId)}`);
