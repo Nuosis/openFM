@@ -107,31 +107,41 @@ openfm --url https://127.0.0.1:7443 --ca runtime/tls/ca.pem -d MyApp -a Admin sc
 
 ---
 
-## Connecting an MCP Client (Alpha)
+## Connecting an Agent Harness / MCP Client (Alpha)
 
-openFM exposes a **Streamable HTTP MCP endpoint** at `POST /mcp` (JSON-RPC 2.0, protocol `2025-06-18` / `2025-03-26`, JSON responses only — no SSE stream, no query parameters, and browser `Origin` headers are rejected).
+The recommended alpha workflow is **local-first**: run your own local openFM server over the `.fmp12` file copies you want to work on, connect your agent harness to that local server, and give the agent native FileMaker credentials only for the specific files it should access. Every read, record edit, and design change is enforced against that account's native FileMaker privilege set.
 
-### 1. Mint a Bearer agent token
+### 1. Start a local openFM server
 
-Authenticate against a native FileMaker account inside one hosted `.fmp12` file using `POST /api/client/v1/agent-token`:
+Point `runtime/config.json` at your local `.fmp12` copies (see [Quick Start](#quick-start)) and launch the server:
 
 ```bash
-curl -X POST https://openfm.claritycustomsoftware.com/api/client/v1/agent-token \
-  -H "Content-Type: application/json" \
-  -d '{"database":"MyApp","account":"Admin","password":"<password>"}'
+openfm serve --repo /path/to/openFM --config runtime/config.json
 ```
 
-The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to the single database and native FileMaker principal.
+This starts the local HTTPS server at `https://127.0.0.1:7443` with OData v4, the PWA (`/app/`), Client API (`/api/client/v1`), and the Streamable HTTP MCP endpoint (`POST /mcp`).
 
-### 2. Configure your MCP client
+### 2. Connect your agent harness and grant file credentials
 
-Point any Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `/mcp` with the `Authorization` header:
+You can connect an agent harness to your local server in either of two ways:
+
+#### Option A: Direct Streamable HTTP MCP (`POST /mcp`)
+
+Mint a per-file Bearer token against a native FileMaker account using `POST /api/client/v1/agent-token`:
+
+```bash
+curl --cacert runtime/tls/ca.pem -X POST https://127.0.0.1:7443/api/client/v1/agent-token \
+  -H "Content-Type: application/json" \
+  -d '{"database":"MyApp","account":"Admin","password":"<your-fm-password>"}'
+```
+
+The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to that single database and native FileMaker principal. Point your Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `https://127.0.0.1:7443/mcp` (JSON-RPC 2.0, protocol `2025-06-18` / `2025-03-26`, JSON responses only — no SSE stream, no query parameters, and browser `Origin` headers are rejected):
 
 ```json
 {
   "mcpServers": {
     "openfm": {
-      "url": "https://openfm.claritycustomsoftware.com/mcp",
+      "url": "https://127.0.0.1:7443/mcp",
       "headers": {
         "Authorization": "Bearer <accessToken>"
       }
@@ -140,7 +150,21 @@ Point any Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `/mcp
 }
 ```
 
-For local self-hosted servers, replace the origin with `https://127.0.0.1:7443` (and trust your local CA certificate).
+*(Trust your local dev CA certificate in your OS/Node runtime, or swap in a remote/self-hosted openFM URL if you are not running locally.)*
+
+#### Option B: Agent with shell access via the `openfm` CLI
+
+If your agent harness can run terminal commands, give it the local server URL and the native FileMaker credentials for the target file(s) via environment variables:
+
+```bash
+export OPENFM_URL="https://127.0.0.1:7443"
+export OPENFM_CA="/path/to/runtime/tls/ca.pem"
+export OPENFM_DB="MyApp"
+export OPENFM_ACCOUNT="Admin"
+export OPENFM_PASSWORD="<your-fm-password>"
+```
+
+The agent can then work on that file directly using `openfm schema`, `openfm query`, `openfm record ...`, `openfm design ...`, or `openfm mcp tools` / `openfm mcp call <tool_name> --args '{...}'` — the CLI mints a fresh agent token automatically per command.
 
 ### 3. Tools advertised by privilege level
 
@@ -155,8 +179,7 @@ For local self-hosted servers, replace the origin with `https://127.0.0.1:7443` 
 
 - **Token lifetime:** Agent tokens are short-lived and stored in memory only (60-minute default lifetime, 30-minute idle timeout; server restarts invalidate active tokens; no OAuth or refresh flow yet).
 - **One token per database:** Each token is scoped to a single hosted `.fmp12` database and native FileMaker account.
-- **Generation pinning:** Writes performed through the same MCP session advance its generation automatically. If another client (PWA, OData, or another MCP session) writes to the file, the next MCP call returns `410` stale and revokes the token — re-mint a token to reconnect.
-- **CLI shortcut:** For one-off terminal calls without manually managing tokens, the [`openfm` CLI](cli/README.md) mints tokens automatically via `openfm mcp tools` and `openfm mcp call <tool_name> --args '{...}'`.
+- **Generation pinning:** Writes performed through the same MCP session advance its generation automatically. If another client (PWA, OData, or another MCP session) writes to the file, the next MCP call returns `410` stale and revokes the token — re-mint a token (or use the CLI) to reconnect.
 
 ---
 
