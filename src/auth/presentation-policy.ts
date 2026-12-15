@@ -218,8 +218,17 @@ export function valueListFor(snapshot: Snapshot, access: PresentationAccess, lis
     if (!isFieldReadable(tp, v.field.fieldId)) {
       return { ...v, capability: denied('field-no-access') };
     }
-    if (v.field.secondFieldId !== undefined && !isFieldReadable(tp, v.field.secondFieldId)) {
-      return { ...v, capability: denied('field-no-access') };
+    if (v.field.secondFieldId !== undefined) {
+      const secondTable = v.field.secondOccurrenceId !== undefined
+        ? snapshot.catalog().occurrences.find((o) => o.id === v.field!.secondOccurrenceId)?.tableId
+        : table;
+      if (secondTable !== table) {
+        const d2 = deniedBy(tableRead(access, snapshot.database, secondTable, snapshot));
+        if (d2) return { ...v, capability: d2 };
+      }
+      if (secondTable === undefined || !isFieldReadable(tablePolicyOf(access.principal.profile, secondTable), v.field.secondFieldId)) {
+        return { ...v, capability: denied('field-no-access') };
+      }
     }
   }
   return v;

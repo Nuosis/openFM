@@ -106,8 +106,8 @@ export interface ViewState {
   portals: Map<string, PortalState>;
   /** Record id that owns `draft`; a draft can never be saved to a different record. */
   draftRecordId?: number;
-  /** Pending unsaved field edits for `draftRecordId` (fieldId -> edited string or null to clear). */
-  draft: Map<number, string | null>;
+  /** Pending unsaved field edits for `draftRecordId` ("fieldId" or "fieldId[rep]" -> edited string or null to clear). */
+  draft: Map<string, string | null>;
 }
 
 export function clearDraft(view: ViewState | undefined): void {

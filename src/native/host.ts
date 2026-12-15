@@ -40,7 +40,10 @@ import { types as utilTypes } from 'node:util';
 import type { Principal } from '../auth/accounts.ts';
 import { authorizeWritePolicy, type WriteOperation } from '../auth/authorize.ts';
 import { designAdmission } from '../auth/presentation-policy.ts';
-import { authorizeWriteDetails } from '../auth/record-policy.ts';
+import { authorizeWriteDetails, evaluateRecordAccess, isFieldModifiable, tablePolicyOf } from '../auth/record-policy.ts';
+import { buildTree, FmpFile } from '../../vendor/fmp12-reader/src/index.ts';
+import { mutateCatalog } from './catalog-chunks.ts';
+import { buildLocalContainerBlobEdits } from './container-write.ts';
 import {
   R7_DESIGN_PROFILE_ID,
   planDesignTransaction,
@@ -4809,6 +4812,188 @@ export async function transactDesign(
           if (!committedOrUncertain) {
             discardPrivateStage(privateStage);
           }
+        }
+      } finally {
+        releaseLease();
+      }
+    });
+  } finally {
+    inFlight.finish();
+  }
+}
+
+export interface TransactContainerResult {
+  readonly ok: true;
+  readonly database: string;
+  readonly generation: number;
+  readonly previousGeneration: number;
+  readonly blobId: number | null;
+}
+
+export interface TransactContainerFailure {
+  readonly ok: false;
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+}
+
+/**
+ * Atomically upload, replace, or clear a local container field cell (`[tableId, 31, 5, blobId]` + `[tableId, 5, recordId]`)
+ * under the host write queue, enforcing standard record update policy (not design Full Access).
+ */
+export async function transactContainer(
+  host: Host,
+  req: {
+    readonly database: string;
+    readonly principal: Principal;
+    readonly tableId: number;
+    readonly recordId: number;
+    readonly fieldId: number;
+    readonly repetition: number;
+    readonly payload: { filename: string; mime: string; bytes: Uint8Array } | null;
+  },
+): Promise<TransactContainerResult | TransactContainerFailure> {
+  const bridge = getInternalHostTxBridge(host);
+  if (!bridge || bridge.isClosed()) {
+    return { ok: false, status: 503, code: 'host-unavailable', message: 'host write bridge unavailable' };
+  }
+  const dbKey = bridge.resolveDatabaseKey(req.database);
+  if (!dbKey) {
+    return { ok: false, status: 404, code: 'not-found', message: 'database not hosted' };
+  }
+  const inFlight = bridge.beginInFlight();
+  if (!inFlight.ok) {
+    return { ok: false, status: 503, code: inFlight.code, message: 'host is shutting down' };
+  }
+  try {
+    return await withDatabaseWriteQueue(host, dbKey, async () => {
+      let session: InternalHostTxSession;
+      try {
+        session = bridge.acquireTxSession(dbKey);
+      } catch (err) {
+        const code = err instanceof NativeError ? err.code : 'host-acquire-failed';
+        return { ok: false, status: 503, code, message: 'failed to acquire database write session' };
+      }
+      const {
+        database: sessionDatabase,
+        dbKey: sessionDbKey,
+        configuredFile,
+        snapshot,
+        parentDir,
+        parentId,
+        sourceDev,
+        readSourceBytes,
+        confirmUnchanged,
+        commitCandidate,
+        releaseLease,
+      } = session;
+      try {
+        if (snapshot.generation.seq !== req.principal.generation) {
+          return { ok: false, status: 410, code: 'stale-generation', message: 'The file changed since you signed in; sign in again' };
+        }
+        const auth = authorizeWritePolicy(snapshot, req.principal, 'update', req.tableId);
+        if (auth.effect !== 'allow') {
+          return { ok: false, status: 403, code: 'denied', message: 'This account does not have write permission on this table' };
+        }
+        const table = snapshot.catalog().tables.find((t) => t.id === req.tableId);
+        const field = table?.fields.find((f) => f.id === req.fieldId);
+        if (!table || !field || field.type !== 'container' || field.kind !== 'normal' || field.global) {
+          return { ok: false, status: 400, code: 'invalid-request', message: 'Target field is not a writable non-global container field' };
+        }
+        if (req.repetition < 1 || req.repetition > Math.max(1, field.repetitions)) {
+          return { ok: false, status: 400, code: 'invalid-request', message: 'Repetition out of bounds for container field' };
+        }
+        const rec = snapshot.record(req.tableId, req.recordId, { deadline: Date.now() + 10_000, check() {} });
+        if (!rec) return { ok: false, status: 404, code: 'not-found', message: `Record ${req.recordId} not found` };
+        if (req.principal.profile.kind === 'custom') {
+          if (!isFieldModifiable(tablePolicyOf(req.principal.profile, req.tableId), req.fieldId)) {
+            return { ok: false, status: 403, code: 'denied', message: 'This account cannot modify this container field' };
+          }
+          const recAuth = evaluateRecordAccess(snapshot, req.principal, req.tableId, 'edit', rec, { deadline: Date.now() + 10_000, check() {} });
+          if (!recAuth.allowed) return { ok: false, status: 403, code: 'denied', message: 'This account cannot modify this record' };
+        }
+        const expectedRecordModId = rec.modId ?? 0;
+        const nextRecordModId = expectedRecordModId + 1;
+
+        const srcBytes = readSourceBytes();
+        const file = new FmpFile(srcBytes);
+        const root = buildTree(file, () => true, file.chunks(undefined, [req.tableId]));
+        const built = buildLocalContainerBlobEdits(root, req.tableId, req.recordId, req.fieldId, req.repetition, req.payload);
+        if (built.edits.length === 0) {
+          return {
+            ok: true as const,
+            database: sessionDatabase,
+            generation: snapshot.generation.seq,
+            previousGeneration: snapshot.generation.seq,
+            blobId: built.blobId,
+          };
+        }
+        const mutated = mutateCatalog(srcBytes, built.edits);
+        const candidateSha256 = createHash('sha256').update(mutated.file).digest('hex');
+        confirmUnchanged();
+        const txId = `cnt-${randomUUID()}`;
+        const planId = `r6a_${randomUUID()}`;
+        const requestDigest = computeRequestDigest({
+          dbKey: sessionDbKey,
+          configuredFile,
+          accountId: req.principal.accountId,
+          channel: req.principal.channel ?? 'client',
+          expectedVersion: { generation: snapshot.generation.seq },
+          operation: { kind: 'update', tableId: req.tableId, recordId: req.recordId, fieldId: req.fieldId, repetition: req.repetition },
+          allowSplit: true,
+        });
+        const staged = stagePrivateCandidateForCommit({
+          parentDir,
+          expectedParentId: parentId,
+          expectedSourceDev: sourceDev,
+          candidate: mutated.file,
+          expectedCandidateSha256: candidateSha256,
+        });
+        if (!staged.ok) {
+          return { ok: false, status: 503, code: staged.code, message: 'failed to stage container candidate' };
+        }
+        const privateStage = staged.stage;
+        let committedOrUncertain = false;
+        try {
+          const ownCheck = verifyPrivateStageOwned(privateStage);
+          if (!ownCheck.ok) {
+            return { ok: false, status: 503, code: ownCheck.code, message: 'staged container candidate verification failed' };
+          }
+          const commitRes = commitCandidate({
+            stage: privateStage,
+            transactionId: txId,
+            planId,
+            profileId: R6_A_PROFILE_ID,
+            accountId: req.principal.accountId,
+            privilegeSetId: req.principal.privilegeSetId,
+            channel: req.principal.channel ?? 'client',
+            requestDigest,
+            oldSha256: snapshot.generation.sha256,
+            newSha256: candidateSha256,
+            tableId: req.tableId,
+            operation: 'update',
+            recordId: req.recordId,
+            expectedRecordModId,
+            nextRecordModId,
+            recordVersions: Object.freeze([{ tableId: req.tableId, recordId: req.recordId, recordModId: nextRecordModId }]),
+          });
+          if (commitRes.ok) {
+            committedOrUncertain = true;
+            return {
+              ok: true as const,
+              database: sessionDatabase,
+              generation: commitRes.receipt.generation,
+              previousGeneration: commitRes.receipt.oldGeneration,
+              blobId: built.blobId,
+            };
+          }
+          if (commitRes.kind === 'post-rename-uncertain') {
+            committedOrUncertain = true;
+            return { ok: false, status: 503, code: commitRes.code, message: 'container commit outcome uncertain after rename' };
+          }
+          return { ok: false, status: 503, code: commitRes.code, message: 'container commit failed before rename' };
+        } finally {
+          if (!committedOrUncertain) discardPrivateStage(privateStage);
         }
       } finally {
         releaseLease();

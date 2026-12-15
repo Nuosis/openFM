@@ -6,6 +6,8 @@ import type { RecordData } from './api.ts';
 import { h, place } from './dom.ts';
 import { rawText, show, type NumberFormat } from './format.ts';
 import { drawPortal, portalRowOf } from './portal.ts';
+import { renderContainerControl } from './container-control.ts';
+import { renderCalendarControl, renderRepeatingFieldControl } from './record-controls.ts';
 import { labelKey, type FileState, type ViewState } from './state.ts';
 import { applyActiveResolved, applyBox, applyFill, applyResolved, applyText, iconStyle, stylePart, withOverlay } from './theme.ts';
 
@@ -34,6 +36,8 @@ export interface RenderEnv {
   inspectField?(binding: any): void;
   /** Present only when the server admits native record writes for this file (C1c). */
   editField?(recordId: number, fieldId: number, value: string, el: HTMLElement): void;
+  /** Edit a repetition (>= 1) of a repeating field on the current record. */
+  editRepeatingField?(recordId: number, fieldId: number, repetition: number, value: string, el: HTMLElement): void;
   /** Session-scoped global field edit (commits immediately to in-memory server store without writing the file). */
   editGlobal?(tableId: number, fieldId: number, value: string, repetition?: number): void;
   saveRecord?(recordId?: number): void;
@@ -47,12 +51,20 @@ export interface RenderEnv {
   renderChoiceControl?: (args: ChoiceControlArgs) => HTMLElement;
   /** Edit one field of a portal row (the hook owns persistence and redraw). */
   editPortalRow?: (portal: any, parentRecordId: number, rowRecordId: number, fieldId: number, value: string, el: HTMLElement) => void;
+  /** Create a new related row through a portal with allowCreate enabled. */
+  createPortalRow?: (portal: any, parentRecordId: number, values: Record<string, string | null>) => void;
   /** Delete a portal row (only offered when the portal allows deletion; the hook confirms with the user). */
   deletePortalRow?: (portal: any, parentRecordId: number, rowRecordId: number) => void;
   /** Authenticated URL for an image library asset (button icons, embedded layout graphics). */
   imageUrl?: (imageId: number) => string;
-  /** Authenticated URL for a container field image blob on a specific record. */
+  /** Authenticated URL for a container field inline preview on a specific record. */
   containerUrl?: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) => string;
+  /** Authenticated URL for downloading a container field payload as an attachment. */
+  containerDownloadUrl?: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) => string;
+  /** Upload/replace a container cell's file. */
+  uploadContainer?: (tableId: number, recordId: number, fieldId: number, repetition: number, file: File) => void;
+  /** Clear a container cell. */
+  clearContainer?: (tableId: number, recordId: number, fieldId: number, repetition: number) => void;
 }
 
 const REASONS: Record<string, string> = {
@@ -148,7 +160,47 @@ function cellText(v: unknown): string | undefined {
   return s.ok ? s.text : '';
 }
 
-/** `obj.text` with its merge tokens filled from the record (or portal row, then its parent record). */
+/** Resolve FileMaker layout merge symbols (<<$$var>>, <<@@>>, <<RecordNumber>>, <<FoundCount>>, etc.). */
+function resolveClientSymbols(text: string, env: RenderEnv): string {
+  if (!text.includes('<<') && !text.includes('{{')) return text;
+  const now = new Date();
+  const mm = now.getMonth() + 1;
+  const dd = now.getDate();
+  const yyyy = now.getFullYear();
+  const h24 = now.getHours();
+  const h12 = h24 % 12 || 12;
+  const min = String(now.getMinutes()).padStart(2, '0');
+  const sec = String(now.getSeconds()).padStart(2, '0');
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const dateStr = `${mm}/${dd}/${yyyy}`;
+  const timeStr = `${h12}:${min}:${sec} ${ampm}`;
+  const recNum = env.view.records.length ? String(env.view.offset + env.view.index + 1) : '';
+  const found = String(env.view.foundCount ?? env.view.records.length);
+  const total = env.view.totalCount !== undefined ? String(env.view.totalCount) : found;
+  const globals = new Map<string, string>();
+  for (const [k, v] of Object.entries(env.file.globalVariables ?? {})) globals.set(k.toLowerCase(), v);
+  const resolveInner = (inner: string): string | undefined => {
+    if (inner.startsWith('$')) return globals.get(inner.toLowerCase()) ?? '';
+    switch (inner.toLowerCase()) {
+      case '@@': case 'recordnumber': return recNum;
+      case 'foundcount': return found;
+      case 'totalrecordcount': return total;
+      case '##': case 'pagenumber': return '1';
+      case '//': case 'currentdate': return dateStr;
+      case '::': case 'currenttime': return timeStr;
+      case 'currenttimestamp': return `${dateStr} ${timeStr}`;
+      case 'layoutname': return env.view.model?.name ?? '';
+      case 'filename': return env.file.name ?? '';
+      default: return undefined;
+    }
+  };
+  return text.replace(/<<([^<>]{1,200})>>|\{\{([^{}]{1,200})\}\}/g, (full, a, b) => {
+    const val = resolveInner(String(a ?? b));
+    return val === undefined ? full : val;
+  });
+}
+
+/** `obj.text` with its merge tokens and FileMaker symbols filled from the record (or portal row, then its parent record). */
 export function mergedText(obj: any, rec: RecordData | undefined, env: RenderEnv): { text: string; gaps: string[] } {
   let text: string = obj.text ?? '';
   const gaps: string[] = [];
@@ -158,7 +210,7 @@ export function mergedText(obj: any, rec: RecordData | undefined, env: RenderEnv
     if (value === undefined) gaps.push(m.reason ?? (rec ? 'merge-value-not-sent' : 'no-record'));
     text = text.split(m.token).join(value ?? '');
   });
-  return { text, gaps };
+  return { text: resolveClientSymbols(text, env), gaps };
 }
 
 const isHidden = (v: unknown) => !!v && typeof v === 'object' && (v as { status?: string }).status === 'hidden';
@@ -258,10 +310,11 @@ function editTarget(obj: any, rec: RecordData | undefined, env: RenderEnv, v: un
   const field = scalarField(env, env.view.model.tableId, b.fieldId);
   if (!field) return undefined;
   const recId = rec.recordId;
-  const dirty = env.view.draftRecordId === recId && env.view.draft.has(field.id);
+  const draftKey = String(field.id);
+  const dirty = env.view.draftRecordId === recId && env.view.draft.has(draftKey);
   return {
     fieldId: field.id, type: field.type, multiline, recordId: recId, dirty,
-    current: dirty ? (env.view.draft.get(field.id) ?? '') : (rawText(v) ?? ''),
+    current: dirty ? (env.view.draft.get(draftKey) ?? '') : (rawText(v) ?? ''),
     write: (value, el) => env.editField!(recId, field.id, value, el),
     save: () => env.saveRecord?.(recId),
   };
@@ -336,26 +389,36 @@ function choiceControl(obj: any, target: EditTarget, list: { entries: any[] }, e
 
 /** One repetition of a field control. */
 function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?: RecordData): HTMLElement {
-  if (v && typeof v === 'object' && (v as any).status === 'value' && (v as any).type === 'container') {
-    const ref = (v as any).value;
-    const box = h('div', { class: 'fm-field fm-container', role: 'img', 'aria-label': label, tabindex: 0 });
-    if (ref?.kind === 'container' && env.containerUrl) {
-      const img = h('img', {
-        class: `fm-container-img${obj.containerFormat === 'crop' ? ' fm-container-crop' : ''}`,
-        src: env.containerUrl(ref),
-        alt: label,
-        loading: 'lazy',
-      });
-      img.addEventListener('error', () => {
-        img.remove();
-        box.classList.add('fm-container-empty');
-      });
-      box.append(img);
-    } else {
-      box.classList.add('fm-container-empty');
-    }
-    readOnlyKeys(box, env);
-    return box;
+  const b = obj.binding;
+  const boundTableId = b ? env.file.occurrenceTables.get(b.occurrenceId) : undefined;
+  const boundField = boundTableId !== undefined ? env.file.tables.find((t) => t.id === boundTableId)?.fields?.find((f: any) => f.id === b.fieldId) : undefined;
+  const isContainerCell = (v && typeof v === 'object' && (v as any).status === 'value' && (v as any).type === 'container')
+    || (boundField?.type === 'container' && (!v || (v as any).status === 'value'));
+  if (isContainerCell) {
+    const ref = (v as any)?.type === 'container' ? (v as any).value : undefined;
+    const tId = ref?.tableId ?? boundTableId ?? 0;
+    const rId = ref?.recordId ?? rec?.recordId ?? 0;
+    const fId = ref?.fieldId ?? b?.fieldId ?? 0;
+    const rep = ref?.repetition ?? b?.repetition ?? 1;
+    const canEditContainer = !!env.file.writable && !boundField?.global && !portalRowOf(rec) && rId > 0 && tId > 0 && fId > 0;
+    const ctrl = renderContainerControl({
+      label,
+      tableId: tId,
+      recordId: rId,
+      fieldId: fId,
+      repetition: rep,
+      hasValue: !!ref,
+      filename: ref?.filename,
+      mime: ref?.mime,
+      kind: ref?.payloadKind,
+      crop: obj.containerFormat === 'crop',
+      viewUrl: ref && env.containerUrl ? env.containerUrl(ref) : undefined,
+      downloadUrl: ref && env.containerDownloadUrl ? env.containerDownloadUrl(ref) : undefined,
+      writable: canEditContainer,
+      onUpload: canEditContainer && env.uploadContainer ? (file) => env.uploadContainer!(tId, rId, fId, rep, file) : undefined,
+      onClear: canEditContainer && env.clearContainer ? () => env.clearContainer!(tId, rId, fId, rep) : undefined,
+    });
+    return ctrl;
   }
   const fmt: NumberFormat | undefined = obj.format?.number;
   const list = listEntries(env, obj.valueListId);
@@ -365,13 +428,28 @@ function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?:
   const display = obj.display ?? 'edit';
   const editable = !problem ? editTarget(obj, rec, env, v) : undefined;
   const choice = display === 'checkbox' || display === 'radio' || display === 'dropdown' || display === 'popup';
+  const extraPlaceholder = rec?.extras?.[String(obj.id)]?.placeholder;
   if (editable && choice && list?.status === 'ready') return choiceControl(obj, editable, list, env, label);
+  if (editable && display === 'calendar') {
+    return renderCalendarControl({
+      fieldId: editable.fieldId,
+      recordId: editable.recordId,
+      value: editable.current,
+      label,
+      dirty: editable.dirty,
+      onChange: (next, el) => {
+        editable.write(next, el);
+        if (editable.isGlobal) editable.save();
+      },
+      onSave: () => editable.save(),
+    });
+  }
   if (editable && (display === 'edit' || display === 'dropdown' || display === 'popup')) {
     const recId = editable.recordId;
     const cls = `fm-field fm-editable${editable.isGlobal ? ' fm-global-edit' : ''}${editable.dirty ? ' fm-dirty' : ''}`;
     const ctrl = editable.multiline
-      ? (h('textarea', { class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
-      : (h('input', { type: 'text', class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
+      ? (h('textarea', { class: cls, 'aria-label': label, ...(extraPlaceholder ? { placeholder: extraPlaceholder } : {}), 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
+      : (h('input', { type: 'text', class: cls, 'aria-label': label, ...(extraPlaceholder ? { placeholder: extraPlaceholder } : {}), 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
     ctrl.value = editable.current;
     ctrl.addEventListener('input', () => editable.write(ctrl.value, ctrl));
     if (editable.isGlobal) {
@@ -469,17 +547,50 @@ function drawField(obj: any, rec: RecordData | undefined, env: RenderEnv, dx: nu
       if (e.key === 'Enter') env.inspectField!(b);
     });
   }
+  const tip = rec?.extras?.[String(obj.id)]?.tooltip;
+  if (tip) wrap.title = tip;
   if (reps === 1) {
     wrap.append(styled(fieldControl(obj, v, env, label, rec), obj));
   } else {
     // The server sends the first shown repetition's cell with all shown repetitions in `repetitions`.
     const cells = (v as { repetitions?: unknown[] } | undefined)?.repetitions;
     const first = b?.repetition ?? 1;
-    for (let i = 0; i < reps; i++) {
-      const rv = cells ? cells[i] : i === 0 || (v as { status?: string } | undefined)?.status !== 'value' ? v : null;
-      const c = fieldControl(obj, rv, env, `${label} [${first + i}]`);
-      c.style.height = `${height / reps}px`;
-      wrap.append(styled(c, obj));
+    const tableId = b ? env.file.occurrenceTables.get(b.occurrenceId) : undefined;
+    const field = tableId !== undefined ? env.file.tables.find((t) => t.id === tableId)?.fields?.find((f: any) => f.id === b.fieldId) : undefined;
+    const canEditRep = !!rec && !portalRowOf(rec) && !!env.editRepeatingField && b?.occurrenceId === env.view.model.occurrenceId
+      && field && field.kind === 'normal' && !field.global && field.type !== 'container' && !obj.concealed;
+    if (canEditRep) {
+      const dirtyReps = new Set<number>();
+      const vals = Array.from({ length: reps }, (_, i) => {
+        const rep = first + i;
+        const dKey = rep <= 1 ? String(field.id) : `${field.id}[${rep}]`;
+        if (env.view.draftRecordId === rec.recordId && env.view.draft.has(dKey)) {
+          dirtyReps.add(rep);
+          return env.view.draft.get(dKey) ?? '';
+        }
+        const rv = cells ? cells[i] : i === 0 ? v : null;
+        return rawText(rv) ?? '';
+      });
+      const ctrl = renderRepeatingFieldControl({
+        fieldId: field.id,
+        recordId: rec.recordId,
+        startRepetition: first,
+        count: reps,
+        orientation: width > height * 1.5 ? 'horizontal' : 'vertical',
+        values: vals,
+        dirtyReps,
+        label,
+        onChange: (rep, val, el) => env.editRepeatingField!(rec.recordId, field.id, rep, val, el),
+        onSave: () => env.saveRecord?.(rec.recordId),
+      });
+      wrap.append(styled(ctrl, obj));
+    } else {
+      for (let i = 0; i < reps; i++) {
+        const rv = cells ? cells[i] : i === 0 || (v as { status?: string } | undefined)?.status !== 'value' ? v : null;
+        const c = fieldControl(obj, rv, env, `${label} [${first + i}]`);
+        c.style.height = `${height / reps}px`;
+        wrap.append(styled(c, obj));
+      }
     }
   }
   return wrap;
@@ -645,13 +756,20 @@ function buildButtonContent(el: HTMLElement, label: string, obj: any, active: bo
 function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, extra: Record<string, string | undefined> = {}, active = false, dividerStyle?: any): void {
   const act = buttonAction(obj, rec, env);
   if (act.reason) return void host.append(unavailable(obj, act.reason, env, dx, dy));
-  const label = obj.merges ? mergedText(obj, rec, env).text : (obj.text || obj.name || obj.action?.scriptName || '');
+  const extraLabel = rec?.extras?.[String(obj.id)]?.buttonLabel;
+  const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+  const label = extraLabel !== undefined
+    ? extraLabel
+    : obj.merges
+      ? mergedText(obj, rec, env).text
+      : resolveClientSymbols(obj.text || obj.name || obj.action?.scriptName || '', env);
+  const titleText = extraTip ?? act.title;
   const el = h('button', {
     type: 'button', class: 'fm-obj fm-button', 'data-object-id': obj.id,
     ...(obj.action?.scriptId !== undefined ? { 'data-script-id': String(obj.action.scriptId) } : {}),
     ...(obj.action?.navigation ? { 'data-navigation': obj.action.navigation.kind } : {}),
     ...(obj.name ? { 'data-object-name': obj.name } : {}),
-    ...(act.title ? { title: act.title } : {}),
+    ...(titleText ? { title: titleText } : {}),
     ...(!label || obj.icon?.display === 'icon' ? { 'aria-label': label || obj.name || obj.action?.step || 'Button' } : {}),
     ...extra,
     onclick: (e: Event) => { e.stopPropagation(); act.run?.(); },
@@ -821,7 +939,10 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
       return;
     case 'text': {
       const merged = obj.merges ? mergedText(obj, rec, env) : undefined;
-      const el = h('div', { class: 'fm-obj fm-text', 'data-object-id': obj.id, text: merged ? merged.text : (obj.text ?? '') });
+      const textContent = merged ? merged.text : resolveClientSymbols(obj.text ?? '', env);
+      const el = h('div', { class: 'fm-obj fm-text', 'data-object-id': obj.id, text: textContent });
+      const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+      if (extraTip) el.title = extraTip;
       if (merged?.gaps.length) {
         el.dataset.mergeGap = String(merged.gaps.length);
         el.title = [...new Set(merged.gaps)].map(reasonText).join('; ');

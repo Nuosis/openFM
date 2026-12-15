@@ -16,7 +16,7 @@ import {
 import { buildCatalog } from '../native/catalog.ts';
 import { readSavedGlobalsFromMap, type SavedGlobals } from '../native/globals.ts';
 import { Presentation } from '../native/layouts.ts';
-import { MediaCache, containerKey, imageKey, readSingleBlobFromNode, type MediaAsset } from '../native/media.ts';
+import { MediaCache, containerKey, imageKey, readSingleBlobFromNode, readSinglePayloadFromNode, type ContainerPayload, type MediaAsset } from '../native/media.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { scanRawRecords } from '../native/records.ts';
 import type { FieldDefinition, SecurityNodes } from '../native/snapshot.ts';
@@ -518,6 +518,24 @@ export class FmsWireSnapshot implements ReadSnapshot {
   /** Download only [tableId, 31, 5, blobId] from FMS and extract its web-safe image. */
   fetchContainerBlob(tableId: number, blobId: number): Promise<MediaAsset | undefined> {
     return this.fetchMedia(containerKey(tableId, blobId), [tableId, 31, 5, blobId]);
+  }
+
+  /** Download only [tableId, 31, 5, blobId] from FMS and extract image, PDF, or downloadable file payload. */
+  async fetchContainerPayload(tableId: number, blobId: number, opts?: { download?: boolean }): Promise<ContainerPayload | undefined> {
+    this.assertOpen();
+    if (!Number.isSafeInteger(tableId) || tableId <= 0 || !Number.isSafeInteger(blobId) || blobId <= 0) return undefined;
+    let dl: Awaited<ReturnType<typeof downloadCompleteSubtree>>;
+    try {
+      dl = await downloadCompleteSubtree(this.client, encodeHbamKey([tableId, 31, 5, blobId]), Math.min(this.limits.maxSubtreeBytes, 24 * 1024 * 1024));
+    } catch (e) {
+      if (e instanceof FmsWireError && e.code === 'resource-limit') return undefined;
+      throw e;
+    }
+    this.assertOpen();
+    if (dl.status !== 2 || dl.opsBuffers.length === 0) return undefined;
+    const blob = new Node();
+    mergeOpsIntoNode(blob, [], dl.opsBuffers);
+    return readSinglePayloadFromNode(blobId, blob, opts);
   }
 
   /** Download only [31, 5, imageId] from FMS and extract its web-safe image. */

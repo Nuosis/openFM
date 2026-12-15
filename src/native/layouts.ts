@@ -24,19 +24,22 @@ import {
 import type { ResolvedStyle, ThemePresentation } from './presentation-types.ts';
 import { defaultElement, partElement, resolve, scanThemeSheet, themeLayers, themePresentation, type GapEntry, type LayerInput, type ThemeGaps } from './styles.ts';
 import type { Cancellation, Catalog, CatalogField } from './types.ts';
+import { isMergeSymbolToken } from '../read/merge-symbols.ts';
 
 const TO_XML_OFFSET = 1064960; // FileMaker XML occurrence id = native id + this (documentation only)
 void TO_XML_OFFSET;
 
-/** Join operators with a labelled raw byte. */
-const JOIN_BYTES: Record<number, '=' | '×'> = { 0: '=', 6: '×' };
+/** Join operators mapped from FileMaker raw predicate bytes (0..6). */
+const JOIN_BYTES: Record<number, '=' | '≠' | '<' | '≤' | '>' | '≥' | '×'> = {
+  0: '=', 1: '≠', 2: '<', 3: '≤', 4: '>', 5: '≥', 6: '×',
+};
 const VALUE_LIST_TAIL = '020100020100017a';
 
 export interface RelationshipSupport {
   id: number;
   left: number;
   right: number;
-  operators: ('=' | '×')[];
+  operators: ('=' | '≠' | '<' | '≤' | '>' | '≥' | '×')[];
   capability: CapabilityState;
 }
 
@@ -55,7 +58,7 @@ function relationshipSupport(root: Node, schema: Schema, catalog: Catalog): Map<
   const local = new Set(catalog.occurrences.filter((o) => o.local).map((o) => o.id));
   for (const r of schema.relationships) {
     const preds = [...(raw?.child(r.id)?.child(3)?.kv.values() ?? [])];
-    const operators: ('=' | '×')[] = [];
+    const operators: ('=' | '≠' | '<' | '≤' | '>' | '≥' | '×')[] = [];
     let capability: CapabilityState = SUPPORTED;
     if (!local.has(r.leftTableOccurrenceId) || !local.has(r.rightTableOccurrenceId)) capability = unsupported('relationship-not-local');
     else if (!preds.length || preds.length !== r.predicates.length) capability = unsupported('relationship-predicates-not-decoded');
@@ -112,14 +115,23 @@ function valueLists(root: Node, catalog: Catalog): ValueListDescriptor[] {
     else if (!occurrenceId || !fieldId) capability = unsupported('value-list-field-missing');
     else if (flags === 0x00 && !secondFieldId && !secondOccurrenceId) field = { occurrenceId, fieldId, showSecondOnly: false, sortBy: 'first' };
     else if (flags === 0x06 && secondFieldId && secondOccurrenceId === occurrenceId) field = { occurrenceId, fieldId, secondFieldId, showSecondOnly: true, sortBy: 'second' };
-    else if (flags === 0x06 && secondFieldId && secondOccurrenceId && secondOccurrenceId !== occurrenceId) capability = unsupported('value-list-second-field-other-occurrence');
+    else if (flags === 0x06 && secondFieldId && secondOccurrenceId && secondOccurrenceId !== occurrenceId) field = { occurrenceId, fieldId, secondOccurrenceId, secondFieldId, showSecondOnly: true, sortBy: 'second' };
     else capability = unsupported(`value-list-options-undecoded:${flags.toString(16).padStart(2, '0')}`);
-    if (field && relatedFromId) capability = unsupported('related-values-only-undecoded');
+    if (field && relatedFromId) field.relatedFromId = relatedFromId;
     if (field && capability.status === 'supported') {
       const o = occ.get(occurrenceId);
       const table = o && catalog.tables.find((t) => t.id === o.tableId);
       if (!o || !o.local || !table) capability = unsupported('value-list-occurrence-missing');
-      else if (!table.fields.some((f) => f.id === fieldId) || (field.secondFieldId && !table.fields.some((f) => f.id === field!.secondFieldId))) capability = unsupported('value-list-field-missing');
+      else if (!table.fields.some((f) => f.id === fieldId)) capability = unsupported('value-list-field-missing');
+      else if (field.secondFieldId) {
+        const so = field.secondOccurrenceId ? occ.get(field.secondOccurrenceId) : o;
+        const stable = so && catalog.tables.find((t) => t.id === so.tableId);
+        if (!so || !so.local || !stable || !stable.fields.some((f) => f.id === field!.secondFieldId)) capability = unsupported('value-list-field-missing');
+      }
+      if (capability.status === 'supported' && field.relatedFromId) {
+        const ro = occ.get(field.relatedFromId);
+        if (!ro || !ro.local) capability = unsupported('value-list-occurrence-missing');
+      }
     }
     out.push({ ...base, ...(field ? { field } : {}), capability });
   }
@@ -425,15 +437,28 @@ export class Presentation {
     };
 
     const occByName = new Map(this.catalogRef.occurrences.map((o) => [o.name, o]));
-    const merges = (text: string, context: number | undefined): MergeToken[] => mergeTokens(text).map((t) => {
-      const occurrenceId = t.occurrence !== undefined ? occByName.get(t.occurrence)?.id : context;
-      if (occurrenceId === undefined) return { token: t.token, reason: t.occurrence !== undefined ? 'merge-occurrence-missing' : 'no-layout-context' };
-      const table = tables.get(occ.get(occurrenceId)?.tableId ?? -1);
-      const field = table?.fields.find((x) => x.name === t.field);
-      if (!field) return { token: t.token, reason: 'merge-field-missing' };
-      const b = binding({ tableOccurrenceId: occurrenceId, fieldId: field.id }, 1, context);
-      return { token: t.token, binding: b, ...('reason' in b.capability ? { reason: b.capability.reason } : {}) };
-    });
+    const merges = (text: string, context: number | undefined): MergeToken[] => {
+      const out: MergeToken[] = [];
+      for (const t of mergeTokens(text)) {
+        const occurrenceId = t.occurrence !== undefined ? occByName.get(t.occurrence)?.id : context;
+        const table = occurrenceId !== undefined ? tables.get(occ.get(occurrenceId)?.tableId ?? -1) : undefined;
+        const field = table?.fields.find((x) => x.name === t.field);
+        // Unqualified named merge symbols (<<RecordNumber>>, <<LayoutName>>, etc.) are resolved separately unless a
+        // real field on the layout's table carries that exact name.
+        if (t.occurrence === undefined && !field && isMergeSymbolToken(t.field)) continue;
+        if (occurrenceId === undefined) {
+          out.push({ token: t.token, reason: t.occurrence !== undefined ? 'merge-occurrence-missing' : 'no-layout-context' });
+          continue;
+        }
+        if (!field) {
+          out.push({ token: t.token, reason: 'merge-field-missing' });
+          continue;
+        }
+        const b = binding({ tableOccurrenceId: occurrenceId, fieldId: field.id }, 1, context);
+        out.push({ token: t.token, binding: b, ...('reason' in b.capability ? { reason: b.capability.reason } : {}) });
+      }
+      return out;
+    };
 
     const theme = d.themeId !== undefined ? this.themes.get(d.themeId) : undefined;
     const tgaps = d.themeId !== undefined ? this.themeGaps().get(d.themeId)?.byPath : undefined;
@@ -455,6 +480,7 @@ export class Presentation {
       if (o.conditions?.length) f.conditions = o.conditions.map((c) => c.formula);
       if (o.tooltip) f.tooltip = o.tooltip;
       if (o.placeholder) f.placeholder = o.placeholder;
+      if (o.label && o.kind === 'button') f.buttonLabel = o.label;
       let capability = objectKindCapability(o);
       const out: RenderObject = {
         id: o.id, kind: o.kind, bounds: { ...o.bounds }, anchors: { ...o.anchors },
@@ -520,17 +546,29 @@ export class Presentation {
         let pc: CapabilityState = !po ? unsupported('portal-occurrence-missing')
           : !po.local ? unsupported('portal-occurrence-external')
           : context === undefined ? unsupported('portal-without-layout-context')
-          : current ? unsupported('current-table-portal')
+          : current ? SUPPORTED
           : path ? path.capability : unsupported('no-relationship-path');
-        if (pc.status === 'supported' && p.filter) pc = unsupported('portal-filter-not-evaluated');
         if (pc.status === 'supported' && p.sort?.some((s) => s.valueListId !== undefined)) pc = unsupported('portal-sort-by-value-list');
         if (p.filter) f.portalFilter = p.filter;
+        let allowCreate = false;
+        if (!current && path?.path?.length === 1) {
+          const sr = this.schema.relationships.find((r) => r.id === path.path![0]);
+          const rs = this.relationships.get(path.path[0]);
+          if (sr && rs && rs.operators.length > 0 && rs.operators.every((op) => op === '=')) {
+            allowCreate = sr.leftTableOccurrenceId === context && sr.rightTableOccurrenceId === p.tableOccurrenceId
+              ? sr.rightCreate === true
+              : sr.rightTableOccurrenceId === context && sr.leftTableOccurrenceId === p.tableOccurrenceId
+                ? sr.leftCreate === true
+                : false;
+          }
+        }
         const desc: PortalDescriptor = {
           objectId: o.id, layoutId: d.id, occurrenceId: p.tableOccurrenceId, ...(po ? { tableId: po.tableId } : {}),
           kind: current ? 'current-table' : 'related', ...(path?.path ? { path: path.path } : {}),
           rows: p.rows, initialRow: p.initialRow,
           ...(p.sort?.length ? { sort: p.sort.map((s) => ({ occurrenceId: s.field.tableOccurrenceId, fieldId: s.field.fieldId, descending: !!s.descending, ...(s.valueListId !== undefined ? { valueListId: s.valueListId } : {}) })) } : {}),
           filtered: !!p.filter, scrolling: !!p.scrolling, allowDelete: !!p.allowDelete,
+          ...(allowCreate ? { allowCreate: true } : {}),
           rowObjectIds: (o.children ?? []).map((c) => c.id), capability: pc,
         };
         out.portal = desc;

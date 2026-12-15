@@ -177,3 +177,139 @@ export function renderChoiceControl(o: ChoiceControlOptions): HTMLElement {
   if (!entries) return renderUnavailable(o);
   return o.display === 'checkbox' || o.display === 'radio' ? renderGroup(o, entries) : renderMenu(o, entries);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Drop-down calendar and repeating-field controls (U2B).
+
+function bindSaveKeys(el: HTMLElement, onSave: (() => void) | undefined): void {
+  if (!onSave) return;
+  el.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+      e.preventDefault();
+      onSave();
+    }
+  });
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+function validYmd(y: number, m: number, d: number): string {
+  if (!Number.isInteger(y) || y < 1 || y > 9999 || m < 1 || m > 12 || d < 1) return '';
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  if (d > days) return '';
+  return `${String(y).padStart(4, '0')}-${pad2(m)}-${pad2(d)}`;
+}
+
+/**
+ * Normalize FileMaker / ISO date text to the `YYYY-MM-DD` an `<input type="date">` accepts: `YYYY-MM-DD` (a trailing
+ * time, as in an ISO timestamp, is ignored), `YYYY/M/D`, and US-order `M/D/YYYY`, `M-D-YYYY` or `M.D.YYYY`. Two-digit
+ * years are not guessed. Anything else, including impossible dates, gives `''`.
+ */
+export function toHtmlDateValue(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (s === '') return '';
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ].*)?$/.exec(s);
+  if (m) return validYmd(+m[1], +m[2], +m[3]);
+  m = /^(\d{1,2})([/.-])(\d{1,2})\2(\d{4})(?:[T ].*)?$/.exec(s);
+  if (m) return validYmd(+m[4], +m[1], +m[3]);
+  return '';
+}
+
+export interface CalendarControlOptions {
+  fieldId: number;
+  recordId: number;
+  /** Stored or draft date text, in FileMaker or ISO form. */
+  value: string;
+  label: string;
+  dirty: boolean;
+  disabled?: boolean;
+  /** Called with `YYYY-MM-DD`, or `''` when the date is cleared. */
+  onChange: (nextIsoValue: string, el: HTMLElement) => void;
+  /** Called on Cmd/Ctrl+S or Enter. */
+  onSave?: () => void;
+}
+
+/** A date field shown as a drop-down calendar (native `<input type="date">`). */
+export function renderCalendarControl(o: CalendarControlOptions): HTMLElement {
+  const input = h('input', {
+    type: 'date',
+    class: `fm-field fm-calendar fm-editable${o.dirty ? ' fm-dirty' : ''}`,
+    'aria-label': o.label,
+    'data-field-id': String(o.fieldId),
+    'data-record-id': String(o.recordId),
+    disabled: !!o.disabled,
+  }) as HTMLInputElement;
+  const initial = toHtmlDateValue(o.value);
+  input.value = initial;
+  // Stored text that is not a readable date stays visible as a hint so it is not silently lost from view.
+  if (initial === '' && (o.value ?? '').trim() !== '') input.title = o.value;
+  if (!o.disabled) {
+    let last = initial;
+    const emit = () => {
+      const next = input.value === '' ? '' : toHtmlDateValue(input.value);
+      if (next === last) return;
+      last = next;
+      input.classList.add('fm-dirty');
+      o.onChange(next, input);
+    };
+    input.addEventListener('change', emit);
+    input.addEventListener('input', emit);
+    bindSaveKeys(input, o.onSave);
+  }
+  return input;
+}
+
+export interface RepeatingControlOptions {
+  fieldId: number;
+  recordId: number;
+  /** First repetition shown (1-based). */
+  startRepetition: number;
+  /** Repetitions shown. */
+  count: number;
+  orientation?: 'vertical' | 'horizontal';
+  /** Values of the shown repetitions, index 0 = `startRepetition`. */
+  values: readonly string[];
+  /** Repetition numbers (absolute, 1-based) holding unsaved draft text. */
+  dirtyReps?: ReadonlySet<number>;
+  label: string;
+  disabled?: boolean;
+  onChange: (repetition: number, nextValue: string, el: HTMLElement) => void;
+  onSave?: () => void;
+}
+
+/** A repeating field: one text input per shown repetition, stacked vertically or laid out horizontally. */
+export function renderRepeatingFieldControl(o: RepeatingControlOptions): HTMLElement {
+  const horizontal = o.orientation === 'horizontal';
+  const start = Math.max(1, Math.trunc(o.startRepetition) || 1);
+  const count = Math.max(0, Math.trunc(o.count) || 0);
+  const box = h('div', {
+    class: `fm-field fm-repeating ${horizontal ? 'fm-repeating-h' : 'fm-repeating-v'}`,
+    role: 'group',
+    'aria-label': o.label,
+    'data-field-id': String(o.fieldId),
+    'data-record-id': String(o.recordId),
+  });
+  for (let i = 0; i < count; i++) {
+    const rep = start + i;
+    const input = h('input', {
+      type: 'text',
+      class: `fm-repetition fm-editable${o.dirtyReps?.has(rep) ? ' fm-dirty' : ''}`,
+      'aria-label': `${o.label} [${rep}]`,
+      'data-repetition': String(rep),
+      'data-field-id': String(o.fieldId),
+      'data-record-id': String(o.recordId),
+      disabled: !!o.disabled,
+    }) as HTMLInputElement;
+    input.value = o.values[i] ?? '';
+    if (!o.disabled) {
+      input.addEventListener('input', () => {
+        input.classList.add('fm-dirty');
+        o.onChange(rep, input.value, input);
+      });
+      bindSaveKeys(input, o.onSave);
+    }
+    box.append(input);
+  }
+  return box;
+}

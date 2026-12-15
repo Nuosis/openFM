@@ -5,7 +5,7 @@ import { buildCatalog } from './catalog.ts';
 import { decodeSerialKey } from './encode.ts';
 import { readSavedGlobals, type SavedGlobals } from './globals.ts';
 import { Presentation } from './layouts.ts';
-import { MediaCache, containerKey, imageKey, readSingleContainerBlob, readSingleImageAsset, type MediaAsset } from './media.ts';
+import { MediaCache, containerKey, imageKey, readSingleContainerBlob, readSingleContainerPayload, readSingleImageAsset, type ContainerPayload, type MediaAsset } from './media.ts';
 import { scanTable } from './records.ts';
 import { NativeError, type Cancellation, type Catalog, type CatalogTable, type Generation, type NativeRecord } from './types.ts';
 import type { ReadSnapshot } from './read-snapshot.ts';
@@ -270,6 +270,12 @@ export class Snapshot implements ReadSnapshot {
   readContainerBlob(tableId: number, blobId: number): MediaAsset | undefined {
     this.assertOpen();
     return this.cachedMedia(containerKey(tableId, blobId), () => readSingleContainerBlob(this.db.file, tableId, blobId));
+  }
+
+  /** Container payload (image, PDF, or downloadable file) of [tableId, 31, 5, blobId]. */
+  readContainerPayload(tableId: number, blobId: number, opts?: { download?: boolean }): ContainerPayload | undefined {
+    this.assertOpen();
+    return readSingleContainerPayload(this.db.file, tableId, blobId, opts);
   }
 
   /** Web-safe image of image-library entry [31, 5, imageId]; reads only that subtree, cached per generation. */

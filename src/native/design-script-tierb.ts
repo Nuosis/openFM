@@ -482,6 +482,12 @@ function resultTarget(k: TierBKit, s: ResultTarget, required = true): number | u
   }
   if (hasVar) {
     k.text(160, variableName(k, s.targetVariable, 'targetVariable'), 'target variable');
+    k.rec[6] = 0x02;
+    k.rec[7] = 0x01;
+    k.rec[8] = 0x00;
+    k.rec[12] = 0x02;
+    k.rec[13] = 0x01;
+    k.rec[14] = 0x20;
     k.rec[19] = 0x01;
     k.rec[27] |= 0x04;
     return undefined;

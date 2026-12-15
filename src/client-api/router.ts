@@ -12,7 +12,8 @@ import { buildDatabaseFieldsData, buildDatabaseTablesData } from '../read/databa
 import { buildRelationshipGraphData, buildScriptDetail, buildScriptsWorkspaceData } from '../read/graph-layout.ts';
 import { authorizeContainerRead } from '../read/service.ts';
 import type { Host } from '../native/host.ts';
-import { mediaResponseHeaders } from '../native/media.ts';
+import { containerResponseHeaders, MAX_CONTAINER_UPLOAD_BYTES, mediaResponseHeaders } from '../native/media.ts';
+import { parseMultipartSingleFile } from '../native/container-write.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
 import { FmsWireError } from '../fms-wire/errors.ts';
@@ -25,7 +26,7 @@ import { publishTwoPhase, ReadOperations, type ReadRequestContext } from './read
 import { envelope, errorEnvelope, json } from './serialize.ts';
 import { executeDesignWrite } from './design-write.ts';
 import { executeLayoutButtonScript, executeTriggerScript } from '../native/script-run.ts';
-import { executeClientWrite } from './write.ts';
+import { executeClientWrite, executeContainerWrite, executeDuplicateRecord } from './write.ts';
 import { parseGlobalInput, sessionGlobals } from '../read/session-globals.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 
@@ -256,6 +257,7 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/inspect\/scripts$/, 'databases/{dbId}/inspect/scripts'],
   [/^databases\/[^/]+\/inspect\/calculation\/[^/]+\/evaluate$/, 'databases/{dbId}/inspect/calculation/{id}/evaluate'],
   [/^databases\/[^/]+\/records(\/[^/]+)?$/, 'databases/{dbId}/records'],
+  [/^databases\/[^/]+\/records\/[^/]+\/duplicate$/, 'databases/{dbId}/records/{id}/duplicate'],
   [/^databases\/[^/]+\/scripts\/run-button$/, 'databases/{dbId}/scripts/run-button'],
   [/^databases\/[^/]+\/scripts\/run-trigger$/, 'databases/{dbId}/scripts/run-trigger'],
   [/^databases\/[^/]+\/globals\/[^/]+\/[^/]+$/, 'databases/{dbId}/globals/{id}/{id}'],
@@ -265,6 +267,7 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/views\/[^/]+\/records$/, 'databases/{dbId}/views/{viewId}/records'],
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}'],
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+\/rows$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}/rows'],
   [/^databases\/[^/]+\/views\/[^/]+\/value-lists\/[^/]+$/, 'databases/{dbId}/views/{viewId}/value-lists/{id}'],
 ];
 function template(segs: string[]): string {
@@ -381,8 +384,8 @@ export class ClientRouter {
     } else if (segs[0] === 'databases' && segs[2] === 'assets' && segs[3] === 'images' && segs.length === 5) {
       if (params.some((k) => k !== 'g' || url.searchParams.getAll(k).length > 1)) throw invalid('image assets accept only an optional g parameter');
     } else if (segs[0] === 'databases' && segs[2] === 'tables' && segs[4] === 'records' && segs[6] === 'fields' && segs[8] === 'container' && segs.length === 9) {
-      const allowed = new Set(['rep', 'g']);
-      if (params.some((k) => !allowed.has(k) || url.searchParams.getAll(k).length > 1)) throw invalid('container assets accept only optional rep and g parameters');
+      const allowed = new Set(['rep', 'g', 'download', 'layoutId']);
+      if (params.some((k) => !allowed.has(k) || url.searchParams.getAll(k).length > 1)) throw invalid('container route accepts only optional rep, g, download and layoutId parameters');
     } else if (url.search && !(segs[0] === 'databases' && segs[2] === 'views')) throw invalid('This route takes no query parameters');
     const token = cookieValue(req, COOKIE);
 
@@ -755,7 +758,7 @@ export class ClientRouter {
       });
       const [, , resource, id, sub, subId, leaf, leafId] = segs;
       const stateChanging = method === 'POST' || method === 'PATCH' || method === 'DELETE' || method === 'PUT';
-      if (resource === 'views' && sub === 'records' && stateChanging) throw readOnly();
+      if (resource === 'views' && sub === 'records' && stateChanging && !(segs.length === 9 && leaf === 'portals' && segs[8] === 'rows' && method === 'POST')) throw readOnly();
       if (stateChanging) {
         this.checkOrigin(req);
         if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
@@ -784,7 +787,14 @@ export class ClientRouter {
           const res = await executeClientWrite(this.s, binding, 'delete', body, ctx, rc.cancellation, drop, recId);
           return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
         }
-        throw new ClientError(405, 'method', 'Use POST /records, PATCH /records/{id}, or DELETE /records/{id}', { Allow: 'POST, PATCH, DELETE' });
+        if (method === 'POST' && segs.length === 5 && sub === 'duplicate') {
+          const recId = intId(id, 'recordId');
+          const body = await readJson(req, this.s.config.client.maxBodyBytes);
+          releaseLease();
+          const res = await executeDuplicateRecord(this.s, binding, body, ctx, rc.cancellation, drop, recId);
+          return send(201, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        throw new ClientError(405, 'method', 'Use POST /records, POST /records/{id}/duplicate, PATCH /records/{id}, or DELETE /records/{id}', { Allow: 'POST, PATCH, DELETE' });
       }
       if (resource === 'design') {
         const body = (await readJson(req, this.s.config.limits.maxWriteBodyBytes)) as Record<string, unknown>;
@@ -1094,30 +1104,87 @@ export class ClientRouter {
         confirmBeforePublish(this.s, lease.snapshot, drop, binding);
         return send(200, Buffer.from(asset.data), mediaResponseHeaders(asset));
       }
-      if (resource === 'tables' && segs.length === 9 && sub === 'records' && leaf === 'fields' && segs[8] === 'container' && (method === 'GET' || method === 'HEAD')) {
-        const adm = presentationAccess(lease.snapshot, binding.principal);
-        if (!adm.ok) {
-          if (adm.status === 410) throw stale();
-          throw denied('Container read is not permitted');
-        }
+      if (resource === 'tables' && segs.length === 9 && sub === 'records' && leaf === 'fields' && segs[8] === 'container') {
         const tableId = intId(id, 'tableId');
         const recordId = intId(subId, 'recordId');
         const fieldId = intId(leafId, 'fieldId');
         const repParam = url.searchParams.get('rep');
         const repetition = repParam !== null ? intId(repParam, 'rep') : 1;
-        const containerField = lease.snapshot.catalog().tables.find((t) => t.id === tableId)?.fields.find((x) => x.id === fieldId);
-        if (lease.snapshot.prepareTable && !containerField?.global) await lease.snapshot.prepareTable(tableId);
-        const decision = authorizeContainerRead(lease.snapshot, adm.access, tableId, recordId, fieldId, { repetition, cancellation: rc.cancellation });
-        if (!decision.ok) {
-          if (decision.status === 403) throw denied('Container read is not permitted');
-          throw notFound('Container image not found');
+        if (method === 'GET' || method === 'HEAD') {
+          const adm = presentationAccess(lease.snapshot, binding.principal);
+          if (!adm.ok) {
+            if (adm.status === 410) throw stale();
+            throw denied('Container read is not permitted');
+          }
+          const containerField = lease.snapshot.catalog().tables.find((t) => t.id === tableId)?.fields.find((x) => x.id === fieldId);
+          if (lease.snapshot.prepareTable && !containerField?.global) await lease.snapshot.prepareTable(tableId);
+          const decision = authorizeContainerRead(lease.snapshot, adm.access, tableId, recordId, fieldId, { repetition, cancellation: rc.cancellation });
+          if (!decision.ok) {
+            if (decision.status === 403) throw denied('Container read is not permitted');
+            throw notFound('Container content not found');
+          }
+          const download = url.searchParams.get('download') === '1';
+          const payload = lease.snapshot.fetchContainerPayload
+            ? await lease.snapshot.fetchContainerPayload(tableId, decision.blobId, { download })
+            : lease.snapshot.readContainerPayload?.(tableId, decision.blobId, { download });
+          if (payload) {
+            confirmBeforePublish(this.s, lease.snapshot, drop, binding);
+            return send(200, Buffer.from(payload.data), containerResponseHeaders(payload, download ? 'attachment' : 'inline'));
+          }
+          const asset = lease.snapshot.fetchContainerBlob
+            ? await lease.snapshot.fetchContainerBlob(tableId, decision.blobId)
+            : lease.snapshot.readContainerBlob?.(tableId, decision.blobId);
+          if (!asset) throw notFound('Container content not found');
+          confirmBeforePublish(this.s, lease.snapshot, drop, binding);
+          return send(200, Buffer.from(asset.data), mediaResponseHeaders(asset));
         }
-        const asset = lease.snapshot.fetchContainerBlob
-          ? await lease.snapshot.fetchContainerBlob(tableId, decision.blobId)
-          : lease.snapshot.readContainerBlob?.(tableId, decision.blobId);
-        if (!asset) throw notFound('Container image not found');
-        confirmBeforePublish(this.s, lease.snapshot, drop, binding);
-        return send(200, Buffer.from(asset.data), mediaResponseHeaders(asset));
+        if (method === 'PUT' || method === 'POST') {
+          const maxBytes = MAX_CONTAINER_UPLOAD_BYTES + 64 * 1024;
+          const declared = Number(req.headers['content-length'] ?? NaN);
+          if (Number.isFinite(declared) && declared > maxBytes) {
+            throw new ClientError(413, 'payload-too-large', `Container uploads are limited to ${MAX_CONTAINER_UPLOAD_BYTES} bytes`);
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          for await (const c of req) {
+            total += (c as Buffer).length;
+            if (total > maxBytes) throw new ClientError(413, 'payload-too-large', `Container uploads are limited to ${MAX_CONTAINER_UPLOAD_BYTES} bytes`);
+            chunks.push(c as Buffer);
+          }
+          const parsed = parseMultipartSingleFile(
+            Buffer.concat(chunks),
+            String(req.headers['content-type'] ?? 'application/octet-stream'),
+            MAX_CONTAINER_UPLOAD_BYTES,
+            typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : undefined,
+          );
+          const layoutParam = url.searchParams.get('layoutId');
+          const layoutId = layoutParam !== null ? intId(layoutParam, 'layoutId') : undefined;
+          releaseLease();
+          const res = await executeContainerWrite(
+            this.s,
+            binding,
+            { tableId, recordId, fieldId, repetition, ...(layoutId !== undefined ? { layoutId } : {}), payload: parsed },
+            ctx,
+            rc.cancellation,
+            drop,
+          );
+          return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        if (method === 'DELETE') {
+          const layoutParam = url.searchParams.get('layoutId');
+          const layoutId = layoutParam !== null ? intId(layoutParam, 'layoutId') : undefined;
+          releaseLease();
+          const res = await executeContainerWrite(
+            this.s,
+            binding,
+            { tableId, recordId, fieldId, repetition, ...(layoutId !== undefined ? { layoutId } : {}), payload: null },
+            ctx,
+            rc.cancellation,
+            drop,
+          );
+          return send(200, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
+        throw new ClientError(405, 'method', 'Use GET, PUT, or DELETE on container field', { Allow: 'GET, PUT, DELETE' });
       }
       if (resource === 'assets') throw notFound('Asset not found');
       if (resource === 'views') {
@@ -1133,17 +1200,41 @@ export class ClientRouter {
         if (!viewId || viewId.length > 100) throw invalid('viewId is required');
         const cursor = url.searchParams.get('cursor') ?? undefined;
         const jumpParam = url.searchParams.get('jump') ?? undefined;
-        if ([...url.searchParams.keys()].some((k) => k !== 'cursor' && k !== 'jump')) throw invalid('Only cursor or jump parameters are accepted');
+        const recordIdParam = url.searchParams.get('recordId') ?? undefined;
+        if ([...url.searchParams.keys()].some((k) => k !== 'cursor' && k !== 'jump' && k !== 'recordId')) throw invalid('Only cursor, jump or recordId parameters are accepted');
         if (cursor !== undefined && jumpParam !== undefined) throw invalid('cursor and jump cannot be combined');
         if (segs.length === 5 && sub === 'related' && method === 'POST') {
-          if (cursor !== undefined || jumpParam !== undefined) throw invalid('POST /views/{viewId}/related takes no query parameters');
+          if (cursor !== undefined || jumpParam !== undefined || recordIdParam !== undefined) throw invalid('POST /views/{viewId}/related takes no query parameters');
           const relBody = await readJson(req, this.s.config.client.maxBodyBytes);
           if (lease.snapshot.prepareForLayout && typeof relBody.targetLayoutId === 'number') {
             await lease.snapshot.prepareForLayout(relBody.targetLayoutId);
           }
           return out(await this.s.ops.openRelated(rc, viewId, relBody), 201);
         }
+        if (segs.length === 9 && sub === 'records' && leaf === 'portals' && segs[8] === 'rows' && method === 'POST') {
+          const parentRecId = intId(subId, 'recordId');
+          const portalObjId = intId(leafId, 'objectId');
+          const body = await readJson(req, this.s.config.limits.maxWriteBodyBytes);
+          const info = await this.s.ops.authorizePortalCreate(rc, viewId, parentRecId, portalObjId);
+          const clientValues = body.values && typeof body.values === 'object' && !Array.isArray(body.values)
+            ? (body.values as Record<string, unknown>)
+            : {};
+          // Foreign keys from the authorized parent record always win over client-supplied values.
+          const mergedValues: Record<string, unknown> = { ...clientValues, ...info.foreignKeys };
+          releaseLease();
+          const res = await executeClientWrite(
+            this.s,
+            binding,
+            'create',
+            { tableId: info.tableId, values: mergedValues, ...(body.transactionId !== undefined ? { transactionId: body.transactionId } : {}) },
+            ctx,
+            rc.cancellation,
+            drop,
+          );
+          return send(201, envelope(ctx.requestId, res, { generation: res.generation }));
+        }
         if (segs.length === 5 && sub === 'records' && method === 'GET') {
+          if (recordIdParam !== undefined) throw invalid('recordId is only accepted on value-lists');
           if (jumpParam !== undefined) {
             const target = jumpParam === 'last' ? 'last' : intId(jumpParam, 'jump');
             if (target !== 'last' && target < 1) throw invalid('jump must be "last" or an integer >= 1');
@@ -1152,9 +1243,13 @@ export class ClientRouter {
           return out(await this.s.ops.records(rc, viewId, cursor));
         }
         if (jumpParam !== undefined) throw invalid('jump is only accepted on view records');
+        if (segs.length === 6 && sub === 'value-lists' && method === 'GET') {
+          const recId = recordIdParam !== undefined ? intId(recordIdParam, 'recordId') : undefined;
+          return out(await this.s.ops.valueList(rc, viewId, intId(subId, 'listId'), cursor, recId));
+        }
+        if (recordIdParam !== undefined) throw invalid('recordId is only accepted on value-lists');
         if (segs.length === 4 && method === 'PATCH') return out(await this.s.ops.updateView(rc, viewId, await readJson(req, this.s.config.client.maxBodyBytes)));
         if (segs.length === 8 && sub === 'records' && leaf === 'portals' && method === 'GET') return out(await this.s.ops.portal(rc, viewId, intId(subId, 'recordId'), intId(leafId, 'objectId'), cursor));
-        if (segs.length === 6 && sub === 'value-lists' && method === 'GET') return out(await this.s.ops.valueList(rc, viewId, intId(subId, 'listId'), cursor));
       }
       if (stateChanging) throw readOnly();
       throw notFound();

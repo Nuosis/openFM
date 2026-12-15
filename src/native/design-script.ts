@@ -1366,6 +1366,12 @@ function buildStep(env: StepEnv, step: SupportedScriptStepSpec, idx: number, ins
         const v = reqString(ctx, step.targetVariable, `${label} targetVariable`);
         if (!/^\$\$?[^\s$\[\]][^\s\[\]]*$/.test(v)) ctx.fail('validation-error', 'invalid-variable-name', `${label}: "${v}" is not a variable name`);
         params.push(...textSlotEdits(inst, 160, v));
+        rec[6] = 0x02;
+        rec[7] = 0x01;
+        rec[8] = 0x00;
+        rec[12] = 0x02;
+        rec[13] = 0x01;
+        rec[14] = 0x20;
         rec[19] = 0x01;
         rec[27] |= 0x04;
       } else {

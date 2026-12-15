@@ -9,6 +9,29 @@ import { applyBox, stylePart } from './theme.ts';
 
 type DrawObject = (host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx?: number, dy?: number) => void;
 
+/** Create a portal row for a parent record from the blank creation row's entered values (field id -> text). */
+export type CreatePortalRow = (portal: any, parentRecordId: number, values: Record<string, string | null>) => void;
+/** RenderEnv plus the optional row-creation hook (structural until RenderEnv declares it). */
+type PortalEnv = RenderEnv & { createPortalRow?: CreatePortalRow };
+
+/** Values typed into a portal's blank creation row, kept across redraws (portal key -> field id -> text). */
+const newRowDrafts = new Map<string, Map<number, string>>();
+
+/** Field objects among a portal's row objects (groups are walked). */
+function rowFieldObjects(children: any[] | undefined, out: any[] = []): any[] {
+  for (const c of children ?? []) {
+    if (c?.binding && !c.portal) out.push(c);
+    else if (c?.children?.length && !c.portal) rowFieldObjects(c.children, out);
+  }
+  return out;
+}
+
+/** A normal, non-global, single-value, non-container field of the portal's table, or undefined. */
+function writableRowField(env: RenderEnv, tableId: number | undefined, fieldId: number): any {
+  const field = env.file.tables.find((t) => t.id === tableId)?.fields?.find((f: any) => f.id === fieldId);
+  return field && field.kind === 'normal' && !field.global && (field.repetitions ?? 1) === 1 && field.type !== 'container' ? field : undefined;
+}
+
 /** Portal row records → the portal object and the parent record they were drawn for (merge fallback, row edits). */
 const rowContext = new WeakMap<RecordData, { portal: any; parent: RecordData }>();
 export function portalRowOf(row: RecordData | undefined): { portal: any; parent: RecordData } | undefined {
@@ -44,6 +67,51 @@ async function load(env: RenderEnv, recordId: number, objectId: number, more: bo
   if (state.latest.current(channel, ticket) && state.view === view) env.rerender();
 }
 
+/** Inputs of the blank creation row (laid out like row 1's objects) and its Add button. */
+function newRowCells(obj: any, rec: RecordData, env: PortalEnv, fields: any[], top: number, width: number, rowH: number): HTMLElement {
+  const key = portalKey(env, rec.recordId, obj.id);
+  let draft = newRowDrafts.get(key);
+  if (!draft) newRowDrafts.set(key, (draft = new Map()));
+  const d = draft;
+  const host = h('div', { class: 'fm-portal-cells fm-portal-new-cells' });
+  place(host, 0, top, width, rowH);
+  const inputs: Array<{ fieldId: number; inp: HTMLInputElement }> = [];
+  const commit = () => {
+    const values: Record<string, string | null> = {};
+    for (const { fieldId, inp } of inputs) {
+      const v = inp.value;
+      if (v !== '') values[String(fieldId)] = v;
+    }
+    if (!Object.keys(values).length) return;
+    newRowDrafts.delete(key);
+    for (const { inp } of inputs) inp.value = '';
+    env.createPortalRow!(obj, rec.recordId, values);
+  };
+  for (const c of fields) {
+    const tableId = obj.portal?.tableId ?? env.file.occurrenceTables?.get(obj.portal?.occurrenceId);
+    const field = writableRowField(env, tableId, c.binding.fieldId);
+    const inp = h('input', {
+      type: 'text', class: 'fm-field fm-editable fm-portal-new-input', 'data-field-id': String(field.id),
+      'aria-label': `New ${field.name}`, autocomplete: 'off', spellcheck: 'false',
+    }) as HTMLInputElement;
+    inp.value = d.get(field.id) ?? '';
+    const b = c.bounds;
+    place(inp, b.left - obj.bounds.left, b.top - obj.bounds.top, b.right - b.left, Math.min(b.bottom - b.top, rowH));
+    inp.addEventListener('input', () => { if (inp.value === '') d.delete(field.id); else d.set(field.id, inp.value); });
+    inp.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      commit();
+    });
+    inputs.push({ fieldId: field.id, inp });
+    host.append(inp);
+  }
+  const add = h('button', { type: 'button', class: 'fm-portal-row-add', 'aria-label': 'Add portal row', text: '+ Add', onclick: (e: Event) => { e.stopPropagation(); commit(); } });
+  place(add, Math.max(0, width - 52), 2, 48, Math.max(0, Math.min(20, rowH - 4)));
+  host.append(add);
+  return host;
+}
+
 export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, drawObject: DrawObject): HTMLElement {
   const desc = obj.portal ?? {};
   const width = obj.bounds.right - obj.bounds.left;
@@ -71,6 +139,14 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
   // Selected row: the row record id, kept per portal object in the view's panel map so a redraw keeps it.
   const selectedId = env.view.tabs.get(obj.id);
   const canDelete = !!(desc.allowDelete && env.deletePortalRow && rec);
+  // Blank trailing row for creating related records: only on a ready portal that allows creation, with a hook, and
+  // with at least one writable field of the portal's own occurrence among its row objects.
+  const createRow = (env as PortalEnv).createPortalRow;
+  const portalTable = desc.tableId ?? env.file.occurrenceTables?.get(desc.occurrenceId);
+  const newFields = desc.allowCreate === true && typeof createRow === 'function' && rec && st?.status === 'ready' && !obj.hidden && !st.next
+    ? rowFieldObjects(obj.children).filter((c) => c.binding.occurrenceId === desc.occurrenceId && (c.binding.repetitions ?? 1) === 1 && writableRowField(env, portalTable, c.binding.fieldId))
+    : [];
+  const canCreate = newFields.length > 0;
   const select = (i: number) => {
     const r = rows[i];
     if (!r) return;
@@ -94,8 +170,8 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
     }
   });
   const inner = h('div', { class: 'fm-portal-rows' });
-  inner.style.height = `${Math.max(height, rows.length * rowH + (st?.next ? rowH : 0))}px`;
-  for (let i = 0; i < Math.max(visibleRows, rows.length); i++) {
+  inner.style.height = `${Math.max(height, rows.length * rowH + (st?.next || canCreate ? rowH : 0))}px`;
+  for (let i = 0; i < Math.max(visibleRows, rows.length + (canCreate ? 1 : 0)); i++) {
     const row = h('div', { class: 'fm-portal-row', role: 'row', 'data-row': i + 1 });
     place(row, 0, i * rowH, width, rowH);
     applyBox(row, i % 2 ? altStyle : rowStyle);
@@ -110,6 +186,11 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
       }
     }
     inner.append(row);
+    if (!r && canCreate && i === rows.length && rec) {
+      row.classList.add('fm-portal-row-new');
+      inner.append(newRowCells(obj, rec, env as PortalEnv, newFields, i * rowH, width, rowH));
+      continue;
+    }
     if (!r) continue;
     if (rec) rowContext.set(r, { portal: obj, parent: rec });
     // Row objects are laid out relative to the first row; shift each row down by its index.

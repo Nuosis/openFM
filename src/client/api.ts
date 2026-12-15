@@ -28,6 +28,8 @@ export interface RecordData {
   hidden: Set<number>;
   /** C1b B3: evaluated per-record presentation by object id (visibility, conditional style, formatting status). */
   presentation: Map<number, any>;
+  /** Wave U2D: evaluated tooltip, placeholder, and calculated buttonLabel per visible object id. */
+  extras?: Record<string, { tooltip?: string; placeholder?: string; buttonLabel?: string }>;
 }
 
 export interface WriteRecordResult {
@@ -275,6 +277,52 @@ export const updateRecord = (id: string, recordId: number, tableId: number, expe
 export const deleteRecord = (id: string, recordId: number, tableId: number, expectedModId?: number, transactionId?: string, layoutId?: number) =>
   call<WriteRecordResult>('DELETE', `${db(id)}/records/${recordId}`, { tableId, ...(expectedModId !== undefined ? { expectedModId } : {}), ...(layoutId !== undefined ? { layoutId } : {}), ...(transactionId ? { transactionId } : {}) });
 
+export const duplicateRecord = (id: string, recordId: number, tableId: number, layoutId?: number, transactionId?: string) =>
+  call<WriteRecordResult & { duplicatedFromRecordId: number; skippedFields: string[] }>('POST', `${db(id)}/records/${recordId}/duplicate`, { tableId, ...(layoutId !== undefined ? { layoutId } : {}), ...(transactionId ? { transactionId } : {}) });
+
+export const createPortalRow = (id: string, viewId: string, parentRecordId: number, objectId: number, layoutId: number, values: Record<string, string | null>, transactionId?: string) =>
+  call<WriteRecordResult>('POST', `${db(id)}/views/${encodeURIComponent(viewId)}/records/${parentRecordId}/portals/${objectId}/rows`, { layoutId, values, ...(transactionId ? { transactionId } : {}) });
+
+export async function uploadContainer(
+  id: string,
+  tableId: number,
+  recordId: number,
+  fieldId: number,
+  file: File,
+  opts?: { repetition?: number; layoutId?: number },
+): Promise<Result<{ tableId: number; recordId: number; fieldId: number; repetition: number; generation: number; filename?: string; mime?: string }>> {
+  const p = new URLSearchParams();
+  if (opts?.repetition !== undefined && opts.repetition > 1) p.set('rep', String(opts.repetition));
+  if (opts?.layoutId !== undefined) p.set('layoutId', String(opts.layoutId));
+  const qs = p.toString();
+  const url = `${ROOT}${db(id)}/tables/${encodeURIComponent(String(tableId))}/records/${encodeURIComponent(String(recordId))}/fields/${encodeURIComponent(String(fieldId))}/container${qs ? `?${qs}` : ''}`;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': file.type || 'application/octet-stream',
+    'X-Filename': encodeURIComponent(file.name || 'upload.bin'),
+  };
+  const token = csrf();
+  if (token) headers['X-CSRF-Token'] = token;
+  const res = await fetch(url, { method: 'PUT', headers, body: file, credentials: 'same-origin', cache: 'no-store' });
+  const json: any = await res.json().catch(() => ({}));
+  if (!res.ok || json?.error) {
+    const err = json?.error ?? {};
+    throw new ApiError(res.status, String(err.code ?? 'error'), String(err.message ?? `Upload failed (${res.status})`), json?.requestId);
+  }
+  return { data: json.data, generation: json.generation, requestId: json.requestId };
+}
+
+export const clearContainer = (id: string, tableId: number, recordId: number, fieldId: number, opts?: { repetition?: number; layoutId?: number }) => {
+  const p = new URLSearchParams();
+  if (opts?.repetition !== undefined && opts.repetition > 1) p.set('rep', String(opts.repetition));
+  if (opts?.layoutId !== undefined) p.set('layoutId', String(opts.layoutId));
+  const qs = p.toString();
+  return call<{ tableId: number; recordId: number; fieldId: number; repetition: number; generation: number; cleared: true }>(
+    'DELETE',
+    `${db(id)}/tables/${encodeURIComponent(String(tableId))}/records/${encodeURIComponent(String(recordId))}/fields/${encodeURIComponent(String(fieldId))}/container${qs ? `?${qs}` : ''}`,
+  );
+};
+
 export interface DesignWriteResult {
   database: string;
   generation: number;
@@ -392,10 +440,11 @@ export function imageAssetUrl(id: string, imageId: number, generation?: number):
   return `${ROOT}${db(id)}/assets/images/${encodeURIComponent(String(imageId))}${g}`;
 }
 
-export function containerFieldUrl(id: string, tableId: number, recordId: number, fieldId: number, repetition?: number, generation?: number): string {
+export function containerFieldUrl(id: string, tableId: number, recordId: number, fieldId: number, repetition?: number, generation?: number, download = false): string {
   const p = new URLSearchParams();
   if (repetition !== undefined && repetition > 1) p.set('rep', String(repetition));
   if (generation !== undefined) p.set('g', String(generation));
+  if (download) p.set('download', '1');
   const qs = p.toString();
   return `${ROOT}${db(id)}/tables/${encodeURIComponent(String(tableId))}/records/${encodeURIComponent(String(recordId))}/fields/${encodeURIComponent(String(fieldId))}/container${qs ? `?${qs}` : ''}`;
 }
@@ -414,7 +463,8 @@ function normRecord(r: any): RecordData {
     const id = Number(p?.objectId);
     if (Number.isInteger(id) && !presentation.has(id)) presentation.set(id, p);
   }
-  return { recordId: Number(r?.recordId), modId: Number(r?.modId ?? 0), cells: r?.cells ?? {}, hidden, presentation };
+  const extras = r?.extras && typeof r.extras === 'object' ? r.extras : undefined;
+  return { recordId: Number(r?.recordId), modId: Number(r?.modId ?? 0), cells: r?.cells ?? {}, hidden, presentation, ...(extras ? { extras } : {}) };
 }
 
 function normPage(d: any, used?: string): Page {

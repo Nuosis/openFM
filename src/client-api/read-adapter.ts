@@ -52,7 +52,8 @@ export interface ReadService {
   jumpRecords?(ctx: ReadRequestContext, viewId: string, target: 'last' | number): unknown;
   openRelatedView?(ctx: ReadRequestContext, viewId: string, req: { recordId: number; occurrenceId: number; targetLayoutId?: number; pageSize?: number }): unknown;
   readPortal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor: string | undefined): unknown;
-  readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined): unknown;
+  readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined, recordId?: number): unknown;
+  authorizePortalCreate?(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number): { tableId: number; foreignKeys: Record<string, string | number | null> };
   discardScope?(scope: string): void;
 }
 
@@ -256,7 +257,12 @@ export class ReadOperations {
   }
   async records(ctx: ReadRequestContext, viewId: string, cursor?: string) { return this.need('views').readRecords(ctx, viewId, cursor); }
   async portal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor?: string) { return this.need('views').readPortal(ctx, viewId, recordId, objectId, cursor); }
-  async valueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor?: string) { return this.need('views').readValueList(ctx, viewId, listId, cursor); }
+  async valueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor?: string, recordId?: number) { return this.need('views').readValueList(ctx, viewId, listId, cursor, recordId); }
+  async authorizePortalCreate(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number) {
+    const svc = this.need('views');
+    if (!svc.authorizePortalCreate) throw unsupported('portal', 'Portal row creation is not available');
+    return svc.authorizePortalCreate(ctx, viewId, recordId, objectId);
+  }
 
   /**
    * B5 read-only evaluation of an existing calculation field with the target's persisted value withheld. Same order

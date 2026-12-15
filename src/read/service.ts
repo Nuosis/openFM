@@ -25,6 +25,8 @@ import type { CalcContext } from '../calc/context.ts';
 import { LIMITS } from '../calc/context.ts';
 import { denied, invalid, notFound, ReadError, unsupported } from './errors.ts';
 import { resolverFor, type Budget, type Resolver } from './relationships.ts';
+import { currentTablePortalRows, evaluatePortalFilter, portalCreateInfo } from './portal-filter.ts';
+import { evaluateObjectExtras, type ObjectExtras } from './object-formulas.ts';
 import { entries } from './value-lists.ts';
 import {
   assertResolvable, buildQuickFindGroup, clearViewFilters, criteria, filterByRecordIds, matches, newBudget,
@@ -58,6 +60,10 @@ export interface ContainerRef {
   /** 1-based repetition. */
   repetition: number;
   global?: true;
+  /** Optional container payload metadata when already readable on the snapshot (never leaks unauthorized fields). */
+  filename?: string;
+  mime?: string;
+  payloadKind?: 'image' | 'pdf' | 'file';
 }
 
 export type Cell =
@@ -85,6 +91,8 @@ export interface RecordOut {
    * render-model style and are visible unless an ancestor is hidden.
    */
   presentation?: ObjectPresentation[];
+  /** Wave U2D: permission-checked evaluated tooltip, placeholder, and calculated buttonLabel per visible object id. */
+  extras?: Record<string, ObjectExtras>;
 }
 
 interface Env {
@@ -349,8 +357,13 @@ function containerCell(env: Env, b: NonNullable<RenderObject['binding']>, f: Cat
     if (v.t === 'null') return { status: 'value', type: 'null', value: null, display: '' };
     const blobId = parseContainerBlobId(v);
     if (blobId === undefined) return { status: 'unsupported', reason: 'container-reference-undecoded' };
-    const ref: ContainerRef = { kind: 'container', tableId: table, recordId: target?.id ?? rec.id, fieldId: f.id, blobId, repetition: i + 1, ...(f.global ? { global: true as const } : {}) };
-    return { status: 'value', type: 'container', value: ref, display: '' };
+    const meta = env.ctx.snapshot.readContainerPayload?.(table, blobId);
+    const ref: ContainerRef = {
+      kind: 'container', tableId: table, recordId: target?.id ?? rec.id, fieldId: f.id, blobId, repetition: i + 1,
+      ...(f.global ? { global: true as const } : {}),
+      ...(meta ? { filename: meta.filename, mime: meta.mime, payloadKind: meta.kind } : {}),
+    };
+    return { status: 'value', type: 'container', value: ref, display: meta?.filename ?? '' };
   };
   if (b.repetitions <= 1) return at(b.repetition - 1);
   const reps = Array.from({ length: b.repetitions }, (_, i) => at(b.repetition - 1 + i));
@@ -505,6 +518,10 @@ function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: N
   const formulas = design?.formulas;
   const out: RecordOut = { recordId: rec.id, modId: rec.modId ?? 0, occurrenceId: contextOcc, cells: {}, hidden: [] };
   const presentation: ObjectPresentation[] = [];
+  const extras: Record<string, ObjectExtras> = {};
+  const isTableAllowed = (tid: number) => authorize(env.ctx.principal, 'read', { database: env.ctx.snapshot.database, tableId: tid }, env.ctx.snapshot).effect === 'allow';
+  const isFieldAllowed = (tid: number, fid: number) => isFieldReadable(tablePolicyOf(env.ctx.principal.profile, tid), fid);
+  const isRecordAllowed = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
   const visit = (o: RenderObject, hiddenAbove: boolean) => {
     const own: ObjectPresentation['visibility'] = hiddenAbove ? 'hidden' : hideState(env, o, contextOcc, rec, formulas?.get(o.id)?.hide);
     const hidden = own !== 'visible';
@@ -528,6 +545,28 @@ function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: N
           const val = evaluateText(webCtx, wf);
           return cellOf(val, o, undefined, env.ctx.snapshot.catalog().dateOrder);
         });
+      }
+    }
+    if (!hidden) {
+      const of = formulas?.get(o.id);
+      if (of && (of.tooltip || of.placeholder || of.buttonLabel)) {
+        const ex = evaluateObjectExtras({
+          resolver: env.resolver,
+          occurrenceId: contextOcc,
+          record: rec,
+          formulas: { tooltip: of.tooltip, placeholder: of.placeholder, buttonLabel: of.buttonLabel },
+          host: env.host,
+          evaluationTime: env.evaluationTime,
+          cancel: env.ctx.cancellation,
+          budget: env.budget,
+          steps: env.steps,
+          isTableAllowed,
+          isFieldAllowed,
+          isRecordAllowed,
+        });
+        if (ex.tooltip !== undefined || ex.placeholder !== undefined || ex.buttonLabel !== undefined) {
+          extras[String(o.id)] = ex;
+        }
       }
     }
     if (o.portal) return; // portal rows come from readPortal
@@ -562,6 +601,7 @@ function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: N
     }
   }
   if (presentation.length) out.presentation = presentation;
+  if (Object.keys(extras).length) out.extras = extras;
   return out;
 }
 
@@ -875,7 +915,34 @@ export class ReadService {
     authorizeReach(env, m.occurrenceId!, portal.occurrenceId);
     const canViewPortal = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
     const portalTable = env.resolver.tableOf(portal.occurrenceId);
-    let rows = env.resolver.related(m.occurrenceId!, parent, portal.occurrenceId, ctx.cancellation, env.budget, portal.path).filter((r) => !canViewPortal || canViewPortal(portalTable, r));
+    let rows = portal.kind === 'current-table'
+      ? currentTablePortalRows(view.foundIds, env.resolver, portalTable, ctx.cancellation, canViewPortal ? (r) => canViewPortal(portalTable, r) : undefined)
+      : env.resolver.related(m.occurrenceId!, parent, portal.occurrenceId, ctx.cancellation, env.budget, portal.path).filter((r) => !canViewPortal || canViewPortal(portalTable, r));
+    const filterFormula = formulas?.get(objectId)?.portalFilter;
+    if (filterFormula) {
+      const isTableAllowed = (tid: number) => authorize(ctx.principal, 'read', { database: ctx.snapshot.database, tableId: tid }, ctx.snapshot).effect === 'allow';
+      const isFieldAllowed = (tid: number, fid: number) => isFieldReadable(tablePolicyOf(ctx.principal.profile, tid), fid);
+      const filtered = evaluatePortalFilter({
+        resolver: authorizedResolver(env),
+        formula: filterFormula,
+        parentOccurrenceId: m.occurrenceId!,
+        parentRecord: parent,
+        portalOccurrenceId: portal.occurrenceId,
+        rows,
+        host: env.host,
+        evaluationTime: env.evaluationTime,
+        cancel: ctx.cancellation,
+        budget: env.budget,
+        steps: env.steps,
+        isTableAllowed,
+        isFieldAllowed,
+      });
+      if (!filtered.ok) {
+        if (filtered.status === 403) throw denied(filtered.reason);
+        throw unsupported('portal', `portal ${objectId}: ${filtered.reason}`);
+      }
+      rows = filtered.rows;
+    }
     if (portal.sort?.length) {
       for (const s of portal.sort) checkQueryField({ ...env, model: { ...m, occurrenceId: portal.occurrenceId } }, s.occurrenceId, s.fieldId, 'sort');
       const keys: SortKey[] = portal.sort.map((s) => ({ occurrenceId: s.occurrenceId, fieldId: s.fieldId, direction: s.descending ? 'descending' : 'ascending' }));
@@ -891,7 +958,7 @@ export class ReadService {
     };
   }
 
-  readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined) {
+  readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined, recordId?: number) {
     const access = admit(ctx);
     const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
     const m = model(ctx, access, view.layoutId);
@@ -901,9 +968,29 @@ export class ReadService {
     if (list.capability.status === 'denied') throw denied('This value list is not available to this account');
     if (list.capability.status !== 'supported') throw unsupported('value-list', `value list ${listId}: ${list.capability.reason}`);
     const env = envFor(ctx, access, m);
-    if (list.field) authorizeReach(env, list.field.occurrenceId, list.field.occurrenceId);
+    if (list.field) {
+      authorizeReach(env, list.field.occurrenceId, list.field.occurrenceId);
+      if (list.field.secondOccurrenceId !== undefined && list.field.secondOccurrenceId !== list.field.occurrenceId) {
+        authorizeReach(env, list.field.occurrenceId, list.field.secondOccurrenceId);
+      }
+      if (list.field.relatedFromId !== undefined && m.occurrenceId !== undefined) {
+        authorizeReach(env, m.occurrenceId, list.field.relatedFromId);
+        authorizeReach(env, list.field.relatedFromId, list.field.occurrenceId);
+      }
+    }
     const canViewList = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
-    const all = entries(env.resolver, list, ctx.cancellation, canViewList);
+    const parentRecId = recordId ?? view.currentRecordId ?? undefined;
+    let parentRecord: NativeRecord | undefined;
+    if (parentRecId !== undefined && m.tableId !== undefined && !ctx.snapshot.isTableOversized?.(m.tableId)) {
+      const candidate = env.resolver.record(m.tableId, parentRecId, ctx.cancellation);
+      if (candidate && (!canViewList || canViewList(m.tableId, candidate))) parentRecord = candidate;
+    }
+    const all = entries(env.resolver, list, ctx.cancellation, canViewList, {
+      parentOccurrenceId: m.occurrenceId,
+      parentRecord,
+      budget: env.budget,
+      canViewSecond: canViewList,
+    });
     const offset = this.store.readCursor(view, 'value-list', cursor, { l: listId });
     const next = offset + view.pageSize < all.length ? this.store.cursor(view, 'value-list', offset + view.pageSize, { l: listId }) : undefined;
     return {
@@ -914,6 +1001,63 @@ export class ReadService {
   }
 
   // Design inspection lives in src/read/inspect.ts (inspectDefinition), called by the adapter after admission.
+
+  /**
+   * Authorize inline portal row creation through a scoped view: verifies view scope/generation, layout admission,
+   * parent table/record/key-field readability, portal visibility, and single-hop allowCreate relationship.
+   */
+  authorizePortalCreate(
+    ctx: ReadRequestContext,
+    viewId: string,
+    recordId: number,
+    objectId: number,
+  ): { tableId: number; foreignKeys: Record<string, string | number | null> } {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    if (!view.foundIds.includes(recordId)) throw notFound('That record is not in this view');
+    const m = model(ctx, access, view.layoutId);
+    if (m.tableId === undefined || m.occurrenceId === undefined) throw denied('This layout has no base table');
+    if (authorize(ctx.principal, 'read', { database: ctx.snapshot.database, tableId: m.tableId }, ctx.snapshot).effect !== 'allow') {
+      throw denied('Parent table is not readable by this account');
+    }
+    const chain = findChain(m.objects, objectId);
+    const obj = chain?.at(-1);
+    const portal: PortalDescriptor | undefined = obj?.portal;
+    if (!obj || !portal) throw notFound('No such portal on this layout');
+    if (portal.capability.status === 'denied') throw denied('This portal is not available to this account');
+    if (portal.capability.status !== 'supported' || !portal.allowCreate || portal.kind !== 'related') {
+      throw denied('Portal row creation is not enabled on this portal');
+    }
+    const env = envFor(ctx, access, m);
+    bindView(env, view);
+    const parent = env.resolver.record(m.tableId, recordId, ctx.cancellation);
+    if (!parent) throw notFound('Parent record not found');
+    const canView = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    if (canView && !canView(m.tableId, parent)) throw notFound('Parent record not found');
+    const formulas = ctx.snapshot.presentation(ctx.cancellation).design(m.layoutId, ctx.cancellation)?.formulas;
+    if (chain!.some((o) => isHidden(env, o, m.occurrenceId!, parent, formulas?.get(o.id)?.hide) === true)) {
+      throw denied('Portal is hidden for this record');
+    }
+    // Verify parent match key fields are readable before copying them into the new child row.
+    const rels = ctx.snapshot.designSchema().relationships.filter(
+      (r) =>
+        (r.leftTableOccurrenceId === m.occurrenceId && r.rightTableOccurrenceId === portal.occurrenceId) ||
+        (r.rightTableOccurrenceId === m.occurrenceId && r.leftTableOccurrenceId === portal.occurrenceId),
+    );
+    if (rels.length !== 1) throw denied('Portal relationship does not allow row creation');
+    const rel = rels[0];
+    const leftToRight = rel.leftTableOccurrenceId === m.occurrenceId;
+    const parentPolicy = tablePolicyOf(ctx.principal.profile, m.tableId);
+    for (const p of rel.predicates) {
+      const parentFieldId = leftToRight ? p.leftFieldId : p.rightFieldId;
+      if (parentFieldId === undefined || !isFieldReadable(parentPolicy, parentFieldId)) {
+        throw denied('Parent key field is not readable by this account');
+      }
+    }
+    const info = portalCreateInfo(ctx.snapshot, m.occurrenceId, portal.occurrenceId, parent);
+    if (!info.allowed) throw denied(`Portal row creation is not allowed (${info.reason})`);
+    return { tableId: info.tableId, foreignKeys: info.foreignKeys };
+  }
 
   discardScope(scope: string): void {
     this.store.discardScope(scope);

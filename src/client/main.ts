@@ -44,6 +44,7 @@ const ui = {
   findBtn: $<HTMLButtonElement>('find-btn'),
   sortBtn: $<HTMLButtonElement>('sort-btn'),
   newRecBtn: $<HTMLButtonElement>('new-rec-btn'),
+  dupRecBtn: $<HTMLButtonElement>('dup-rec-btn'),
   saveRecBtn: $<HTMLButtonElement>('save-rec-btn'),
   revertRecBtn: $<HTMLButtonElement>('revert-rec-btn'),
   delRecBtn: $<HTMLButtonElement>('del-rec-btn'),
@@ -920,7 +921,7 @@ function env(): RenderEnv | undefined {
         row.classList.toggle('fm-current', row.dataset.recordId === String(recordId));
       }
     }
-    view.draft.set(fieldId, value === '' ? null : value);
+    view.draft.set(String(fieldId), value === '' ? null : value);
     el.classList.add('fm-dirty');
     syncControls();
   } : undefined;
@@ -948,10 +949,40 @@ function env(): RenderEnv | undefined {
     if (tableId === undefined) return;
     void savePortalRowEdit(file, tableId, rowRecordId, fieldId, value);
   } : undefined;
+  const createPortalRow = file.writable ? (portalObj: any, parentRecordId: number, values: Record<string, string | null>) => {
+    void saveNewPortalRow(file, portalObj.id, parentRecordId, values);
+  } : undefined;
   const deletePortalRow = file.writable ? (portalObj: any, _parentRecordId: number, rowRecordId: number) => {
     const tableId = portalObj?.portal?.tableId ?? portalObj?.tableId;
     if (tableId === undefined) return;
     confirmDeletePortalRow(file, tableId, rowRecordId);
+  } : undefined;
+  const editRepeatingField = file.writable ? (recordId: number, fieldId: number, repetition: number, value: string, el: HTMLElement) => {
+    if (hasDraft(view) && view.draftRecordId !== recordId) {
+      notice('Save or revert your edits before editing another record');
+      render();
+      return;
+    }
+    const idx = view.records.findIndex((r) => r.recordId === recordId);
+    if (idx < 0) return;
+    if (openPanel) closePanel();
+    view.draftRecordId = recordId;
+    if (view.index !== idx) {
+      view.index = idx;
+      for (const row of ui.stage.querySelectorAll<HTMLElement>('.fm-list-row')) {
+        row.classList.toggle('fm-current', row.dataset.recordId === String(recordId));
+      }
+    }
+    const key = repetition <= 1 ? String(fieldId) : `${fieldId}[${repetition}]`;
+    view.draft.set(key, value === '' ? null : value);
+    el.classList.add('fm-dirty');
+    syncControls();
+  } : undefined;
+  const uploadContainer = file.writable ? (tableId: number, recordId: number, fieldId: number, repetition: number, f: File) => {
+    void uploadContainerFile(file, tableId, recordId, fieldId, repetition, f);
+  } : undefined;
+  const clearContainer = file.writable ? (tableId: number, recordId: number, fieldId: number, repetition: number) => {
+    void clearContainerFile(file, tableId, recordId, fieldId, repetition);
   } : undefined;
   return {
     dbId: file.id,
@@ -963,6 +994,7 @@ function env(): RenderEnv | undefined {
     loadMore: () => void loadMore(),
     inspectField,
     editField,
+    editRepeatingField,
     editGlobal,
     saveRecord: (recordId?: number) => void saveCurrentRecord(recordId),
     runButton,
@@ -970,10 +1002,15 @@ function env(): RenderEnv | undefined {
     openRelated,
     renderChoiceControl,
     editPortalRow,
+    createPortalRow,
     deletePortalRow,
     imageUrl: (imageId: number) => api.imageAssetUrl(file.id, imageId, file.generation),
     containerUrl: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) =>
-      api.containerFieldUrl(file.id, ref.tableId, ref.recordId, ref.fieldId, ref.repetition, file.generation),
+      api.containerFieldUrl(file.id, ref.tableId, ref.recordId, ref.fieldId, ref.repetition, file.generation, false),
+    containerDownloadUrl: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) =>
+      api.containerFieldUrl(file.id, ref.tableId, ref.recordId, ref.fieldId, ref.repetition, file.generation, true),
+    uploadContainer,
+    clearContainer,
   };
 }
 
@@ -1603,7 +1640,7 @@ async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
   syncControls();
   try {
     const values: Record<string, string | null> = {};
-    for (const [fid, val] of view.draft) values[String(fid)] = val;
+    for (const [key, val] of view.draft) values[key] = val;
     const r = await api.updateRecord(file.id, rec.recordId, view.model.tableId, rec.modId, values, undefined, view.layoutId);
     notice('Record saved');
     await reloadViewAfterWrite(r.data.generation, rec.recordId);
@@ -1640,6 +1677,80 @@ async function savePortalRowEdit(file: FileState, tableId: number, rowRecordId: 
     syncControls();
   }
 }
+
+async function saveNewPortalRow(file: FileState, portalObjectId: number, parentRecordId: number, values: Record<string, string | null>): Promise<void> {
+  const view = state.view;
+  if (!view?.viewId || writeBusy) return;
+  writeBusy = true;
+  syncControls();
+  try {
+    const r = await api.createPortalRow(file.id, view.viewId, parentRecordId, portalObjectId, view.layoutId, values);
+    notice(`Related record #${r.data.recordId} added`);
+    await reloadViewAfterWrite(r.data.generation, parentRecordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Portal row creation failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+async function uploadContainerFile(file: FileState, tableId: number, recordId: number, fieldId: number, repetition: number, uploaded: File): Promise<void> {
+  const view = state.view;
+  if (!view || writeBusy) return;
+  writeBusy = true;
+  syncControls();
+  try {
+    const r = await api.uploadContainer(file.id, tableId, recordId, fieldId, uploaded, { repetition, layoutId: view.layoutId });
+    notice(`Uploaded ${uploaded.name}`);
+    await reloadViewAfterWrite(r.data.generation, recordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Container upload failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+async function clearContainerFile(file: FileState, tableId: number, recordId: number, fieldId: number, repetition: number): Promise<void> {
+  const view = state.view;
+  if (!view || writeBusy) return;
+  writeBusy = true;
+  syncControls();
+  try {
+    const r = await api.clearContainer(file.id, tableId, recordId, fieldId, { repetition, layoutId: view.layoutId });
+    notice('Container cleared');
+    await reloadViewAfterWrite(r.data.generation, recordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Container clear failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+ui.dupRecBtn.addEventListener('click', async () => {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  const rec = view?.records[view.index];
+  if (!file || !file.writable || !view || !rec || view.model.tableId === undefined || writeBusy) return;
+  if (hasDraft(view)) {
+    notice('Save or revert your edits before duplicating a record');
+    return;
+  }
+  writeBusy = true;
+  syncControls();
+  try {
+    const r = await api.duplicateRecord(file.id, rec.recordId, view.model.tableId, view.layoutId);
+    notice(`Duplicated record #${rec.recordId} -> #${r.data.recordId}`);
+    await reloadViewAfterWrite(r.data.generation, r.data.recordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Duplicate failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+});
 
 function confirmDeletePortalRow(file: FileState, tableId: number, rowRecordId: number): void {
   closePanel();
@@ -1876,6 +1987,8 @@ function syncControls(): void {
   const dirty = !!draftRec;
   ui.newRecBtn.hidden = !canWrite;
   ui.newRecBtn.disabled = !canWrite || writeBusy;
+  ui.dupRecBtn.hidden = !canWrite || !rec;
+  ui.dupRecBtn.disabled = !canWrite || !rec || writeBusy;
   ui.saveRecBtn.hidden = !canWrite || !dirty;
   ui.saveRecBtn.disabled = !canWrite || !dirty || writeBusy;
   ui.revertRecBtn.hidden = !canWrite || !dirty;

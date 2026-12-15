@@ -369,3 +369,24 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .fm-quickfind { width: 148px; padding: 3px 22px 3px 8px; font-size: 12px; }
 .fm-qn-clear { position: absolute; right: 3px; border: 0; background: transparent; color: var(--muted); padding: 0 4px; font-size: 13px; line-height: 1; }
 .fm-global-edit { border-style: dashed; }
+.fm-portal-row-new { background: rgba(31, 111, 235, .05); border-top: 1px dashed rgba(31, 111, 235, .35); }
+.fm-portal-new-input { background: rgba(255, 255, 255, .92); border: 1px solid rgba(31, 111, 235, .45); border-radius: 2px; font-size: 12px; padding: 1px 4px; }
+.fm-portal-row-add { position: absolute; padding: 0 6px; font-size: 11px; line-height: 18px; border-radius: 3px; border: 1px solid #1f6feb; background: #1f6feb; color: #fff; cursor: pointer; z-index: 4; }
+.fm-portal-row-add:hover { background: #1558c4; }
+.fm-container-control { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.fm-container-body { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.fm-container-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 6px; text-align: center; font-size: 12px; color: #222; }
+.fm-container-badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: .04em; background: #e2e8f0; color: #334155; text-transform: uppercase; }
+.fm-container-badge-pdf { background: #fee2e2; color: #991b1b; }
+.fm-container-filename { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.fm-container-actions { position: absolute; right: 4px; bottom: 4px; display: flex; gap: 4px; opacity: 0; transition: opacity .12s; z-index: 5; }
+.fm-container-control:hover .fm-container-actions, .fm-container-control:focus-within .fm-container-actions, .fm-container-empty .fm-container-actions { opacity: 1; }
+.fm-container-action { font-size: 11px; padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(15, 23, 42, .25); background: rgba(255, 255, 255, .92); color: #0f172a; text-decoration: none; cursor: pointer; }
+.fm-container-action:hover { background: #fff; border-color: #1f6feb; color: #1f6feb; }
+.fm-container-file-input { display: none; }
+.fm-container-dragover { outline: 2px dashed #1f6feb; outline-offset: -2px; }
+.fm-calendar { font-family: inherit; }
+.fm-repeating { display: flex; gap: 2px; width: 100%; height: 100%; }
+.fm-repeating-v { flex-direction: column; }
+.fm-repeating-h { flex-direction: row; }
+.fm-repetition { flex: 1 1 0; min-width: 0; min-height: 0; }

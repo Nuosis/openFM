@@ -87,6 +87,8 @@ export interface ValueListDescriptor {
   field?: {
     occurrenceId: number;
     fieldId: number;
+    /** Occurrence holding secondFieldId when different from occurrenceId. */
+    secondOccurrenceId?: number;
     /** Second field shown with the value; with showSecondOnly the list displays only it. */
     secondFieldId?: number;
     showSecondOnly: boolean;
@@ -119,6 +121,8 @@ export interface PortalDescriptor {
   filtered: boolean;
   scrolling: boolean;
   allowDelete: boolean;
+  /** True when the single-hop relationship allows creating related records through this portal. */
+  allowCreate?: boolean;
   /** Object ids of the portal's row objects. */
   rowObjectIds: number[];
   capability: CapabilityState;
@@ -271,6 +275,7 @@ export interface ObjectFormulas {
   conditions?: string[];
   tooltip?: string;
   placeholder?: string;
+  buttonLabel?: string;
   portalFilter?: string;
   /** Web viewer address calculation. */
   webUrl?: string;

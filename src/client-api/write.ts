@@ -6,8 +6,12 @@
 import { randomUUID } from 'node:crypto';
 import { authorizeWritePolicy, type WriteOperation } from '../auth/authorize.ts';
 import { presentationAccess } from '../auth/presentation-policy.ts';
-import { evaluateRecordAccess, isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
+import { evaluateRecordAccess, isFieldModifiable, isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
 import { newScope, type Binding } from '../auth/sessions.ts';
+import { transactContainer } from '../native/host.ts';
+import { buildDuplicateRecordValues, parseRepetitionKey } from '../native/record-duplicate.ts';
+import { remoteClearContainer, remoteUploadContainer } from '../native/container-write.ts';
+import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-wire/remote-read.ts';
 import { lookupCommittedReceipt, transact, type CommitReceipt, type TransactFailure } from '../native/transaction.ts';
 import { TX_ID_RE } from '../native/recover.ts';
 import type { CatalogField, CatalogTable, Cancellation, NativeRecord } from '../native/types.ts';
@@ -517,36 +521,72 @@ function isoTimestamp(native: string): string {
 }
 
 function mapRemoteFields(rawValues: unknown, table: CatalogTable, mode: 'create' | 'update'): RemoteFieldPayloads {
-  // Same validation and writability rules as local writes; only the wire encoding differs.
-  const byId = mapClientFields(rawValues, table, mode);
+  if (!rawValues || typeof rawValues !== 'object' || Array.isArray(rawValues)) {
+    throw invalid('values must be a JSON object mapping field ids or names to values');
+  }
+  const entries = Object.entries(rawValues as Record<string, unknown>);
+  if (mode === 'update' && entries.length === 0) throw invalid('update requires at least one field in values');
+  const byId = new Map<number, CatalogField>(table.fields.map((f) => [f.id, f]));
+  const byName = new Map<string, CatalogField>(table.fields.map((f) => [f.name, f]));
   const dataApi: Record<string, string> = Object.create(null);
   const odata: Record<string, string | number | null> = Object.create(null);
-  for (const [key, value] of Object.entries(byId)) {
-    const field = table.fields.find((f) => String(f.id) === key)!;
-    if (value === null) {
-      dataApi[field.name] = '';
-      odata[field.name] = null;
+  const scalarRaw: Record<string, unknown> = Object.create(null);
+  let hasScalar = false;
+  let hasRep = false;
+  for (const [k, raw] of entries) {
+    const repKey = parseRepetitionKey(k);
+    const field = repKey ? byId.get(repKey.fieldId) : byName.get(k);
+    if (field && field.repetitions > 1) {
+      hasRep = true;
+      const rep = repKey?.repetition ?? 1;
+      if (rep < 1 || rep > field.repetitions) throw invalid(`Repetition ${rep} out of range for field '${field.name}'`);
+      if (field.kind !== 'normal' || field.global || field.type === 'container') {
+        throw unsupported('field-write', `Field '${field.name}' is not writable`);
+      }
+      const wireKey = rep > 1 ? `${field.name}(${rep})` : field.name;
+      if (raw === null || raw === '') {
+        dataApi[wireKey] = '';
+        continue;
+      }
+      const str = typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : typeof raw === 'string' ? raw : (() => { throw invalid(`Field '${field.name}' expects a string, number, or null`); })();
+      dataApi[wireKey] = field.type === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(str) ? usDate(str) : str;
       continue;
     }
-    switch (field.type) {
-      case 'number': {
-        const n = Number(value);
-        dataApi[field.name] = value;
-        odata[field.name] = Number.isFinite(n) && String(n) === value ? n : value;
-        break;
+    scalarRaw[k] = raw;
+    hasScalar = true;
+  }
+  if (hasScalar) {
+    const byIdScalar = mapClientFields(scalarRaw, table, mode);
+    for (const [key, value] of Object.entries(byIdScalar)) {
+      const field = table.fields.find((f) => String(f.id) === key)!;
+      if (value === null) {
+        dataApi[field.name] = '';
+        odata[field.name] = null;
+        continue;
       }
-      case 'date':
-        dataApi[field.name] = usDate(value);
-        odata[field.name] = value;
-        break;
-      case 'timestamp':
-        dataApi[field.name] = usTimestamp(value);
-        odata[field.name] = isoTimestamp(value);
-        break;
-      default:
-        dataApi[field.name] = value;
-        odata[field.name] = value;
+      switch (field.type) {
+        case 'number': {
+          const n = Number(value);
+          dataApi[field.name] = value;
+          odata[field.name] = Number.isFinite(n) && String(n) === value ? n : value;
+          break;
+        }
+        case 'date':
+          dataApi[field.name] = usDate(value);
+          odata[field.name] = value;
+          break;
+        case 'timestamp':
+          dataApi[field.name] = usTimestamp(value);
+          odata[field.name] = isoTimestamp(value);
+          break;
+        default:
+          dataApi[field.name] = value;
+          odata[field.name] = value;
+      }
     }
+  }
+  if (hasRep && !hasScalar) {
+    // OData does not support repeating-field syntax; keep odata empty so Data API handles it cleanly.
   }
   return { dataApi, odata };
 }
@@ -809,5 +849,209 @@ async function executeRemoteClientWrite(
     transactionId: txId,
     replayed: false,
     ...(op === 'delete' ? { deleted: true as const } : { values }),
+  };
+}
+
+/**
+ * Duplicate an existing record into a newly created record (local or remote), skipping auto-enter generated fields
+ * and enforcing read/write field permissions via buildDuplicateRecordValues.
+ */
+export async function executeDuplicateRecord(
+  s: Shared,
+  binding: Binding,
+  body: Record<string, unknown>,
+  ctx: ClientWriteContext,
+  cancel: Cancellation,
+  drop: () => void,
+  recordId: number,
+): Promise<ClientWriteResult & { duplicatedFromRecordId: number; skippedFields: string[] }> {
+  if (s.config.readOnly === true || (!isRemoteBinding(binding) && s.host.config(binding.database)?.readOnly === true)) {
+    throw readOnly();
+  }
+  const tableId = parseIntParam(body.tableId, 'tableId', 1);
+  let table: CatalogTable | undefined;
+  let sourceRec: NativeRecord | undefined;
+  let autoEnterByField = new Map<number, unknown>();
+  let targetLayout: string | undefined;
+  let oversized = false;
+
+  if (isRemoteBinding(binding)) {
+    const lease = s.fmsWire?.acquire(binding);
+    if (!lease) throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session expired; sign in again');
+    try {
+      const snap = lease.snapshot;
+      if (snap.isRetired || snap.generation.seq !== binding.generation) { drop(); throw stale(); }
+      table = snap.catalog().tables.find((t) => t.id === tableId);
+      if (!table) throw notFound(`Table ${tableId} not found`);
+      const schemaTable = snap.designSchema().tables.find((t) => t.id === tableId);
+      for (const sf of schemaTable?.fields ?? []) if (sf.options?.autoEnter) autoEnterByField.set(sf.id, sf.options.autoEnter);
+      targetLayout = resolveRemoteTarget(snap, table, body).layout;
+      oversized = snap.isTableOversized?.(tableId) === true;
+      if (!oversized) sourceRec = snap.record(tableId, recordId, cancel);
+    } finally {
+      lease.release();
+    }
+    if (oversized && !sourceRec) {
+      const rtCfg = s.fmsWire?.getRuntimeConfig(binding);
+      if (!rtCfg || !targetLayout) throw unsupported('duplicate-oversized', 'Cannot read source record on oversized remote table');
+      const rRec = await remoteFetchRecord(rtCfg, { layoutName: targetLayout, recordId });
+      if (rRec && table) sourceRec = convertRemoteRecordsToNative(table, [rRec], 'MDY').records[0];
+    }
+  } else {
+    const lease = s.host.acquire(binding.database);
+    try {
+      const snap = lease.snapshot;
+      if (snap.generation.seq !== binding.generation) { drop(); throw stale(); }
+      table = snap.catalog().tables.find((t) => t.id === tableId);
+      if (!table) throw notFound(`Table ${tableId} not found`);
+      const schemaTable = snap.designSchema().tables.find((t) => t.id === tableId);
+      for (const sf of schemaTable?.fields ?? []) if (sf.options?.autoEnter) autoEnterByField.set(sf.id, sf.options.autoEnter);
+      sourceRec = snap.record(tableId, recordId, cancel);
+      if (sourceRec && binding.principal.profile.kind === 'custom') {
+        if (!evaluateRecordAccess(snap, binding.principal, tableId, 'view', sourceRec, cancel).allowed) sourceRec = undefined;
+      }
+    } finally {
+      lease.release();
+    }
+  }
+  if (!table) throw notFound(`Table ${tableId} not found`);
+  if (!sourceRec) throw notFound(`Record ${recordId} not found`);
+  const isCustom = binding.principal.profile.kind === 'custom';
+  const tp = isCustom ? tablePolicyOf(binding.principal.profile, tableId) : undefined;
+  const dup = buildDuplicateRecordValues(table, sourceRec, {
+    canReadField: (fid) => !tp || isFieldReadable(tp, fid),
+    canWriteField: (fid) => !tp || isFieldModifiable(tp, fid),
+    includeRepetitions: isRemoteBinding(binding),
+    autoEnterOf: (fid) => autoEnterByField.get(fid) as any,
+  });
+  const created = await executeClientWrite(
+    s,
+    binding,
+    'create',
+    {
+      tableId,
+      values: dup.values,
+      ...(body.layoutId !== undefined ? { layoutId: body.layoutId } : {}),
+      ...(body.layout !== undefined ? { layout: body.layout } : {}),
+      ...(body.transactionId !== undefined ? { transactionId: body.transactionId } : {}),
+    },
+    ctx,
+    cancel,
+    drop,
+  );
+  return { ...created, duplicatedFromRecordId: recordId, skippedFields: dup.skippedFields };
+}
+
+/**
+ * Upload, replace, or clear a container cell on a local or remote binding.
+ */
+export async function executeContainerWrite(
+  s: Shared,
+  binding: Binding,
+  params: {
+    tableId: number;
+    recordId: number;
+    fieldId: number;
+    repetition: number;
+    layoutId?: number;
+    payload: { filename: string; mime: string; bytes: Uint8Array } | null;
+  },
+  ctx: ClientWriteContext,
+  cancel: Cancellation,
+  drop: () => void,
+): Promise<{ tableId: number; recordId: number; fieldId: number; repetition: number; generation: number; cleared?: true; filename?: string; mime?: string }> {
+  if (s.config.readOnly === true || (!isRemoteBinding(binding) && s.host.config(binding.database)?.readOnly === true)) {
+    throw readOnly();
+  }
+  if (isRemoteBinding(binding)) {
+    if (!s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
+    const rtCfg = s.fmsWire.getRuntimeConfig(binding);
+    const handle = s.fmsWire.getBindingHandle(binding);
+    const lease = s.fmsWire.acquire(binding);
+    if (!rtCfg || !handle || !lease) { lease?.release(); throw stale('Remote session expired; sign in again'); }
+    let fieldName: string;
+    let layoutName: string;
+    try {
+      const snap = lease.snapshot;
+      if (snap.isRetired || snap.generation.seq !== binding.generation) { drop(); throw stale(); }
+      const auth = authorizeWritePolicy(snap, binding.principal, 'update', params.tableId);
+      if (auth.effect !== 'allow') throw denied('This account does not have write permission');
+      const table = snap.catalog().tables.find((t) => t.id === params.tableId);
+      const field = table?.fields.find((f) => f.id === params.fieldId);
+      if (!table || !field || field.type !== 'container' || field.kind !== 'normal' || field.global) {
+        throw invalid('Target field is not a writable non-global container field');
+      }
+      if (params.repetition < 1 || params.repetition > Math.max(1, field.repetitions)) {
+        throw invalid('Repetition out of bounds for container field');
+      }
+      if (binding.principal.profile.kind === 'custom' && !isFieldModifiable(tablePolicyOf(binding.principal.profile, params.tableId), params.fieldId)) {
+        throw denied('This account cannot modify this container field');
+      }
+      fieldName = field.name;
+      const target = resolveRemoteTarget(snap, table, params.layoutId !== undefined ? { layoutId: params.layoutId } : {});
+      if (!target.layout) throw unsupported('remote-container-layout', `No layout for table ${table.name} is available for container upload`);
+      layoutName = target.layout;
+    } finally {
+      lease.release();
+    }
+    if (params.payload) {
+      await remoteUploadContainer(rtCfg, {
+        layout: layoutName,
+        recordId: params.recordId,
+        fieldName,
+        repetition: params.repetition,
+        filename: params.payload.filename,
+        mime: params.payload.mime,
+        bytes: params.payload.bytes,
+      });
+    } else {
+      await remoteClearContainer(rtCfg, {
+        layout: layoutName,
+        recordId: params.recordId,
+        fieldName,
+        repetition: params.repetition,
+      });
+    }
+    try { await handle.snapshot.prepareTable(params.tableId, true); } catch { /* best-effort refresh */ }
+    s.ops.discardScope(binding.scope);
+    return {
+      tableId: params.tableId,
+      recordId: params.recordId,
+      fieldId: params.fieldId,
+      repetition: params.repetition,
+      generation: binding.generation,
+      ...(params.payload ? { filename: params.payload.filename, mime: params.payload.mime } : { cleared: true as const }),
+    };
+  }
+
+  // Local .fmp12 atomic commit via Host write queue
+  const res = await transactContainer(s.host, {
+    database: binding.database,
+    principal: binding.principal,
+    tableId: params.tableId,
+    recordId: params.recordId,
+    fieldId: params.fieldId,
+    repetition: params.repetition,
+    payload: params.payload,
+  });
+  if (!res.ok) {
+    if (res.status === 410) { drop(); throw stale(res.message); }
+    throw new ClientError(res.status, res.code, res.message);
+  }
+  if (res.generation > binding.generation) {
+    const oldScope = binding.scope;
+    binding.generation = res.generation;
+    binding.principal = { ...binding.principal, generation: res.generation };
+    binding.scope = newScope();
+    sessionGlobals.migrateScope(oldScope, binding.scope);
+    s.ops.discardScope(oldScope);
+  }
+  return {
+    tableId: params.tableId,
+    recordId: params.recordId,
+    fieldId: params.fieldId,
+    repetition: params.repetition,
+    generation: binding.generation,
+    ...(params.payload ? { filename: params.payload.filename, mime: params.payload.mime } : { cleared: true as const }),
   };
 }
