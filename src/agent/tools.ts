@@ -418,7 +418,7 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'upsert_script',
-    description: 'Create or replace a native FileMaker script (40+ Tier-A steps: control flow, variables, Perform Script/PSOS, field/record CRUD, navigation, find/found-set, windows, dialogs, Insert from URL; up to 10,000 steps; full calc compiler + >228B formulas).',
+    description: 'Create or replace a native FileMaker script covering all Tier-A and Tier-B script steps (~190 FileMaker steps including transactions, sorting, PDF/Excel/file I/O, Data API/SQL/URL/Web Viewer JS, UI/menus, accounts, AI steps, and raw_step; up to 10,000 steps; full calc compiler + >228B formulas).',
     inputSchema: obj(
       {
         scriptId: idOrHandle,
@@ -944,11 +944,114 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
     annotations: MUTATE,
   },
   {
+    name: 'upsert_account',
+    description: 'Create or update a FileMaker or external security account natively (PBKDF2-HMAC-SHA1 verifier, privilege set assignment, active toggle, description, verified MD5 CRC; refuses locking out the last active Full Access account).',
+    inputSchema: obj(
+      {
+        accountId: idOrHandle,
+        handle: { type: 'string', maxLength: 64 },
+        name: { type: 'string', maxLength: 100 },
+        type: { type: 'string', enum: ['filemaker', 'external'] },
+        password: { type: 'string', maxLength: 255 },
+        privilegeSetId: idOrHandle,
+        active: { type: 'boolean' },
+        description: { type: 'string', maxLength: 255 },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'delete_account',
+    description: 'Delete a security account natively (refuses deleting built-in [Guest] or the last active Full Access account).',
+    inputSchema: obj(
+      {
+        accountId: idOrHandle,
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['accountId'],
+    ),
+    annotations: DESTRUCTIVE_MUTATE,
+  },
+  {
+    name: 'upsert_privilege_set',
+    description: 'Create or update a security privilege set natively (file-level or custom per-table/RLA/per-field record access, layout/script/value-list design access, printing/export/password/idle flags, verified MD5 CRC & M_DBCrcIndex; refuses modifying built-in [Full Access]).',
+    inputSchema: obj(
+      {
+        privilegeSetId: idOrHandle,
+        handle: { type: 'string', maxLength: 64 },
+        name: { type: 'string', maxLength: 100 },
+        comment: { type: 'string', maxLength: 255 },
+        records: {},
+        layouts: { type: 'string', enum: ['modifiable', 'viewOnly', 'none'] },
+        scripts: { type: 'string', enum: ['modifiable', 'viewOnly', 'none'] },
+        valueLists: { type: 'string', enum: ['modifiable', 'viewOnly', 'none'] },
+        printing: { type: 'boolean' },
+        exporting: { type: 'boolean' },
+        allowModifyPassword: { type: 'boolean' },
+        idleDisconnect: { type: 'boolean' },
+        menus: { type: 'string', enum: ['all', 'editingOnly', 'minimum'] },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'delete_privilege_set',
+    description: 'Delete a security privilege set natively (refuses built-in [Full Access] and in-use sets unless force=true).',
+    inputSchema: obj(
+      {
+        privilegeSetId: idOrHandle,
+        force: { type: 'boolean' },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['privilegeSetId'],
+    ),
+    annotations: DESTRUCTIVE_MUTATE,
+  },
+  {
+    name: 'upsert_extended_privilege',
+    description: 'Create or update an extended privilege (e.g. fmapp, fmodata, fmrest, fmwebdirect, custom) and its enabled privilege set list natively with verified MD5 CRC.',
+    inputSchema: obj(
+      {
+        extendedPrivilegeId: idOrHandle,
+        handle: { type: 'string', maxLength: 64 },
+        keyword: { type: 'string', maxLength: 100 },
+        description: { type: 'string', maxLength: 255 },
+        privilegeSetIds: { type: 'array' },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'delete_extended_privilege',
+    description: 'Delete an extended privilege natively.',
+    inputSchema: obj(
+      {
+        extendedPrivilegeId: idOrHandle,
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['extendedPrivilegeId'],
+    ),
+    annotations: DESTRUCTIVE_MUTATE,
+  },
+  {
     name: 'apply_design_transaction',
-    description: 'Apply multiple native design operations atomically in a single generation with transaction-local $handle references.',
+    description: 'Apply multiple native design operations in a single generation with transaction-local $handle references (pass dryRun=true to preview without mutating; remote FMS writes automatically run compensating rollback on mid-flight failure).',
     inputSchema: obj(
       {
         operations: { type: 'array' },
+        dryRun: { type: 'boolean' },
         expectedGeneration: id,
         transactionId: { type: 'string', maxLength: 128 },
       },
@@ -958,6 +1061,98 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
   },
 ];
 export const DESIGN_WRITE_NAMES = new Set(DESIGN_WRITE_TOOL_DEFS.map((t) => t.name));
+
+export const DESIGN_VERIFY_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'verify_design_state',
+    description: 'Audit every domain of the database (fields, calcs, TOs, relationships, scripts, layouts, value lists, custom functions, file options, menus, security) for broken/missing references and integrity warnings without mutating anything.',
+    inputSchema: obj({}, []),
+    annotations: READ,
+  },
+  {
+    name: 'preview_design_transaction',
+    description: 'Dry-run a design transaction without mutating the file or remote FMS, returning resolved handles, wire plan summary, and any newly introduced broken references.',
+    inputSchema: obj(
+      {
+        operations: { type: 'array' },
+        expectedGeneration: id,
+      },
+      ['operations'],
+    ),
+    annotations: READ,
+  },
+];
+export const DESIGN_VERIFY_NAMES = new Set(DESIGN_VERIFY_TOOL_DEFS.map((t) => t.name));
+
+export const REMOTE_RUNTIME_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'run_script',
+    description: 'Execute a FileMaker script on a live hosted FileMaker Server file via the Data API (requires fmrest extended privilege).',
+    inputSchema: obj(
+      {
+        layout: { type: 'string', maxLength: 255 },
+        script: { type: 'string', maxLength: 255 },
+        scriptParam: { type: 'string', maxLength: 30000 },
+      },
+      ['layout', 'script'],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'remote_create_record',
+    description: 'Create a record on a live hosted FileMaker Server file via Data API (layout + fieldData) or OData v4 (table + values).',
+    inputSchema: obj(
+      {
+        layout: { type: 'string', maxLength: 255 },
+        fieldData: { type: 'object' },
+        portalData: { type: 'object' },
+        script: { type: 'string', maxLength: 255 },
+        scriptParam: { type: 'string', maxLength: 30000 },
+        table: { type: 'string', maxLength: 255 },
+        values: { type: 'object' },
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'remote_update_record',
+    description: 'Update a record on a live hosted FileMaker Server file via Data API (layout + recordId + fieldData) or OData v4 (table + key + values).',
+    inputSchema: obj(
+      {
+        layout: { type: 'string', maxLength: 255 },
+        recordId: {},
+        modId: {},
+        fieldData: { type: 'object' },
+        portalData: { type: 'object' },
+        script: { type: 'string', maxLength: 255 },
+        scriptParam: { type: 'string', maxLength: 30000 },
+        table: { type: 'string', maxLength: 255 },
+        key: {},
+        values: { type: 'object' },
+      },
+      [],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'remote_delete_record',
+    description: 'Delete a record on a live hosted FileMaker Server file via Data API (layout + recordId) or OData v4 (table + key).',
+    inputSchema: obj(
+      {
+        layout: { type: 'string', maxLength: 255 },
+        recordId: {},
+        script: { type: 'string', maxLength: 255 },
+        scriptParam: { type: 'string', maxLength: 30000 },
+        table: { type: 'string', maxLength: 255 },
+        key: {},
+      },
+      [],
+    ),
+    annotations: DESTRUCTIVE_MUTATE,
+  },
+];
+export const REMOTE_RUNTIME_NAMES = new Set(REMOTE_RUNTIME_TOOL_DEFS.map((t) => t.name));
 
 const int = (v: unknown, what: string) => {
   if (!Number.isInteger(v) || (v as number) < 0) throw invalid(`${what} must be a native numeric id`);

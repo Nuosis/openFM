@@ -181,7 +181,7 @@ async function run() {
         operations: [
           { op: 'add_field', tableId: 130, name: 'ShouldRollbackField', type: 'text' },
           { op: 'add_table', name: 'ShouldRollbackTable', fields: [{ name: 'K', type: 'text' }] },
-          { op: 'upsert_script', name: 'BadStepScript', steps: [{ type: 'sort_records' }] },
+          { op: 'upsert_script', name: 'BadStepScript', steps: [{ type: 'nonexistent_step_xyz' }] },
         ],
       },
     });

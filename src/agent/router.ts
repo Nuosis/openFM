@@ -11,16 +11,32 @@ import type { ReadRequestContext } from '../client-api/read-adapter.ts';
 import { executeDesignWrite } from '../client-api/design-write.ts';
 import { isRemoteBinding } from '../client-api/source.ts';
 import { executeClientWrite } from '../client-api/write.ts';
+import { designAdmission } from '../auth/presentation-policy.ts';
+import { executeRemoteDesignWrite, RemoteDesignRollbackError } from '../fms-wire/design-write.ts';
+import {
+  odataCreateRecord,
+  odataDeleteRecord,
+  odataUpdateRecord,
+  remoteCreateRecord,
+  remoteDeleteRecord,
+  remoteRunScript,
+  remoteUpdateRecord,
+} from '../fms-wire/remote-runtime.ts';
+import { previewDesignTransaction, verifyDesignState } from '../native/design-verify.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 import { API_VERSION, json } from '../client-api/serialize.ts';
 import { cancellation, NativeError } from '../native/types.ts';
 import {
   callTool,
+  DESIGN_VERIFY_NAMES,
+  DESIGN_VERIFY_TOOL_DEFS,
   DESIGN_WRITE_NAMES,
   DESIGN_WRITE_TOOL_DEFS,
   INSPECT_TOOL_DEFS,
   MUTATE_NAMES,
   MUTATE_TOOL_DEFS,
+  REMOTE_RUNTIME_NAMES,
+  REMOTE_RUNTIME_TOOL_DEFS,
   TOOLS,
 } from './tools.ts';
 
@@ -99,8 +115,10 @@ export class AgentRouter {
             const tools = [
               ...TOOLS,
               ...(canDesign ? INSPECT_TOOL_DEFS : []),
+              ...(canDesign ? DESIGN_VERIFY_TOOL_DEFS : []),
               ...(canWrite ? MUTATE_TOOL_DEFS : []),
               ...(canDesign && designWriteAllowed ? DESIGN_WRITE_TOOL_DEFS : []),
+              ...(remote && !!this.s.fmsWire && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
             ];
             // Policy-dependent discovery goes through the same publication guards as tool results: serialize once,
             // UTF-8 byte bound, cancellation, then the generation check, before anything is sent.
@@ -128,6 +146,127 @@ export class AgentRouter {
             }
           };
           try {
+            if (DESIGN_VERIFY_NAMES.has(p.name)) {
+              const def = DESIGN_VERIFY_TOOL_DEFS.find((t) => t.name === p.name)!;
+              const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
+              const rawArgs = args as Record<string, unknown>;
+              const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
+              if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
+              const adm = designAdmission(lease.snapshot, binding.principal);
+              if (!adm.ok) throw new ClientError(403, 'forbidden', adm.reason ?? 'Full Access privileges are required');
+              const remote = isRemoteBinding(binding);
+              let data: unknown;
+              if (p.name === 'verify_design_state') {
+                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                data = verifyDesignState(root, lease.snapshot.designSchema());
+              } else {
+                if (!Array.isArray(rawArgs.operations) || rawArgs.operations.length === 0) {
+                  throw new ClientError(400, 'invalid-request', 'preview_design_transaction requires a non-empty operations array');
+                }
+                const opsArr = rawArgs.operations as DesignOperation[];
+                const expGen = rawArgs.expectedGeneration;
+                if (expGen !== undefined && (!Number.isInteger(expGen) || (expGen as number) <= 0)) {
+                  throw new ClientError(400, 'invalid-request', 'expectedGeneration must be a positive integer');
+                }
+                if (remote) {
+                  if (!this.s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FMS wire client is not configured');
+                  releaseLease();
+                  data = await executeRemoteDesignWrite(this.s.fmsWire, binding, opsArr, {
+                    expectedGeneration: expGen as number | undefined,
+                    dryRun: true,
+                  });
+                } else {
+                  if (expGen !== undefined && expGen !== lease.snapshot.generation.seq) {
+                    throw new ClientError(409, 'stale-generation', `Expected generation ${expGen}, current is ${lease.snapshot.generation.seq}`);
+                  }
+                  const source = lease.snapshot.readRawBytes?.() ?? lease.snapshot.rootNode?.();
+                  if (!source) throw new ClientError(409, 'stale-session', 'Snapshot source is unavailable');
+                  const acct = binding.principal.accountName ?? `#${binding.principal.accountId}`;
+                  data = previewDesignTransaction(source, lease.snapshot, opsArr, acct);
+                }
+              }
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              return send(200, buf);
+            }
+            if (REMOTE_RUNTIME_NAMES.has(p.name)) {
+              const def = REMOTE_RUNTIME_TOOL_DEFS.find((t) => t.name === p.name)!;
+              const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
+              const rawArgs = args as Record<string, unknown>;
+              const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
+              if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
+              if (!isRemoteBinding(binding) || !this.s.fmsWire) {
+                throw new ClientError(501, 'unsupported', `${p.name} is only available on remote FileMaker Server bindings`);
+              }
+              if (this.s.config.readOnly === true) {
+                throw new ClientError(403, 'read-only', 'This server is configured read-only');
+              }
+              const rtCfg = this.s.fmsWire.getRuntimeConfig(binding);
+              if (!rtCfg) throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired');
+              releaseLease();
+              let data: unknown;
+              if (p.name === 'run_script') {
+                if (typeof rawArgs.layout !== 'string' || typeof rawArgs.script !== 'string') {
+                  throw new ClientError(400, 'invalid-request', 'run_script requires string layout and script');
+                }
+                data = await remoteRunScript(rtCfg, {
+                  layout: rawArgs.layout,
+                  script: rawArgs.script,
+                  ...(typeof rawArgs.scriptParam === 'string' ? { scriptParam: rawArgs.scriptParam } : {}),
+                });
+              } else if (p.name === 'remote_create_record') {
+                if (typeof rawArgs.table === 'string' && rawArgs.values && typeof rawArgs.values === 'object') {
+                  data = await odataCreateRecord(rtCfg, { table: rawArgs.table, fieldData: rawArgs.values as Record<string, unknown> });
+                } else if (typeof rawArgs.layout === 'string' && rawArgs.fieldData && typeof rawArgs.fieldData === 'object') {
+                  data = await remoteCreateRecord(rtCfg, {
+                    layout: rawArgs.layout,
+                    fieldData: rawArgs.fieldData as Record<string, unknown>,
+                    ...(rawArgs.portalData && typeof rawArgs.portalData === 'object' ? { portalData: rawArgs.portalData as Record<string, Record<string, unknown>[]> } : {}),
+                    ...(typeof rawArgs.script === 'string' ? { script: rawArgs.script } : {}),
+                    ...(typeof rawArgs.scriptParam === 'string' ? { scriptParam: rawArgs.scriptParam } : {}),
+                  });
+                } else {
+                  throw new ClientError(400, 'invalid-request', 'remote_create_record requires either (layout + fieldData) or (table + values)');
+                }
+              } else if (p.name === 'remote_update_record') {
+                if (typeof rawArgs.table === 'string' && rawArgs.key !== undefined && rawArgs.values && typeof rawArgs.values === 'object') {
+                  data = await odataUpdateRecord(rtCfg, {
+                    table: rawArgs.table,
+                    key: rawArgs.key as string | number,
+                    fieldData: rawArgs.values as Record<string, unknown>,
+                  });
+                } else if (typeof rawArgs.layout === 'string' && rawArgs.recordId !== undefined && rawArgs.fieldData && typeof rawArgs.fieldData === 'object') {
+                  data = await remoteUpdateRecord(rtCfg, {
+                    layout: rawArgs.layout,
+                    recordId: rawArgs.recordId as string | number,
+                    ...(rawArgs.modId !== undefined ? { modId: rawArgs.modId as string | number } : {}),
+                    fieldData: rawArgs.fieldData as Record<string, unknown>,
+                    ...(rawArgs.portalData && typeof rawArgs.portalData === 'object' ? { portalData: rawArgs.portalData as Record<string, Record<string, unknown>[]> } : {}),
+                    ...(typeof rawArgs.script === 'string' ? { script: rawArgs.script } : {}),
+                    ...(typeof rawArgs.scriptParam === 'string' ? { scriptParam: rawArgs.scriptParam } : {}),
+                  });
+                } else {
+                  throw new ClientError(400, 'invalid-request', 'remote_update_record requires either (layout + recordId + fieldData) or (table + key + values)');
+                }
+              } else {
+                if (typeof rawArgs.table === 'string' && rawArgs.key !== undefined) {
+                  data = await odataDeleteRecord(rtCfg, { table: rawArgs.table, key: rawArgs.key as string | number });
+                } else if (typeof rawArgs.layout === 'string' && rawArgs.recordId !== undefined) {
+                  data = await remoteDeleteRecord(rtCfg, {
+                    layout: rawArgs.layout,
+                    recordId: rawArgs.recordId as string | number,
+                    ...(typeof rawArgs.script === 'string' ? { script: rawArgs.script } : {}),
+                    ...(typeof rawArgs.scriptParam === 'string' ? { scriptParam: rawArgs.scriptParam } : {}),
+                  });
+                } else {
+                  throw new ClientError(400, 'invalid-request', 'remote_delete_record requires either (layout + recordId) or (table + key)');
+                }
+              }
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              return send(200, buf);
+            }
             if (DESIGN_WRITE_NAMES.has(p.name)) {
               const def = DESIGN_WRITE_TOOL_DEFS.find((t) => t.name === p.name)!;
               const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
@@ -141,6 +280,35 @@ export class AgentRouter {
                   throw new ClientError(400, 'invalid-request', 'apply_design_transaction requires an operations array');
                 }
                 operations = rawArgs.operations as DesignOperation[];
+                if (rawArgs.dryRun === true) {
+                  const adm = designAdmission(lease.snapshot, binding.principal);
+                  if (!adm.ok) throw new ClientError(403, 'forbidden', adm.reason ?? 'Full Access privileges are required');
+                  const expGen = rawArgs.expectedGeneration;
+                  if (expGen !== undefined && (!Number.isInteger(expGen) || (expGen as number) <= 0)) {
+                    throw new ClientError(400, 'invalid-request', 'expectedGeneration must be a positive integer');
+                  }
+                  const remote = isRemoteBinding(binding);
+                  let data: unknown;
+                  if (remote) {
+                    if (!this.s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FMS wire client is not configured');
+                    releaseLease();
+                    data = await executeRemoteDesignWrite(this.s.fmsWire, binding, operations, {
+                      expectedGeneration: expGen as number | undefined,
+                      dryRun: true,
+                    });
+                  } else {
+                    if (expGen !== undefined && expGen !== lease.snapshot.generation.seq) {
+                      throw new ClientError(409, 'stale-generation', `Expected generation ${expGen}, current is ${lease.snapshot.generation.seq}`);
+                    }
+                    const source = lease.snapshot.readRawBytes?.() ?? lease.snapshot.rootNode?.();
+                    if (!source) throw new ClientError(409, 'stale-session', 'Snapshot source is unavailable');
+                    const acct = binding.principal.accountName ?? `#${binding.principal.accountId}`;
+                    data = previewDesignTransaction(source, lease.snapshot, operations, acct);
+                  }
+                  const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
+                  const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+                  return send(200, buf);
+                }
               } else {
                 const { transactionId: _t, expectedGeneration: _g, ...rest } = rawArgs;
                 operations = [{ op: p.name, ...rest } as DesignOperation];
@@ -187,7 +355,12 @@ export class AgentRouter {
             const err = asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : undefined);
             if (!err) throw e;
             errorCode = err.code;
-            const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+            const rollback = e instanceof RemoteDesignRollbackError ? e.rollback : undefined;
+            const result = {
+              apiVersion: API_VERSION,
+              requestId: ctx.requestId,
+              error: { status: err.status, code: err.code, message: err.message, ...(rollback ? { rollback } : {}) },
+            };
             return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
           } finally {
             releaseLease();

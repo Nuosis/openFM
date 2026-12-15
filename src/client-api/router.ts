@@ -796,6 +796,27 @@ export class ClientRouter {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'delete_custom_menu_set', ...rest } as DesignOperation];
           successCode = 200;
+        } else if (id === 'accounts' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_account', ...rest } as DesignOperation];
+        } else if (id === 'accounts' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_account', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'privilege-sets' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_privilege_set', ...rest } as DesignOperation];
+        } else if (id === 'privilege-sets' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_privilege_set', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'extended-privileges' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_extended_privilege', ...rest } as DesignOperation];
+        } else if (id === 'extended-privileges' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_extended_privilege', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'transactions' && segs.length === 4 && method === 'POST') {
           if (!Array.isArray(body.operations)) throw invalid('design transaction requires an operations array');
           operations = body.operations as DesignOperation[];

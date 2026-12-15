@@ -543,7 +543,7 @@ const flicks = fixture('fixtures/inputs/Flicks.fmp12');
     const p = planDesignTransaction(buf, snapshotOf(buf, name), ops, 'Admin');
     report.check(S, `${name} -> ${category}/${code}`, !p.ok && p.code === code && p.category === category, { got: p.ok ? 'ok' : `${p.category}/${p.code}: ${p.message}` });
   };
-  refuse('unsupported step type', portal, [{ op: 'upsert_script', name: 'Bad', steps: [{ type: 'sort_records' }] }], 'unsupported-script-step', 'unsupported');
+  refuse('unsupported step type', portal, [{ op: 'upsert_script', name: 'Bad', steps: [{ type: 'nonexistent_step_xyz' }] }], 'unsupported-script-step', 'unsupported');
   refuse('floating window style', portal, [{ op: 'upsert_script', name: 'Bad', steps: [{ type: 'new_window', style: 'floating' }] }], 'unsupported-new-window-style', 'unsupported');
   refuse('unknown script in Perform Script', portal, [{ op: 'upsert_script', name: 'Bad', steps: [{ type: 'perform_script', scriptId: 9999 }] }], 'unknown-script', 'validation-error');
   refuse('unknown field in a step formula', portal, [{ op: 'upsert_script', name: 'Bad', contextOccurrenceId: 130, steps: [{ type: 'if', conditionFormula: 'NoSuchField = 1' }] }], 'unknown-calc-field', 'validation-error');

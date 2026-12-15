@@ -652,6 +652,13 @@ export function decodeStepParams(stepId: number, rec: Uint8Array, p: Node | unde
       }
       return out;
     }
+    case 203: { // Execute FileMaker Data API: the result target (a field, or a variable at slot 160) and the request formula (slot 128)
+      const out: StepParams = target();
+      // A variable target leaves the field reference of an earlier target in the record.
+      if (out.variable) delete out.field;
+      Object.assign(out, slotsOf());
+      return out;
+    }
     case 207: { // Revert Transaction: presence is known, calculation-slot meanings are not.
       const options: string[] = [];
       if (rec[26] & 0x01) options.push('Condition');
@@ -660,7 +667,7 @@ export function decodeStepParams(stepId: number, rec: Uint8Array, p: Node | unde
       const payload = (n: Node): boolean => n.kv.size > 0 || n.kvLong.length > 0 || n.data.length > 0 || n.segments.size > 0 || n.children.size > 0;
       const slots = (p?.numbered() ?? []).filter(([slot, n]) => slot >= 128 && payload(n));
       const hasCalculation = (n: Node): boolean => n.children.has(5) || [...n.children.values()].some(hasCalculation);
-      if (slots.length || p && (hasCalculation(p) || [...p.kv.keys()].some((key) => key >= 128))) options.push('Option payloads');
+      if (slots.length || p && (hasCalculation(p) || [...p.kv.keys()].some((key) => key >= 128 && key !== 216 && key !== 217))) options.push('Option payloads'); // 216/217: step UUID metadata
       if (!options.length) return undefined;
       const out: StepParams = { undecodedOptions: options };
       // A failed formula extraction must never erase the diagnostic and permit a rollback.

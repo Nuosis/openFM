@@ -4,6 +4,7 @@
 // on commit, and returns the exact resolved native IDs and handles.
 
 import { randomUUID } from 'node:crypto';
+import { reconcilePrincipalAfterSecurityChange } from '../auth/read-access.ts';
 import { newScope, type Binding } from '../auth/sessions.ts';
 import { executeRemoteDesignWrite } from '../fms-wire/design-write.ts';
 import type { DesignOperation, DesignOperationResult } from '../native/design-write.ts';
@@ -60,6 +61,16 @@ export async function executeDesignWrite(
   ctx.account = binding.principal.accountName ?? `#${binding.principal.accountId}`;
   ctx.generation = binding.generation;
 
+  const touchesSecurity = operations.some(
+    (o) =>
+      o.op === 'upsert_account' ||
+      o.op === 'delete_account' ||
+      o.op === 'upsert_privilege_set' ||
+      o.op === 'delete_privilege_set' ||
+      o.op === 'upsert_extended_privilege' ||
+      o.op === 'delete_extended_privilege',
+  );
+
   // Remote FileMaker Server (port 5003 wire) design write path
   if (isRemoteBinding(binding)) {
     if (!shared.fmsWire) {
@@ -70,6 +81,9 @@ export async function executeDesignWrite(
       expectedGeneration,
     });
     shared.ops.discardScope(binding.scope);
+    if (touchesSecurity && !shared.fmsWire.getBindingHandle(binding)) {
+      drop();
+    }
     ctx.generation = remoteRes.generation;
     shared.logs.audit({
       requestId: ctx.requestId,
@@ -83,43 +97,74 @@ export async function executeDesignWrite(
     return remoteRes;
   }
 
-  const res = await transactDesign(
-    shared.host,
-    binding.database,
-    binding.principal,
-    expectedGeneration,
-    operations,
-    { transactionId },
-  );
+  let beforeLease = touchesSecurity ? shared.host.acquire(binding.database) : undefined;
+  let res;
+  try {
+    res = await transactDesign(
+      shared.host,
+      binding.database,
+      binding.principal,
+      expectedGeneration,
+      operations,
+      { transactionId },
+    );
 
-  if (!res.ok) {
-    shared.logs.audit({
-      requestId: ctx.requestId,
-      db: binding.database,
-      account: ctx.account,
-      stage: 'authorize',
-      decision: 'deny',
-      reason: `design-write:${res.code}`,
-      generation: binding.generation,
-    });
-    if (res.status === 410) {
-      drop();
-      throw stale(res.message);
+    if (!res.ok) {
+      shared.logs.audit({
+        requestId: ctx.requestId,
+        db: binding.database,
+        account: ctx.account,
+        stage: 'authorize',
+        decision: 'deny',
+        reason: `design-write:${res.code}`,
+        generation: binding.generation,
+      });
+      if (res.status === 410) {
+        drop();
+        throw stale(res.message);
+      }
+      if (res.status === 403) throw denied(res.message);
+      if (res.status === 409) throw new ClientError(409, res.code, res.message);
+      if (res.status === 501) throw unsupported(res.code, res.message);
+      if (res.status === 400) throw invalid(res.message);
+      throw new ClientError(res.status, res.code, res.message);
     }
-    if (res.status === 403) throw denied(res.message);
-    if (res.status === 409) throw new ClientError(409, res.code, res.message);
-    if (res.status === 501) throw unsupported(res.code, res.message);
-    if (res.status === 400) throw invalid(res.message);
-    throw new ClientError(res.status, res.code, res.message);
-  }
 
-  // Advance ONLY this committing session binding to the newly published generation;
-  // historical replayed receipts must never rewind a newer binding generation.
-  if (!res.replayed && res.generation > binding.generation) {
-    shared.ops.discardScope(binding.scope);
-    binding.generation = res.generation;
-    binding.principal = { ...binding.principal, generation: res.generation };
-    binding.scope = newScope(binding.database, res.generation);
+    // Advance ONLY this committing session binding to the newly published generation;
+    // historical replayed receipts must never rewind a newer binding generation.
+    // When security ([23]) changed, rebuild the caller's principal from the committed snapshot or revoke the binding.
+    if (!res.replayed && res.generation > binding.generation) {
+      shared.ops.discardScope(binding.scope);
+      if (touchesSecurity && beforeLease) {
+        let afterLease: ReturnType<typeof shared.host.acquire> | undefined;
+        try {
+          afterLease = shared.host.acquire(binding.database);
+          const reconciled = reconcilePrincipalAfterSecurityChange(beforeLease.snapshot, afterLease.snapshot, binding.principal, { remote: false });
+          if (reconciled.ok) {
+            binding.generation = res.generation;
+            binding.principal = reconciled.principal;
+            binding.scope = newScope(binding.database, res.generation);
+          } else {
+            binding.generation = res.generation;
+            binding.principal = { ...binding.principal, generation: res.generation, privilegeSetId: 0, layouts: undefined };
+            drop();
+          }
+        } catch {
+          binding.generation = res.generation;
+          binding.principal = { ...binding.principal, generation: res.generation, privilegeSetId: 0, layouts: undefined };
+          drop();
+        } finally {
+          afterLease?.release();
+        }
+      } else {
+        binding.generation = res.generation;
+        binding.principal = { ...binding.principal, generation: res.generation };
+        binding.scope = newScope(binding.database, res.generation);
+      }
+    }
+  } finally {
+    beforeLease?.release();
+    beforeLease = undefined;
   }
   ctx.generation = binding.generation;
 

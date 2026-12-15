@@ -42,6 +42,7 @@ export class Snapshot implements ReadSnapshot {
   private readonly fd: number;
   private readonly db: FmpDatabase;
   private catalogCache?: Catalog;
+  private rootNodeCache?: Node;
   private securityCache?: SecurityNodes;
   private presentationCache?: Presentation;
   private globalsCache?: SavedGlobals;
@@ -152,6 +153,13 @@ export class Snapshot implements ReadSnapshot {
   designSchema(): Schema {
     this.assertOpen();
     return this.db.schema;
+  }
+
+  /** Root metadata tree node for design verification and in-memory dry-run previews. */
+  rootNode(): Node {
+    this.assertOpen();
+    this.rootNodeCache ??= metadataTree(this.db.file);
+    return this.rootNodeCache;
   }
 
   /** Raw account/privilege/extended-privilege trees ([23,1,5], [23,2,5], [23,3,5]). */

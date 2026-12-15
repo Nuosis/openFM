@@ -1,6 +1,6 @@
 // Shared read-only snapshot interface implemented by both local Snapshot (src/native/snapshot.ts)
 // and remote FmsWireSnapshot (src/fms-wire/snapshot.ts). Disk writer paths stay on local Snapshot/Host only.
-import type { Schema } from '../../vendor/fmp12-reader/src/index.ts';
+import type { Node, Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import type { SavedGlobals } from './globals.ts';
 import type { Presentation } from './layouts.ts';
 import type { FieldDefinition, SecurityNodes } from './snapshot.ts';
@@ -16,6 +16,8 @@ export interface ReadSnapshot {
   savedGlobals(): SavedGlobals;
   fieldDefinitions(): Map<number, Map<number, FieldDefinition>>;
   designSchema(): Schema;
+  rootNode?(): Node;
+  readRawBytes?(): Buffer;
   security(): SecurityNodes;
   table(tableId: number): CatalogTable;
   scan(tableId: number, cancel: Cancellation): Generator<NativeRecord>;

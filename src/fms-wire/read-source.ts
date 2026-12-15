@@ -1,6 +1,7 @@
 // Lifecycle manager for outbound native FileMaker Server connections and authenticated remote file bindings.
 // Each browser binding owns its own dedicated FmsWireClient socket and bounded FmsWireSnapshot.
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { buildRemotePrincipal } from '../auth/read-access.ts';
 import type { Binding } from '../auth/sessions.ts';
 import { newScope } from '../auth/sessions.ts';
@@ -26,6 +27,12 @@ interface RemoteFileBinding {
   dbId: string;
   hostLabel: string;
   fileName: string;
+  targetHost: string;
+  resolvedIp: string;
+  ca?: Buffer;
+  acceptUntrustedTls: boolean;
+  account: string;
+  secret: string;
   client: FmsWireClient;
   snapshot: FmsWireSnapshot;
 }
@@ -240,11 +247,21 @@ export class FmsWireSource {
         sourceLabel: hostLabel,
         readOnly: true,
       };
+      const allowedEntry = this.config.allowedHosts.find(
+        (h) => h.host.toLowerCase() === params.host.toLowerCase() && (h.port ?? 5003) === params.port,
+      );
+      const ca = allowedEntry?.caFile ? readFileSync(allowedEntry.caFile) : undefined;
       this.bindings.set(scope, {
         scope,
         dbId,
         hostLabel,
         fileName: params.file,
+        targetHost: params.host,
+        resolvedIp: meta.resolvedIp,
+        ...(ca ? { ca } : {}),
+        acceptUntrustedTls: params.acceptUntrustedTls,
+        account: params.account,
+        secret: params.secret,
         client,
         snapshot,
       });
@@ -285,6 +302,29 @@ export class FmsWireSource {
     const entry = this.bindings.get(binding.scope);
     if (!entry || !entry.client.isConnected || entry.snapshot.isRetired) return undefined;
     return { client: entry.client, snapshot: entry.snapshot, fileName: entry.fileName, hostLabel: entry.hostLabel };
+  }
+
+  /** Access in-memory HTTPS Data API / OData runtime config for an active remote binding (never logged or persisted). */
+  getRuntimeConfig(binding: Binding): {
+    readonly host: string;
+    readonly resolvedIp: string;
+    readonly ca?: Buffer;
+    readonly database: string;
+    readonly account: string;
+    readonly password: string;
+    readonly acceptUntrustedTls: boolean;
+  } | undefined {
+    const entry = this.bindings.get(binding.scope);
+    if (!entry || !entry.client.isConnected || entry.snapshot.isRetired) return undefined;
+    return {
+      host: entry.targetHost,
+      resolvedIp: entry.resolvedIp,
+      ...(entry.ca ? { ca: entry.ca } : {}),
+      database: entry.fileName,
+      account: entry.account,
+      password: params.secret,
+      acceptUntrustedTls: entry.acceptUntrustedTls,
+    };
   }
 
   /**

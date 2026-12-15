@@ -56,6 +56,7 @@ import './design-schema-calc.ts';
 import './design-valuelist.ts';
 import './design-meta.ts';
 import './design-menus.ts';
+import './design-security.ts';
 import {
   isLockPlatformSupported,
   lockPlatformUnsupportedReason,

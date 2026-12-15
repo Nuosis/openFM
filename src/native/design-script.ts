@@ -1,4 +1,4 @@
-// Native FileMaker script catalog & script step writer (WO-4 / R7 / C3, Wave 2B).
+// Native FileMaker script catalog & script step writer (WO-4 / R7 / C3, Wave 2B; Tier-B steps Wave 3A).
 //
 // Design operations registered here:
 //   - upsert_script       create a script, or fully replace an existing script's steps (optionally rename it,
@@ -31,6 +31,11 @@
 // (exactly as FileMaker writes them; the reader decodes 00 nn as 128 + nn). A slot holds a calculation at child 5
 // (k4/k5/k6 via buildCalcNodeEdits) and/or text at key 1.
 //
+// Step coverage: Tier A is encoded in buildStep below; every other step type (Tier B: sort, transactions, Data API,
+// web viewer, files / data files, PDF / Excel, windows / menus / OnTimer, insert / edit, accounts, AI, the
+// catalog-driven zero-option steps and the raw_step escape hatch) is encoded by src/native/design-script-tierb.ts
+// through the TierBKit built in buildStep's default branch. Unknown types are still refused as unsupported-script-step.
+//
 // Remote-wire safety: every catalog-level value (header, name index, ordinal index, step tables, member nodes) is
 // re-emitted per batch as ONE diff against the file as it was read, replacing this module's earlier edits for the
 // same group by identity. A key is therefore never both put and deleted in one transaction, and a subtree delete is
@@ -61,6 +66,9 @@ import {
 } from './design-write.ts';
 import { MAX_INLINE_VALUE, decodeSerialKey, encodeSerialKey, encodeText } from './encode.ts';
 import { encPathInt } from './split.ts';
+import { encodeTierBStep, type TierBKit, type TierBScriptStepSpec } from './design-script-tierb.ts';
+
+export { TIER_B_STEP_CATALOG, type TierBScriptStepSpec } from './design-script-tierb.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Public operation shapes
@@ -210,7 +218,9 @@ export type SupportedScriptStepSpec =
       readonly noDialog?: boolean;
       readonly select?: boolean;
       readonly doNotAutoEncode?: boolean;
-    });
+    })
+  // Tier B (design-script-tierb.ts)
+  | TierBScriptStepSpec;
 
 export interface UpsertScriptOperation extends DesignExtensionOperation {
   readonly op: 'upsert_script';
@@ -903,8 +913,10 @@ function writeRef(rec: Buffer, at: number, id: number): void {
   s.copy(rec, at + 1);
 }
 
-function writeFieldTarget(env: StepEnv, rec: Buffer, occRef: IdOrHandle, fieldRef: IdOrHandle, label: string): number {
+/** Resolves an occurrence + field reference (any field kind). */
+function resolveField(env: StepEnv, occRef: IdOrHandle, fieldRef: IdOrHandle, label: string) {
   const { ctx } = env;
+  if (occRef === undefined || fieldRef === undefined) ctx.fail('validation-error', 'invalid-script-step-option', `${label}: occurrenceId and fieldId are required`);
   const occId = ctx.resolveId(occRef, 'occurrenceId');
   const fieldId = ctx.resolveId(fieldRef, 'fieldId');
   const occ = ctx.occurrences.get(occId);
@@ -912,7 +924,14 @@ function writeFieldTarget(env: StepEnv, rec: Buffer, occRef: IdOrHandle, fieldRe
   const table = ctx.tables.get(occ.tableId);
   const field = table?.fields.get(fieldId);
   if (!field) ctx.fail('validation-error', 'unknown-field', `${label}: field ${fieldId} does not exist on table "${table?.name ?? occ.tableId}"`);
-  if (field.kind !== 'normal') {
+  return { occId, fieldId, field };
+}
+
+/** Writes the field target at rec 6 / 12 / 19; `writable` refuses calculation and summary fields. */
+function writeFieldTarget(env: StepEnv, rec: Buffer, occRef: IdOrHandle, fieldRef: IdOrHandle, label: string, writable = true): number {
+  const { ctx } = env;
+  const { occId, fieldId, field } = resolveField(env, occRef, fieldRef, label);
+  if (writable && field.kind !== 'normal') {
     ctx.fail('unsupported', 'unsupported-script-target-field', `${label}: target "${field.name}" (${field.kind}) is not a writable field`);
   }
   const toRef = encodeToRef(occId);
@@ -1365,8 +1384,40 @@ function buildStep(env: StepEnv, step: SupportedScriptStepSpec, idx: number, ins
       noDialogBit(step.noDialog);
       break;
     }
-    default:
-      ctx.fail('unsupported', 'unsupported-script-step', `script step type "${String((step as { type?: unknown }).type)}" is not supported`);
+    default: {
+      const kit: TierBKit = {
+        ctx,
+        label,
+        rec,
+        inst,
+        params,
+        calc: (slot, formula, what, occ) => mainCalc(slot, formula, what, occ),
+        text: (slot, text, what) => {
+          try {
+            params.push(...textSlotEdits(inst, slot, text));
+          } catch (err) {
+            ctx.fail('unsupported', 'unsupported-script-text-characters', `${label} ${what}: ${err instanceof Error ? err.message : 'unsupported characters'}`);
+          }
+        },
+        fieldTarget: (occ, field, writable) => writeFieldTarget(env, rec, occ, field, label, writable),
+        fieldIds: (occ, field) => {
+          const r = resolveField(env, occ, field, label);
+          return { occId: r.occId, fieldId: r.fieldId };
+        },
+        occurrence: (ref) => resolveOccurrence(env, ref, label),
+        script: (ref) => {
+          const target = resolveScriptMember(ctx, env.st, ref, 'scriptId');
+          requireScriptItem(ctx, target);
+          return target.id;
+        },
+        writeRef: (at, id) => writeRef(rec, at, id),
+      };
+      const tierB = encodeTierBStep(kit, step as TierBScriptStepSpec);
+      if (tierB === undefined) {
+        ctx.fail('unsupported', 'unsupported-script-step', `script step type "${String((step as { type?: unknown }).type)}" is not supported`);
+      }
+      stepId = tierB;
+    }
   }
 
   rec.writeUInt16BE(disabled ? 0x10000 - stepId : stepId, 20);
