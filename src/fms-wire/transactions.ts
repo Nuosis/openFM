@@ -243,6 +243,12 @@ export function encodeUploadRequest(params: {
   withLock?: boolean;
 }): Buffer {
   const op = params.withLock === false ? FM_TX_OP.RCUploadToHost : FM_TX_OP.RCUploadWithLock;
+  if (params.actionMode === 2) {
+    throw new FmsWireError(
+      'capability-unsupported',
+      'RCUpload actionMode=2 (temp position copy) is disabled because sending it without a pre-allocated HBTempPosition crashes fmserverd',
+    );
+  }
   const uploadOps = params.uploadOps ?? Buffer.alloc(0);
   const leafValue = params.leafValue ?? Buffer.alloc(0);
   if (leafValue.length > 0x7fff) {

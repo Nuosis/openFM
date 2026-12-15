@@ -1,10 +1,16 @@
 // Remote FileMaker Server native design write executor (Schema, DDR/Relationships, Scripts, Layouts).
 // Enforces:
+//  - Native Full Access designAdmission() before returning any receipt or touching FMS
 //  - Idempotent transactionId replay bound to (host, file, principal, transactionId, requestDigest)
-//  - Native Full Access designAdmission()
-//  - Live remote table record materialization for add_field / update_field_options constraint validation
-//  - Single atomic root-anchored RCUploadWithLock (0x5b, targetKey=KNull, HSubTxn::Begin..Commit) + RCUpdateTable (0x49)
-//  - Live FMS snapshot refresh and catalog readback verification
+//  - Fresh live remote table record materialization (forceRefresh=true) for add_field / update_field_options validation
+//  - Non-destructive wire upload via compileSafeWirePlan:
+//      1. Brand-new object subtrees (absent from existingRoot) via RCUploadWithLock(actionMode=3: PutAnchor + S_SlotUnpack)
+//      2. Surgical leaf puts under existing containers via RCUploadWithLock(actionMode=1: HBPosition::Put -> InsertAt),
+//         with catalog header counters written last
+//      3. RCUpdateTable (0x49) for touched base tables
+//    (Never emits S_SlotUnpack push against existing containers, which calls InsertHierarchyAt -> DeleteBelowCurrent,
+//     and never sends actionMode=2 without a pre-allocated HBTempPosition.)
+//  - Live FMS snapshot refresh verifying BOTH all pre-existing catalog objects remain intact AND all new objects persist.
 import { createHash, randomUUID } from 'node:crypto';
 import { designAdmission } from '../auth/presentation-policy.ts';
 import type { Binding } from '../auth/sessions.ts';
@@ -16,7 +22,7 @@ import {
 } from '../native/design-write.ts';
 import { cancellation } from '../native/types.ts';
 import { ClientError, denied, invalid, stale, unsupported } from '../client-api/errors.ts';
-import { compileAtomicCatalogUploadForWire, encodeHbamKey } from './hbam.ts';
+import { compileSafeWirePlan, encodeHbamKey } from './hbam.ts';
 import type { FmsWireSource } from './read-source.ts';
 
 export interface RemoteDesignWriteResult {
@@ -110,20 +116,65 @@ export async function executeRemoteDesignWrite(
     throw new ClientError(500, planned.code, planned.message);
   }
 
-  // 4. Compile ALL CatalogEdits into ONE atomic root-anchored RCUploadWithLock (0x5b, targetKey=KNull)
-  // passing the existing root tree so 0x80 (S_PutHierarchy) is ONLY emitted for brand-new nodes,
-  // never overwriting existing catalog containers!
-  const atomicUpload = compileAtomicCatalogUploadForWire(planned.edits, handle.snapshot.rootNode());
-  await handle.client.uploadSubtree(atomicUpload.targetKey, atomicUpload.uploadOps, 'merge');
+  const preExistingCatalog = handle.snapshot.catalog();
+  const preExistingTableIds = preExistingCatalog.tables.map((t) => t.id);
+  const preExistingOccurrenceIds = preExistingCatalog.occurrences.map((o) => o.id);
+  const preExistingRelationshipIds = preExistingCatalog.relationships.map((r) => r.id);
 
-  // 5. Trigger RCUpdateTable (0x49) for any base tables created or modified so FMS updates table metadata/indexes.
-  for (const tableId of planned.touchedTableIds) {
-    await handle.client.updateTable(encodeHbamKey([tableId]));
+  // 4. Compile CatalogEdits into a non-destructive wire upload plan:
+  //  - Brand-new object subtrees (absent from existingRoot) upload via RCUploadWithLock(actionMode=3: PutAnchor + S_SlotUnpack)
+  //  - Surgical leaf updates inside existing containers upload via RCUploadWithLock(actionMode=1: HBPosition::Put -> InsertAt)
+  //    with catalog header counters ([..., 1]) written last.
+  // NEVER invokes S_SlotUnpack push (0x20..0x38) on any existing hierarchy container (which calls DeleteBelowCurrent!).
+  const plan = compileSafeWirePlan(planned.edits, handle.snapshot.rootNode());
+  const isHeaderLeaf = (fullPath: readonly Buffer[]) =>
+    fullPath.length >= 3 && fullPath[fullPath.length - 2].length === 1 && fullPath[fullPath.length - 2][0] === 1;
+  const memberLeaves = plan.leafPuts.filter((l) => !isHeaderLeaf(l.fullPath));
+  const headerLeaves = plan.leafPuts.filter((l) => isHeaderLeaf(l.fullPath));
+
+  try {
+    for (const sub of plan.newSubtrees) {
+      await handle.client.uploadSubtree(sub.targetKey, sub.uploadOps);
+    }
+    for (const leaf of memberLeaves) {
+      await handle.client.uploadLeaf(leaf.targetKey, leaf.value);
+    }
+    for (const leaf of headerLeaves) {
+      await handle.client.uploadLeaf(leaf.targetKey, leaf.value);
+    }
+
+    // 5. Trigger RCUpdateTable (0x49) for any base tables created or modified so FMS updates table metadata/indexes.
+    for (const tableId of planned.touchedTableIds) {
+      await handle.client.updateTable(encodeHbamKey([tableId]));
+    }
+  } catch (err) {
+    // If a multi-step wire write fails midway, refresh/retire cached state so stale catalog data is never served.
+    await fmsWire.refreshBindingSnapshot(binding).catch(() => {
+      handle.snapshot.retire();
+    });
+    throw err;
   }
 
-  // 6. Live readback verification: re-materialize FmsWireSnapshot from FMS and verify committed objects exist.
+  // 6. Live readback verification: re-materialize FmsWireSnapshot from FMS and verify BOTH
+  //    (a) every pre-existing table/TO/relationship is still intact (zero destructive overwrites)
+  //    (b) every newly committed object exists with exact expected identity.
   const fresh = await fmsWire.refreshBindingSnapshot(binding);
   const freshCatalog = fresh.catalog();
+  for (const tid of preExistingTableIds) {
+    if (!freshCatalog.tables.some((t) => t.id === tid)) {
+      throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing table ${tid}`);
+    }
+  }
+  for (const oid of preExistingOccurrenceIds) {
+    if (!freshCatalog.occurrences.some((o) => o.id === oid)) {
+      throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing table occurrence ${oid}`);
+    }
+  }
+  for (const rid of preExistingRelationshipIds) {
+    if (!freshCatalog.relationships.some((r) => r.id === rid)) {
+      throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing relationship ${rid}`);
+    }
+  }
   for (const r of planned.results) {
     if (r.op === 'add_table') {
       const t = freshCatalog.tables.find((x) => x.id === r.tableId);

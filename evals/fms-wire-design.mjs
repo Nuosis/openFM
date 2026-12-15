@@ -10,14 +10,14 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FmpDatabase, bufferSource, buildTree, readSchemaFromTree } from '../vendor/fmp12-reader/src/index.ts';
+import { FmpDatabase, Node, bufferSource, buildTree, readSchemaFromTree, segmentOf } from '../vendor/fmp12-reader/src/index.ts';
 import { buildCatalog } from '../src/native/catalog.ts';
 import { Presentation } from '../src/native/layouts.ts';
 import { planDesignEdits } from '../src/native/design-write.ts';
 import '../src/native/design-calc.ts';
 import '../src/native/design-script.ts';
 import '../src/native/design-layout.ts';
-import { compileAtomicCatalogUploadForWire, encodeHbamKey, mergeOpsIntoNode } from '../src/fms-wire/hbam.ts';
+import { compileSafeWirePlan, encodeHbamKey, mergeOpsIntoNode } from '../src/fms-wire/hbam.ts';
 import { encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP } from '../src/fms-wire/transactions.ts';
 
 const REPO = resolve(new URL('..', import.meta.url).pathname);
@@ -75,31 +75,83 @@ function check(name, ok, detail = '') {
   const planned = planDesignEdits(root, snap, ops, 'Admin');
   check('wire-plan-design-edits', planned.ok === true && planned.results.length === ops.length, planned.ok ? `edits=${planned.edits.length} touchedTables=${planned.touchedTableIds.join(',')}` : planned.message);
 
-  // B3 check: ONE single atomic root-anchored (KNull) RCUploadWithLock stream covers the ENTIRE batch
-  // AND MUST NOT emit 0x80 (S_PutHierarchy) on any pre-existing ancestor node!
-  const atomic = compileAtomicCatalogUploadForWire(planned.edits, root);
-  const pkt = encodeUploadRequest({
-    header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
-    targetKey: atomic.targetKey,
-    actionMode: 3,
-    uploadOps: atomic.uploadOps,
-  });
-  check('b3-single-atomic-root-upload', atomic.targetKey.length === 0 && pkt[0] === FM_TX_OP.RCUploadWithLock && atomic.uploadOps.length > 0, `uploadOps=${atomic.uploadOps.length}B packet=${pkt.length}B`);
+  // Safety check 1: actionMode=2 MUST be rejected before touching any socket (crashes fmserverd without HBTempPosition)
+  let mode2Rejected = false;
+  try {
+    encodeUploadRequest({
+      header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
+      targetKey: Buffer.from([1, 3]),
+      actionMode: 2,
+      uploadOps: Buffer.alloc(0),
+    });
+  } catch (err) {
+    mode2Rejected = err?.code === 'capability-unsupported';
+  }
+  check('safety-action-mode-2-blocked', mode2Rejected, 'actionMode=2 rejected with capability-unsupported');
 
-  // Verify root catalog [3] (at offset 0: 0x20 0x03) is NOT followed by 0x80 (S_PutHierarchy)!
-  // (0x20 0x03 0x80 at depth 1 would wipe the entire catalog root [3] on live FMS!)
-  check('no-beginh-on-existing-catalog-root', atomic.uploadOps[0] === 0x20 && atomic.uploadOps[1] === 0x03 && atomic.uploadOps[2] !== 0x80, `prefix=${atomic.uploadOps.subarray(0, 6).toString('hex')}`);
+  // Safety check 2: compileSafeWirePlan NEVER emits newSubtrees targeting any pre-existing path in `root`
+  // (preventing HBAMSlot::S_PutHierarchy -> HPosInfo::InsertHierarchyAt -> DeleteBelowCurrent!)
+  const preTableIds = new Set(db.schema.tables.map((t) => t.id));
+  const preToIds = new Set(db.schema.tableOccurrences.map((o) => o.id));
+  const preRelIds = new Set(db.schema.relationships.map((r) => r.id));
 
-  mergeOpsIntoNode(root, [], [atomic.uploadOps]);
+  const plan = compileSafeWirePlan(planned.edits, root);
+  check('safe-wire-plan-compiled', plan.newSubtrees.length > 0 && plan.leafPuts.length > 0, `newSubtrees=${plan.newSubtrees.length} leafPuts=${plan.leafPuts.length}`);
+
+  let anyExistingSubtreeTouched = false;
+  for (const sub of plan.newSubtrees) {
+    let cur = root;
+    for (const seg of sub.prefix) cur = cur?.children.get(segmentOf(seg));
+    if (cur !== undefined) anyExistingSubtreeTouched = true;
+    const pkt = encodeUploadRequest({
+      header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
+      targetKey: sub.targetKey,
+      actionMode: 3,
+      uploadOps: sub.uploadOps,
+    });
+    assert.ok(pkt.length > 20 && pkt[0] === FM_TX_OP.RCUploadWithLock);
+    mergeOpsIntoNode(root, sub.prefix.map((b) => segmentOf(b)), [sub.uploadOps]);
+  }
+  check('no-existing-container-pushed', !anyExistingSubtreeTouched, `verified all ${plan.newSubtrees.length} newSubtrees are strictly brand-new nodes`);
+
+  for (const leaf of plan.leafPuts) {
+    const pkt = encodeUploadRequest({
+      header: { op: FM_TX_OP.RCUploadWithLock, txId: 2n, sessionId: 1, fileId: 1 },
+      targetKey: leaf.targetKey,
+      actionMode: 1,
+      leafValue: leaf.value,
+    });
+    assert.ok(pkt.length > 20 && pkt[0] === FM_TX_OP.RCUploadWithLock);
+    // Apply surgical leaf put directly into in-memory Node tree
+    let cur = root;
+    for (let i = 0; i < leaf.fullPath.length - 1; i++) {
+      const seg = segmentOf(leaf.fullPath[i]);
+      let next = cur.children.get(seg);
+      if (!next) { next = new Node(); cur.children.set(seg, next); }
+      cur = next;
+    }
+    const lastRaw = leaf.fullPath[leaf.fullPath.length - 1];
+    if (leaf.value.length === 0) {
+      cur.data.push(lastRaw);
+    } else {
+      const kSeg = segmentOf(lastRaw);
+      if (typeof kSeg === 'number') cur.kv.set(kSeg, leaf.value);
+    }
+  }
+
   for (const tid of planned.touchedTableIds) {
     const upd = encodeUpdateTableRequest({
-      header: { op: FM_TX_OP.RCUpdateTable, txId: 2n, sessionId: 1, fileId: 1 },
+      header: { op: FM_TX_OP.RCUpdateTable, txId: 3n, sessionId: 1, fileId: 1 },
       tableKey: encodeHbamKey([tid]),
     });
     assert.ok(upd.length > 20 && upd[0] === FM_TX_OP.RCUpdateTable);
   }
 
   const after = readSchemaFromTree(root, db.header);
+  const preservedTables = [...preTableIds].every((id) => after.tables.some((t) => t.id === id));
+  const preservedTos = [...preToIds].every((id) => after.tableOccurrences.some((o) => o.id === id));
+  const preservedRels = [...preRelIds].every((id) => after.relationships.some((r) => r.id === id));
+  check('all-preexisting-catalog-preserved', preservedTables && preservedTos && preservedRels, `tables=${preTableIds.size}->${after.tables.length} tos=${preToIds.size}->${after.tableOccurrences.length} rels=${preRelIds.size}->${after.relationships.length}`);
   const t1 = after.tables.find((t) => t.name === 'WireEvalParent');
   const t2 = after.tables.find((t) => t.name === 'WireEvalChild');
   const f3 = t2?.fields.find((f) => f.name === 'ChildLabel');

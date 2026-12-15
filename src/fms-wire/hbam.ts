@@ -303,78 +303,139 @@ function pathExistsInTree(root: Node, pathSegs: readonly Buffer[]): boolean {
   return cur !== undefined;
 }
 
+export interface SafeWirePlan {
+  /**
+   * Brand-new object subtrees whose root prefix `targetKey` does NOT exist in `existingRoot`.
+   * Safe for `RCUploadWithLock(actionMode=2)` (temp S_SlotUnpack + CopyFrom + ForwardSchemaChanges)
+   * because `targetKey` has no pre-existing children to wipe.
+   */
+  newSubtrees: Array<{ prefix: Buffer[]; targetKey: Buffer; uploadOps: Buffer }>;
+  /**
+   * Surgical leaf puts under paths that ALREADY exist in `existingRoot`.
+   * MUST use `RCUploadWithLock(actionMode=1)` (`HBPosition::Put` -> `HPosInfo::InsertAt` + `ForwardSchemaChanges`)
+   * because `S_SlotUnpack` calls `S_PutHierarchy` -> `InsertHierarchyAt` -> `DeleteBelowCurrent()` on EVERY
+   * `push` opcode (`0x20..0x38`), which would wipe existing sibling entries if pushed onto an existing container.
+   */
+  leafPuts: Array<{ fullPath: Buffer[]; targetKey: Buffer; value: Buffer }>;
+}
+
 /**
- * Compile an entire `CatalogEdit[]` batch into ONE single root-anchored (`targetKey = KNull`)
- * HBAM slot-pack upload stream so FileMaker Server executes every catalog mutation inside one
- * atomic `RCUploadWithLock` (`HSubTxn::Begin .. HSubTxn::Commit`).
- *
- * CRITICAL PROTOCOL RULE: `0x80` (`BeginH` -> `HBAMSlot::S_PutHierarchy` -> `InsertHierarchyAt`)
- * REPLACES an existing hierarchy node with an empty node! Therefore `0x80` MUST ONLY be emitted
- * for brand-new paths that do NOT already exist in `existingRoot`. Existing ancestor containers
- * (`[3]`, `[3, 16]`, `[3, 16, 5]`, `[3, 17, 5]`, `[3, 251, 5]`, etc.) receive only `push` without `0x80`.
- *
- * Fails closed if any `delete` edit is present (cannot be atomically combined with `S_SlotUnpack`).
+ * Compile `CatalogEdit[]` into a 100% non-destructive wire upload plan grounded in `DBEngine.framework`:
+ *  - Never emits `S_SlotUnpack` `push` (`0x20..0x38`) against any pre-existing hierarchy node in `existingRoot`
+ *    (which would invoke `HPosInfo::InsertHierarchyAt` -> `DeleteBelowCurrent()` and wipe siblings!).
+ *  - Brand-new subtrees (shallowest prefix absent from `existingRoot`) upload atomically via `actionMode=2`.
+ *  - Leaf writes under existing containers upload surgically via `actionMode=1` (`HBPosition::Put` -> `InsertAt`).
+ *  - Fails closed if any `delete` edit is mixed in, or if any leaf value exceeds the `s16` inline limit (32767 bytes).
  */
-export function compileAtomicCatalogUploadForWire(
+export function compileSafeWirePlan(
   edits: readonly CatalogEdit[],
   existingRoot: Node,
-): {
-  targetKey: Buffer;
-  uploadOps: Buffer;
-} {
-  const puts: CatalogEdit[] = [];
+): SafeWirePlan {
+  const newSubtreeGroups = new Map<string, { prefix: Buffer[]; puts: CatalogEdit[] }>();
+  const leafPuts: SafeWirePlan['leafPuts'] = [];
+
   for (const edit of edits) {
     if (edit.op === 'delete') {
       throw new FmsWireError(
         'capability-unsupported',
-        'Atomic remote design batch cannot mix HBAM deletes with S_SlotUnpack puts',
+        'Remote design batch does not support mixing HBAM deletes with puts',
       );
     }
-    puts.push(edit);
-  }
-  puts.sort((a, b) => {
-    const c = cmpRawKey(a.path, b.path);
-    if (c !== 0) return c;
-    return Buffer.compare(catalogEntryKeySegment(a.key), catalogEntryKeySegment(b.key));
-  });
 
-  const parts: Buffer[] = [];
-  const stack: Buffer[] = [];
-  const createdNodes = new Set<string>();
-
-  for (const edit of puts) {
-    const relPath = edit.path;
-    let common = 0;
-    while (common < stack.length && common < relPath.length && stack[common].equals(relPath[common])) {
-      common++;
-    }
-    while (stack.length > common) {
-      parts.push(Buffer.of(0x40)); // Pop
-      stack.pop();
-    }
-    for (let i = common; i < relPath.length; i++) {
-      parts.push(encodePush(relPath[i]));
-      stack.push(relPath[i]);
-      const nodeKey = stack.map((b) => b.toString('hex')).join('/');
-      if (edit.beginNode !== false && !createdNodes.has(nodeKey) && !pathExistsInTree(existingRoot, stack)) {
-        parts.push(Buffer.of(0x80)); // BeginH (S_PutHierarchy) ONLY for genuinely new nodes
-        createdNodes.add(nodeKey);
+    // Find the shallowest prefix of `edit.path` that does NOT exist in `existingRoot`.
+    let newPrefixLen = -1;
+    for (let len = 1; len <= edit.path.length; len++) {
+      if (!pathExistsInTree(existingRoot, edit.path.slice(0, len))) {
+        newPrefixLen = len;
+        break;
       }
     }
-    parts.push(encodePutChunk(edit));
-  }
-  while (stack.length > 0) {
-    parts.push(Buffer.of(0x40));
-    stack.pop();
+
+    if (newPrefixLen !== -1) {
+      const prefix = edit.path.slice(0, newPrefixLen);
+      const groupKey = prefix.map((b) => b.toString('hex')).join('/');
+      let g = newSubtreeGroups.get(groupKey);
+      if (!g) {
+        g = { prefix, puts: [] };
+        newSubtreeGroups.set(groupKey, g);
+      }
+      g.puts.push(edit);
+    } else {
+      // Every segment of `edit.path` already exists in `existingRoot`: MUST use surgical `actionMode=1` Put!
+      if (edit.key.kind === 'data') {
+        // In HBAM (`HBAMSlot::S_SlotUnpack` 0x13e8f00), a `data` chunk stores its bytes as the final key segment
+        // with an empty 0-byte value (`NullBlobProxy`).
+        const dataBytes = edit.data ?? Buffer.alloc(0);
+        if (dataBytes.length === 0 || dataBytes.length > 255) {
+          throw new FmsWireError('protocol-malformed', `Invalid HBAM data-chunk key length: ${dataBytes.length}`);
+        }
+        const fullPath = [...edit.path, dataBytes];
+        leafPuts.push({
+          fullPath,
+          targetKey: encodeHbamKey(fullPath),
+          value: Buffer.alloc(0),
+        });
+      } else {
+        const keySeg = catalogEntryKeySegment(edit.key);
+        if (keySeg.length === 0) {
+          throw new FmsWireError('capability-unsupported', 'Cannot perform surgical leaf put on empty key inside existing node');
+        }
+        const value = edit.data ?? Buffer.alloc(0);
+        if (value.length > 0x7fff) {
+          throw new FmsWireError('resource-limit', `Surgical leaf value (${value.length} bytes) exceeds inline wire limit (32767)`);
+        }
+        const fullPath = [...edit.path, keySeg];
+        leafPuts.push({
+          fullPath,
+          targetKey: encodeHbamKey(fullPath),
+          value,
+        });
+      }
+    }
   }
 
-  const uploadOps = Buffer.concat(parts);
-  const check = decodePayload(uploadOps);
-  if (check.error) {
-    throw new FmsWireError('protocol-malformed', `Generated invalid atomic HBAM upload stream: ${check.error.message}`);
+  const newSubtrees: SafeWirePlan['newSubtrees'] = [];
+  for (const { prefix, puts } of newSubtreeGroups.values()) {
+    puts.sort((a, b) => {
+      const c = cmpRawKey(a.path, b.path);
+      if (c !== 0) return c;
+      return Buffer.compare(catalogEntryKeySegment(a.key), catalogEntryKeySegment(b.key));
+    });
+
+    const parts: Buffer[] = [];
+    const stack: Buffer[] = [];
+    for (const edit of puts) {
+      const relPath = edit.path.slice(prefix.length);
+      let common = 0;
+      while (common < stack.length && common < relPath.length && stack[common].equals(relPath[common])) {
+        common++;
+      }
+      while (stack.length > common) {
+        parts.push(Buffer.of(0x40));
+        stack.pop();
+      }
+      for (let i = common; i < relPath.length; i++) {
+        parts.push(encodePush(relPath[i]));
+        stack.push(relPath[i]);
+      }
+      parts.push(encodePutChunk(edit));
+    }
+    while (stack.length > 0) {
+      parts.push(Buffer.of(0x40));
+      stack.pop();
+    }
+
+    const uploadOps = Buffer.concat(parts);
+    const check = decodePayload(uploadOps);
+    if (check.error) {
+      throw new FmsWireError('protocol-malformed', `Generated invalid HBAM subtree upload stream: ${check.error.message}`);
+    }
+    newSubtrees.push({
+      prefix,
+      targetKey: encodeHbamKey(prefix),
+      uploadOps,
+    });
   }
-  return {
-    targetKey: Buffer.alloc(0), // KNull (root anchor)
-    uploadOps,
-  };
+
+  return { newSubtrees, leafPuts };
 }

@@ -280,9 +280,9 @@ export class FmsWireClient {
     return this.uploadWithLock({ targetKey, actionMode: 0 });
   }
 
-  /** Upload an HBAM slot-pack subtree at `targetKey` (`merge` = mode 3, `replace` = mode 2 temp+copy). */
-  async uploadSubtree(targetKey: Uint8Array, uploadOps: Uint8Array, mode: 'merge' | 'replace' = 'merge'): Promise<FmsUploadResult> {
-    return this.uploadWithLock({ targetKey, actionMode: mode === 'replace' ? 2 : 3, uploadOps });
+  /** Upload an HBAM slot-pack subtree at a brand-new `targetKey` (`actionMode = 3`: PutAnchor + S_SlotUnpack). */
+  async uploadSubtree(targetKey: Uint8Array, uploadOps: Uint8Array): Promise<FmsUploadResult> {
+    return this.uploadWithLock({ targetKey, actionMode: 3, uploadOps });
   }
 
   /** Trigger RCUpdateTable (0x49) on FMS after base-table schema changes. */
