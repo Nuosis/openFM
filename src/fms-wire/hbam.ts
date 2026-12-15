@@ -342,7 +342,10 @@ export function compileSafeWirePlan(
   edits: readonly CatalogEdit[],
   existingRoot: Node,
 ): SafeWirePlan {
-  const leafPutsByTarget = new Map<string, { fullPath: Buffer[]; targetKey: Buffer; value: Buffer }>();
+  const leafPutsByTarget = new Map<
+    string,
+    { fullPath: Buffer[]; targetKey: Buffer; value: Buffer; keyKind: CatalogEdit['key']['kind'] }
+  >();
   const deletesByTarget = new Map<string, { fullPath: Buffer[]; targetKey: Buffer; subtree?: boolean }>();
 
   for (const edit of edits) {
@@ -370,6 +373,16 @@ export function compileSafeWirePlan(
       const fullPath = [...edit.path, keySeg];
       const targetKey = encodeHbamKey(fullPath);
       const targetHex = targetKey.toString('hex');
+      const existingPut = leafPutsByTarget.get(targetHex);
+      if (
+        existingPut &&
+        ((existingPut.keyKind === 'kv' && edit.key.kind === 'segment') ||
+          (existingPut.keyKind === 'segment' && edit.key.kind === 'kv'))
+      ) {
+        // On FMS wire, HBPosition::Put at [path, key] atomically replaces both kv and segment encodings;
+        // a local cleanup delete of the opposite inline representation must not cancel the wire put.
+        continue;
+      }
       leafPutsByTarget.delete(targetHex);
       if (pathExistsInTree(existingRoot, edit.path)) {
         deletesByTarget.set(targetHex, { fullPath, targetKey });
@@ -407,12 +420,12 @@ export function compileSafeWirePlan(
     const targetHex = targetKey.toString('hex');
     // A subsequent put to the exact same HBAM key supersedes any earlier delete for that key.
     deletesByTarget.delete(targetHex);
-    leafPutsByTarget.set(targetHex, { fullPath, targetKey, value });
+    leafPutsByTarget.set(targetHex, { fullPath, targetKey, value, keyKind: edit.key.kind });
   }
 
   return {
     newSubtrees: [],
-    leafPuts: [...leafPutsByTarget.values()],
+    leafPuts: [...leafPutsByTarget.values()].map(({ fullPath, targetKey, value }) => ({ fullPath, targetKey, value })),
     deletes: [...deletesByTarget.values()],
   };
 }

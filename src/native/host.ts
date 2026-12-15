@@ -50,6 +50,8 @@ import {
 import './design-calc.ts';
 import './design-script.ts';
 import './design-layout.ts';
+import './design-schema-ext.ts';
+import './design-valuelist.ts';
 import {
   isLockPlatformSupported,
   lockPlatformUnsupportedReason,

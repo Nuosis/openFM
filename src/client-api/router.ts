@@ -680,6 +680,14 @@ export class ClientRouter {
         if (id === 'tables' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'add_table', ...rest } as DesignOperation];
+        } else if (id === 'tables' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'rename_table', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'tables' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_table', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'fields' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'add_field', ...rest } as DesignOperation];
@@ -687,9 +695,21 @@ export class ClientRouter {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'update_field_options', ...rest } as DesignOperation];
           successCode = 200;
+        } else if (id === 'fields' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_field', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'occurrences' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'add_table_occurrence', ...rest } as DesignOperation];
+        } else if (id === 'occurrences' && segs.length === 4 && method === 'PATCH') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'update_table_occurrence', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'occurrences' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_table_occurrence', ...rest } as DesignOperation];
+          successCode = 200;
         } else if (id === 'relationships' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'add_relationship', ...rest } as DesignOperation];
@@ -697,9 +717,20 @@ export class ClientRouter {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'update_relationship', ...rest } as DesignOperation];
           successCode = 200;
+        } else if (id === 'relationships' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_relationship', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'value-lists' && segs.length === 4 && method === 'POST') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'upsert_value_list', ...rest } as DesignOperation];
         } else if (id === 'value-lists' && segs.length === 4 && method === 'PATCH') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
           operations = [{ op: 'update_value_list', ...rest } as DesignOperation];
+          successCode = 200;
+        } else if (id === 'value-lists' && segs.length === 4 && method === 'DELETE') {
+          const { transactionId: _t, expectedGeneration: _g, ...rest } = body;
+          operations = [{ op: 'delete_value_list', ...rest } as DesignOperation];
           successCode = 200;
         } else if (id === 'calculations' && segs.length === 4 && method === 'POST') {
           const { transactionId: _t, expectedGeneration: _g, ...rest } = body;

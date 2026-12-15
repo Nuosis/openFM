@@ -82,11 +82,18 @@ export async function executeRemoteDesignWrite(
     throw new ClientError(409, 'stale-generation', `Expected generation ${opts.expectedGeneration}, current is ${previousGeneration}`);
   }
 
-  // 3. Force-refresh live remote records for any existing base table targeted by add_field / update_field_options
-  // so populated-table, required, unique, and index checks match local planner semantics against current FMS state.
+  // 3. Force-refresh live remote records for any existing base table targeted by field/calc mutations
+  // so populated-table, required, unique, stored-calc, and index checks match local planner semantics against current FMS state.
   const tablesNeedingRecords = new Set<number>();
   for (const op of operations) {
-    if ((op.op === 'add_field' || op.op === 'update_field_options') && typeof op.tableId === 'number') {
+    if (
+      (op.op === 'add_field' ||
+        op.op === 'update_field_options' ||
+        op.op === 'create_field' ||
+        op.op === 'update_field' ||
+        op.op === 'set_field_calculation') &&
+      typeof op.tableId === 'number'
+    ) {
       tablesNeedingRecords.add(op.tableId);
     }
   }
@@ -156,22 +163,76 @@ export async function executeRemoteDesignWrite(
   }
 
   // 6. Live readback verification: re-materialize FmsWireSnapshot from FMS and verify BOTH
-  //    (a) every pre-existing table/TO/relationship is still intact (zero destructive overwrites)
-  //    (b) every newly committed object exists with exact expected identity.
+  //    (a) every non-deleted pre-existing table/TO/relationship is still intact (zero destructive overwrites)
+  //    (b) every explicitly deleted object/cascade is absent and every created/updated object exists.
   const fresh = await fmsWire.refreshBindingSnapshot(binding);
   const freshCatalog = fresh.catalog();
+
+  const deletedTableIds = new Set<number>();
+  const deletedOccurrenceIds = new Set<number>();
+  const deletedRelationshipIds = new Set<number>();
+  const deletedFieldKeys = new Set<string>();
+  const deletedValueListIds = new Set<number>();
+  for (const r of planned.results) {
+    const rec = r as Record<string, unknown>;
+    if (r.op === 'delete_table' && typeof r.tableId === 'number') {
+      deletedTableIds.add(r.tableId);
+      if (Array.isArray(rec.deletedOccurrenceIds)) {
+        for (const oid of rec.deletedOccurrenceIds) if (typeof oid === 'number') deletedOccurrenceIds.add(oid);
+      }
+      if (Array.isArray(rec.deletedRelationshipIds)) {
+        for (const rid of rec.deletedRelationshipIds) if (typeof rid === 'number') deletedRelationshipIds.add(rid);
+      }
+    } else if (r.op === 'delete_table_occurrence' && typeof r.occurrenceId === 'number') {
+      deletedOccurrenceIds.add(r.occurrenceId);
+      if (Array.isArray(rec.deletedRelationshipIds)) {
+        for (const rid of rec.deletedRelationshipIds) if (typeof rid === 'number') deletedRelationshipIds.add(rid);
+      }
+    } else if (r.op === 'delete_relationship' && typeof r.relationshipId === 'number') {
+      deletedRelationshipIds.add(r.relationshipId);
+    } else if (r.op === 'delete_field' && typeof r.tableId === 'number' && typeof r.fieldId === 'number') {
+      deletedFieldKeys.add(`${r.tableId}:${r.fieldId}`);
+    } else if (r.op === 'delete_value_list' && typeof r.valueListId === 'number') {
+      deletedValueListIds.add(r.valueListId);
+    }
+  }
+  // Account for cascading TO / relationship removals from deleted tables/TOs
+  for (const occ of preExistingCatalog.occurrences) {
+    if (deletedTableIds.has(occ.tableId)) deletedOccurrenceIds.add(occ.id);
+  }
+  for (const rel of preExistingCatalog.relationships) {
+    if (deletedOccurrenceIds.has(rel.leftOccurrenceId) || deletedOccurrenceIds.has(rel.rightOccurrenceId)) {
+      deletedRelationshipIds.add(rel.id);
+    }
+  }
+
   for (const tid of preExistingTableIds) {
-    if (!freshCatalog.tables.some((t) => t.id === tid)) {
+    const present = freshCatalog.tables.some((t) => t.id === tid);
+    if (deletedTableIds.has(tid)) {
+      if (present) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted table ${tid} still present`);
+      }
+    } else if (!present) {
       throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing table ${tid}`);
     }
   }
   for (const oid of preExistingOccurrenceIds) {
-    if (!freshCatalog.occurrences.some((o) => o.id === oid)) {
+    const present = freshCatalog.occurrences.some((o) => o.id === oid);
+    if (deletedOccurrenceIds.has(oid)) {
+      if (present) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted table occurrence ${oid} still present`);
+      }
+    } else if (!present) {
       throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing table occurrence ${oid}`);
     }
   }
   for (const rid of preExistingRelationshipIds) {
-    if (!freshCatalog.relationships.some((r) => r.id === rid)) {
+    const present = freshCatalog.relationships.some((r) => r.id === rid);
+    if (deletedRelationshipIds.has(rid)) {
+      if (present) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted relationship ${rid} still present`);
+      }
+    } else if (!present) {
       throw new ClientError(502, 'remote-verify-failed', `FMS readback detected missing pre-existing relationship ${rid}`);
     }
   }
@@ -190,36 +251,77 @@ export async function executeRemoteDesignWrite(
   const deletedLayoutObjs = new Set<string>();
   const lastRelUpdateIdx = new Map<string, number>();
   const lastVlUpdateIdx = new Map<number, number>();
+  const lastTableRenameIdx = new Map<number, number>();
+  const lastOccRenameIdx = new Map<number, number>();
+  const lastFieldUpdateIdx = new Map<string, number>();
   planned.results.forEach((r, idx) => {
     if (r.op === 'delete_layout_object') deletedLayoutObjs.add(`${r.layoutId}:${r.objectId}`);
     if (r.op === 'update_relationship') lastRelUpdateIdx.set(`${r.relationshipId}:${r.predicateIndex ?? 1}`, idx);
-    if (r.op === 'update_value_list' && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
+    if ((r.op === 'update_value_list' || r.op === 'upsert_value_list') && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
+    if (r.op === 'rename_table' && r.tableId !== undefined) lastTableRenameIdx.set(r.tableId, idx);
+    if (r.op === 'update_table_occurrence' && r.occurrenceId !== undefined) lastOccRenameIdx.set(r.occurrenceId, idx);
+    if ((r.op === 'create_field' || r.op === 'update_field') && r.tableId !== undefined && r.fieldId !== undefined) {
+      lastFieldUpdateIdx.set(`${r.tableId}:${r.fieldId}`, idx);
+    }
   });
   for (let idx = 0; idx < planned.results.length; idx++) {
     const r = planned.results[idx];
     if (r.op === 'add_table') {
+      if (deletedTableIds.has(r.tableId!)) continue;
       const t = freshCatalog.tables.find((x) => x.id === r.tableId);
-      if (!t || t.name !== r.name) {
+      const renamed = lastTableRenameIdx.has(r.tableId!);
+      if (!t || (!renamed && t.name !== r.name)) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: table ${r.tableId} (${r.name}) not found after commit`);
       }
-    } else if (r.op === 'add_field') {
+    } else if (r.op === 'rename_table') {
+      if (deletedTableIds.has(r.tableId!) || lastTableRenameIdx.get(r.tableId!) !== idx) continue;
+      const t = freshCatalog.tables.find((x) => x.id === r.tableId);
+      if (!t || t.name !== r.name) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: renamed table ${r.tableId} (${r.name}) not observed`);
+      }
+    } else if (r.op === 'add_field' || r.op === 'create_field') {
+      if (deletedTableIds.has(r.tableId!) || deletedFieldKeys.has(`${r.tableId}:${r.fieldId}`)) continue;
+      const updatedLater = lastFieldUpdateIdx.get(`${r.tableId}:${r.fieldId}`) !== undefined && lastFieldUpdateIdx.get(`${r.tableId}:${r.fieldId}`)! > idx;
       const t = freshCatalog.tables.find((x) => x.id === r.tableId);
       const f = t?.fields.find((x) => x.id === r.fieldId);
-      if (!f || f.name !== r.name) {
+      if (!f || (!updatedLater && f.name !== r.name)) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: field ${r.fieldId} (${r.name}) not found on table ${r.tableId}`);
       }
+    } else if (r.op === 'update_field') {
+      if (deletedTableIds.has(r.tableId!) || deletedFieldKeys.has(`${r.tableId}:${r.fieldId}`)) continue;
+      if (lastFieldUpdateIdx.get(`${r.tableId}:${r.fieldId}`) !== idx) continue;
+      const t = freshCatalog.tables.find((x) => x.id === r.tableId);
+      const f = t?.fields.find((x) => x.id === r.fieldId);
+      if (!f || (r.name !== undefined && f.name !== r.name)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: updated field ${r.fieldId} not observed on table ${r.tableId}`);
+      }
+    } else if (r.op === 'delete_field') {
+      if (deletedTableIds.has(r.tableId!)) continue;
+      const t = freshCatalog.tables.find((x) => x.id === r.tableId);
+      if (t?.fields.some((x) => x.id === r.fieldId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted field ${r.fieldId} still present on table ${r.tableId}`);
+      }
     } else if (r.op === 'add_table_occurrence') {
+      if (deletedOccurrenceIds.has(r.occurrenceId!)) continue;
       const occ = freshCatalog.occurrences.find((x) => x.id === r.occurrenceId);
-      if (!occ || occ.name !== r.name || occ.tableId !== r.tableId) {
+      const renamed = lastOccRenameIdx.has(r.occurrenceId!);
+      if (!occ || (!renamed && occ.name !== r.name) || occ.tableId !== r.tableId) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: table occurrence ${r.occurrenceId} (${r.name}) not found`);
       }
+    } else if (r.op === 'update_table_occurrence') {
+      if (deletedOccurrenceIds.has(r.occurrenceId!) || lastOccRenameIdx.get(r.occurrenceId!) !== idx) continue;
+      const occ = freshCatalog.occurrences.find((x) => x.id === r.occurrenceId);
+      if (!occ || (r.name !== undefined && occ.name !== r.name)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: updated table occurrence ${r.occurrenceId} not observed`);
+      }
     } else if (r.op === 'add_relationship') {
+      if (deletedRelationshipIds.has(r.relationshipId!)) continue;
       const rel = freshCatalog.relationships.find((x) => x.id === r.relationshipId);
       if (!rel) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: relationship ${r.relationshipId} not found`);
       }
     } else if (r.op === 'update_relationship') {
-      if (lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
+      if (deletedRelationshipIds.has(r.relationshipId!) || lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
       const rel = freshSchema.relationships.find((x) => x.id === r.relationshipId);
       const hasPred = rel?.predicates.some(
         (p) => p.leftFieldId === r.leftFieldId && p.rightFieldId === r.rightFieldId && p.operator === r.operator,
@@ -228,10 +330,20 @@ export async function executeRemoteDesignWrite(
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: relationship ${r.relationshipId} predicate update not observed`);
       }
     } else if (r.op === 'update_value_list') {
-      if (lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
+      if (deletedValueListIds.has(r.valueListId!) || lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
       const vl = freshSchema.valueLists.find((x) => x.id === r.valueListId);
       if (!vl || !vl.values || JSON.stringify(vl.values) !== JSON.stringify(r.values)) {
         throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: value list ${r.valueListId} update not observed`);
+      }
+    } else if (r.op === 'upsert_value_list') {
+      if (deletedValueListIds.has(r.valueListId!) || lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
+      const vl = freshSchema.valueLists.find((x) => x.id === r.valueListId);
+      if (!vl || (r.name !== undefined && vl.name !== r.name)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: value list ${r.valueListId} upsert not observed`);
+      }
+    } else if (r.op === 'delete_value_list') {
+      if (freshSchema.valueLists.some((x) => x.id === r.valueListId)) {
+        throw new ClientError(502, 'remote-verify-failed', `FMS readback failed: deleted value list ${r.valueListId} still present`);
       }
     } else if (r.op === 'update_layout_object') {
       if (deletedLayoutObjs.has(`${r.layoutId}:${r.objectId}`)) continue;

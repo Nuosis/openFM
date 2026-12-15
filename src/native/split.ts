@@ -330,6 +330,22 @@ export class FileWork {
   setPrev(id: number, prev: number): void { this.buf.writeUInt32BE(prev, id * BLOCK_SIZE + 4); this.dirty.add(id); }
   setNext(id: number, next: number): void { if (id === 1) throw new NativeWriteError('root next is the block count'); this.buf.writeUInt32BE(next, id * BLOCK_SIZE + 8); this.dirty.add(id); }
   level(id: number): number { return readHeader(this.buf, id).level; }
+  /** Truncates the final block (after it has been unlinked or relocated into a freed slot), preserving the tail. */
+  truncateLast(): number {
+    if (this.blocks <= 2) throw new NativeWriteError('cannot truncate file below 2 blocks');
+    const removed = this.blocks;
+    const tail = Buffer.from(this.tail);
+    const nextBlocks = removed - 1;
+    const nb = Buffer.alloc((nextBlocks + 1) * BLOCK_SIZE + tail.length);
+    this.buf.copy(nb, 0, 0, (nextBlocks + 1) * BLOCK_SIZE);
+    tail.copy(nb, (nextBlocks + 1) * BLOCK_SIZE);
+    this.buf = nb;
+    this.blocks = nextBlocks;
+    this.buf.writeUInt32BE(nextBlocks, BLOCK_SIZE + 8);
+    this.dirty.delete(removed);
+    this.dirty.add(1);
+    return removed;
+  }
 }
 
 /** Path of index pages from the root to the page holding `leaf`'s pointer: [[pageId, sepIndex], ...]. */

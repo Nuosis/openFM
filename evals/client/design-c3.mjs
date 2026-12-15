@@ -199,16 +199,16 @@ async function run() {
       { statusFieldId, statusUpperFieldId, statusBannerFieldId },
     );
 
-    // 4. Unsupported calculation formulas and stored calculations are refused cleanly (501) with zero file mutation
+    // 4. Unsupported calculations (unsupported function, stored calc on populated table, non-Latin-1 string, calc rename) return 501 with zero mutation
     const shaBeforeBadCalc = sha256(srv.filePaths.PortalSec);
-    const badSql = await mcpCall(tokAdmin2, 5, 'tools/call', {
+    const badFn = await mcpCall(tokAdmin2, 5, 'tools/call', {
       name: 'set_field_calculation',
       arguments: {
         tableId: 130,
-        name: 'BadSql',
-        resultType: 'text',
+        name: 'BadFn',
+        resultType: 'number',
         contextOccurrenceId: 130,
-        formula: 'ExecuteSQL("SELECT 1"; ""; "")',
+        formula: 'Average(Status)',
       },
     });
     const badStored = await mcpCall(tokAdmin2, 6, 'tools/call', {
@@ -222,44 +222,45 @@ async function run() {
         stored: true,
       },
     });
-    const badDiv = await mcpCall(tokAdmin2, 61, 'tools/call', {
+    const badCharset = await mcpCall(tokAdmin2, 61, 'tools/call', {
       name: 'set_field_calculation',
       arguments: {
         tableId: 130,
-        name: 'BadDiv',
-        resultType: 'number',
+        name: 'BadCharset',
+        resultType: 'text',
         contextOccurrenceId: 130,
-        formula: '8 / 2',
+        formula: '"日本語"',
       },
     });
-    const badTypeChange = await mcpCall(tokAdmin2, 62, 'tools/call', {
+    const badRename = await mcpCall(tokAdmin2, 62, 'tools/call', {
       name: 'set_field_calculation',
       arguments: {
         tableId: 130,
         fieldId: statusUpperFieldId,
-        resultType: 'number',
+        name: 'RenamedCalc',
+        resultType: 'text',
         contextOccurrenceId: 130,
-        formula: '1',
+        formula: 'Upper(Status)',
       },
     });
     const shaAfterBadCalc = sha256(srv.filePaths.PortalSec);
     report.check(
       S,
-      'Unsupported calculations (ExecuteSQL, stored calc, division, resultType change) return 501 with zero mutation',
-      badSql.json?.result?.isError === true &&
-        badSql.json?.result?.structuredContent?.error?.status === 501 &&
+      'Unsupported calculations (unsupported function, stored calc on populated table, non-Latin-1 string, calc rename) return 501 with zero mutation',
+      badFn.json?.result?.isError === true &&
+        badFn.json?.result?.structuredContent?.error?.status === 501 &&
         badStored.json?.result?.isError === true &&
         badStored.json?.result?.structuredContent?.error?.status === 501 &&
-        badDiv.json?.result?.isError === true &&
-        badDiv.json?.result?.structuredContent?.error?.status === 501 &&
-        badTypeChange.json?.result?.isError === true &&
-        badTypeChange.json?.result?.structuredContent?.error?.status === 501 &&
+        badCharset.json?.result?.isError === true &&
+        badCharset.json?.result?.structuredContent?.error?.status === 501 &&
+        badRename.json?.result?.isError === true &&
+        badRename.json?.result?.structuredContent?.error?.status === 501 &&
         shaBeforeBadCalc === shaAfterBadCalc,
       {
-        sqlErr: badSql.json?.result?.structuredContent?.error,
+        fnErr: badFn.json?.result?.structuredContent?.error,
         storedErr: badStored.json?.result?.structuredContent?.error,
-        divErr: badDiv.json?.result?.structuredContent?.error,
-        typeChangeErr: badTypeChange.json?.result?.structuredContent?.error,
+        charsetErr: badCharset.json?.result?.structuredContent?.error,
+        renameErr: badRename.json?.result?.structuredContent?.error,
         unchanged: shaBeforeBadCalc === shaAfterBadCalc,
       },
     );

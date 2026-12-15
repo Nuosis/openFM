@@ -120,9 +120,9 @@ export interface UpdateValueListOperation {
   readonly values: readonly string[];
 }
 
-// Extension hook type for C3 operations registered by design-calc/design-script/design-layout
+// Extension hook type for C3+ operations registered by design-calc/design-script/design-layout/design-schema-ext/design-valuelist/etc.
 export interface DesignExtensionOperation {
-  readonly op: 'set_field_calculation' | 'upsert_script' | 'upsert_layout_object' | 'update_layout_object' | 'delete_layout_object';
+  readonly op: string;
   readonly handle?: string;
   readonly [k: string]: unknown;
 }
@@ -369,6 +369,7 @@ function addFieldChunks(
   isEmptyTable: boolean,
   accountName: string,
   timestampBytes: Buffer,
+  ordinal = fieldId,
 ): void {
   const T = encPathInt(tableId);
   const F = encPathInt(fieldId);
@@ -385,7 +386,7 @@ function addFieldChunks(
     {
       op: 'put',
       path: [T, Buffer.of(3), Buffer.of(1), Buffer.of(3)],
-      key: { kind: 'kvlong', key: u32be(fieldId) },
+      key: { kind: 'kvlong', key: u32be(ordinal) },
       data: SF,
     },
     {
@@ -764,7 +765,7 @@ export function planDesignEdits(
         }
 
         const tableId = ++maxTableId;
-        tableCount += 1;
+        tableCount = tables.size + 1;
         ctx.registerHandle(op.handle, tableId);
 
         const T = encPathInt(tableId);
@@ -889,7 +890,7 @@ export function planDesignEdits(
         }
 
         const fieldId = ++table.maxFieldId;
-        table.fieldCount += 1;
+        table.fieldCount = table.fields.size + 1;
         table.fieldCatalogModCount += 1;
         ctx.registerHandle(op.handle, fieldId);
 
@@ -910,7 +911,7 @@ export function planDesignEdits(
           { op: 'put', path: [T, Buffer.of(3), Buffer.of(1)], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(table.fieldCatalogModCount) },
           { op: 'put', path: [T, Buffer.of(3), Buffer.of(1)], key: { kind: 'kv', key: 31875, wide: true }, data: timestampBytes },
         );
-        addFieldChunks(edits, tableId, fieldId, name, 'normal', op.type, k2, requestedIndex, table.rowCount === 0, accountName, timestampBytes);
+        addFieldChunks(edits, tableId, fieldId, name, 'normal', op.type, k2, requestedIndex, table.rowCount === 0, accountName, timestampBytes, table.fieldCount);
 
         table.fields.set(fieldId, { id: fieldId, name, kind: 'normal', type: op.type, k2, index: requestedIndex });
         results.push({
@@ -1032,7 +1033,7 @@ export function planDesignEdits(
         }
 
         const toId = ++maxToId;
-        toCount += 1;
+        toCount = occurrences.size + 1;
         ctx.registerHandle(op.handle, toId);
 
         const toSeg = encodeToSeg(toId);
@@ -1135,7 +1136,7 @@ export function planDesignEdits(
         }
 
         const relId = ++maxRelId;
-        relCount += 1;
+        relCount = relationships.size + 1;
         ctx.registerHandle(op.handle, relId);
 
         const R = encPathInt(relId);
@@ -1411,44 +1412,79 @@ export function planDesignTransaction(
       return false;
     };
     const deletedLayoutObjs = new Set<string>();
+    const deletedTableIds = new Set<number>();
+    const deletedOccurrenceIds = new Set<number>();
+    const deletedRelationshipIds = new Set<number>();
+    const deletedFieldKeys = new Set<string>();
+    const deletedValueListIds = new Set<number>();
+    const renamedTables = new Set<number>();
+    const renamedOccurrences = new Set<number>();
+    const updatedFields = new Set<string>();
     const lastRelUpdateIdx = new Map<string, number>();
     const lastVlUpdateIdx = new Map<number, number>();
     planned.results.forEach((r, idx) => {
+      const rec = r as Record<string, unknown>;
       if (r.op === 'delete_layout_object') deletedLayoutObjs.add(`${r.layoutId}:${r.objectId}`);
+      if (r.op === 'delete_table' && r.tableId !== undefined) {
+        deletedTableIds.add(r.tableId);
+        if (Array.isArray(rec.deletedOccurrenceIds)) {
+          for (const oid of rec.deletedOccurrenceIds) if (typeof oid === 'number') deletedOccurrenceIds.add(oid);
+        }
+        if (Array.isArray(rec.deletedRelationshipIds)) {
+          for (const rid of rec.deletedRelationshipIds) if (typeof rid === 'number') deletedRelationshipIds.add(rid);
+        }
+      }
+      if (r.op === 'delete_table_occurrence' && r.occurrenceId !== undefined) {
+        deletedOccurrenceIds.add(r.occurrenceId);
+        if (Array.isArray(rec.deletedRelationshipIds)) {
+          for (const rid of rec.deletedRelationshipIds) if (typeof rid === 'number') deletedRelationshipIds.add(rid);
+        }
+      }
+      if (r.op === 'delete_relationship' && r.relationshipId !== undefined) deletedRelationshipIds.add(r.relationshipId);
+      if (r.op === 'delete_field' && r.tableId !== undefined && r.fieldId !== undefined) deletedFieldKeys.add(`${r.tableId}:${r.fieldId}`);
+      if (r.op === 'delete_value_list' && r.valueListId !== undefined) deletedValueListIds.add(r.valueListId);
+      if (r.op === 'rename_table' && r.tableId !== undefined) renamedTables.add(r.tableId);
+      if (r.op === 'update_table_occurrence' && r.occurrenceId !== undefined) renamedOccurrences.add(r.occurrenceId);
+      if (r.op === 'update_field' && r.tableId !== undefined && r.fieldId !== undefined) updatedFields.add(`${r.tableId}:${r.fieldId}`);
       if (r.op === 'update_relationship') lastRelUpdateIdx.set(`${r.relationshipId}:${r.predicateIndex ?? 1}`, idx);
-      if (r.op === 'update_value_list' && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
+      if ((r.op === 'update_value_list' || r.op === 'upsert_value_list') && r.valueListId !== undefined) lastVlUpdateIdx.set(r.valueListId, idx);
     });
     for (let idx = 0; idx < planned.results.length; idx++) {
       const r = planned.results[idx];
       if (r.op === 'add_table') {
+        if (deletedTableIds.has(r.tableId!)) continue;
         const t = verifyDb.schema.tables.find((x) => x.id === r.tableId);
-        if (!t || t.name !== r.name) {
+        if (!t || (!renamedTables.has(r.tableId!) && t.name !== r.name)) {
           throw new NativeWriteError(`candidate verification failed: table ${r.tableId} missing or mismatched`);
         }
         for (const f of r.fields ?? []) {
+          if (deletedFieldKeys.has(`${r.tableId}:${f.id}`)) continue;
           const vf = t.fields.find((x) => x.id === f.id);
-          if (!vf || vf.name !== f.name) {
+          if (!vf || (!updatedFields.has(`${r.tableId}:${f.id}`) && vf.name !== f.name)) {
             throw new NativeWriteError(`candidate verification failed: initial field ${f.id} missing on table ${r.tableId}`);
           }
         }
       } else if (r.op === 'add_field') {
+        if (deletedTableIds.has(r.tableId!) || deletedFieldKeys.has(`${r.tableId}:${r.fieldId}`)) continue;
         const t = verifyDb.schema.tables.find((x) => x.id === r.tableId);
         const f = t?.fields.find((x) => x.id === r.fieldId);
-        if (!f || f.name !== r.name) {
+        if (!f || (!updatedFields.has(`${r.tableId}:${r.fieldId}`) && f.name !== r.name)) {
           throw new NativeWriteError(`candidate verification failed: field ${r.fieldId} missing on table ${r.tableId}`);
         }
       } else if (r.op === 'add_table_occurrence') {
+        if (deletedOccurrenceIds.has(r.occurrenceId!)) continue;
         const occ = verifyDb.schema.tableOccurrences.find((x) => x.id === r.occurrenceId);
-        if (!occ || occ.name !== r.name || occ.baseTableId !== r.tableId) {
+        if (!occ || (!renamedOccurrences.has(r.occurrenceId!) && occ.name !== r.name) || occ.baseTableId !== r.tableId) {
           throw new NativeWriteError(`candidate verification failed: table occurrence ${r.occurrenceId} missing or mismatched`);
         }
       } else if (r.op === 'add_relationship') {
+        if (deletedRelationshipIds.has(r.relationshipId!)) continue;
         const rel = verifyDb.schema.relationships.find((x) => x.id === r.relationshipId);
         if (!rel || rel.predicates.length === 0) {
           throw new NativeWriteError(`candidate verification failed: relationship ${r.relationshipId} missing or empty`);
         }
       } else if (r.op === 'update_relationship') {
-        if (lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
+        if (deletedRelationshipIds.has(r.relationshipId!) || lastRelUpdateIdx.get(`${r.relationshipId}:${r.predicateIndex ?? 1}`) !== idx) continue;
         const rel = verifyDb.schema.relationships.find((x) => x.id === r.relationshipId);
         const matched = rel?.predicates.some(
           (p) => p.leftFieldId === r.leftFieldId && p.rightFieldId === r.rightFieldId && p.operator === r.operator,
@@ -1457,7 +1493,7 @@ export function planDesignTransaction(
           throw new NativeWriteError(`candidate verification failed: relationship ${r.relationshipId} predicate mismatch`);
         }
       } else if (r.op === 'update_value_list') {
-        if (lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
+        if (deletedValueListIds.has(r.valueListId!) || lastVlUpdateIdx.get(r.valueListId!) !== idx) continue;
         const vl = verifyDb.schema.valueLists.find((x) => x.id === r.valueListId);
         if (!vl || !vl.values || JSON.stringify(vl.values) !== JSON.stringify(r.values)) {
           throw new NativeWriteError(`candidate verification failed: value list ${r.valueListId} mismatch`);

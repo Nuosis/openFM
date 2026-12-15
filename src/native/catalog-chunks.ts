@@ -6,6 +6,7 @@
 
 import { decodePayload, pathInt, pathValue } from '../../vendor/fmp12-reader/src/chunks.ts';
 import {
+  BLOCK_SIZE,
   NativeWriteError,
   PAYLOAD_SIZE,
   assertPlainFmp12,
@@ -455,6 +456,46 @@ export function encodeLeafEntries(entries: readonly RawLeafEntry[], closeToDepth
   return Buffer.concat(parts);
 }
 
+function commonPrefixDepth(a: readonly Uint8Array[], b: readonly Uint8Array[]): number {
+  let n = 0;
+  while (n < a.length && n < b.length && a[n].length === b[n].length) {
+    let eq = true;
+    for (let i = 0; i < a[n].length; i++) {
+      if (a[n][i] !== b[n][i]) {
+        eq = false;
+        break;
+      }
+    }
+    if (!eq) break;
+    n++;
+  }
+  return n;
+}
+
+function getBeginHAt(e: RawLeafEntry, depth: number): boolean {
+  return depth === e.path.length - 1 ? e.hasBeginH : Boolean(e.pushBeginH[depth]);
+}
+
+function setBeginHAt(e: RawLeafEntry, depth: number, value: boolean): void {
+  if (depth === e.path.length - 1) {
+    e.hasBeginH = value;
+  } else if (depth < e.pushBeginH.length) {
+    e.pushBeginH[depth] = value;
+  }
+}
+
+/** Transfers any BeginH flags carried by `removed` at shared ancestor depths onto `next` if `prev` did not open them. */
+function transferRemovedBeginH(removed: RawLeafEntry, prev: RawLeafEntry | undefined, next: RawLeafEntry | undefined): void {
+  if (!next) return;
+  const shared = commonPrefixDepth(removed.path, next.path);
+  const prevShared = prev ? commonPrefixDepth(prev.path, next.path) : 0;
+  for (let d = prevShared; d < shared; d++) {
+    if (getBeginHAt(removed, d)) {
+      setBeginHAt(next, d, true);
+    }
+  }
+}
+
 function samePath(a: readonly Uint8Array[], b: readonly Uint8Array[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -507,6 +548,120 @@ function sameSeparator(a: Separator, b: Separator): boolean {
   if (a.final.kind === 'kvlong' && b.final.kind === 'kvlong') return a.final.key.equals(b.final.key);
   if (a.final.kind === 'kv' && b.final.kind === 'kv') return a.final.key === b.final.key && a.final.wide === b.final.wide;
   return false;
+}
+
+/** Unlinks an emptied leaf (and any emptied ancestor index pages) and compacts by relocating the tail block. */
+function unlinkAndCompactEmptyLeaf(
+  w: FileWork,
+  leaf: number,
+  newBlocks: number[],
+): Array<{ from: number; to: number }> {
+  const hdr = readHeader(w.buf, leaf);
+  if (leaf === 1 || hdr.level !== 0 || (hdr.prev === 0 && hdr.next === 0)) {
+    throw new NativeWriteError(`refusing catalog delete that would empty sole leaf block ${leaf}`);
+  }
+  const freed: number[] = [leaf];
+  // 1. Unlink leaf from level-0 sibling chain and adjust prev leaf closeToDepth against new next
+  if (hdr.prev) w.setNext(hdr.prev, hdr.next);
+  if (hdr.next) w.setPrev(hdr.next, hdr.prev);
+  if (hdr.prev) {
+    const prevP = payload(w.buf, hdr.prev);
+    const prevEntries = decodeLeafEntries(prevP, usedLength(prevP));
+    if (prevEntries.length > 0) {
+      let closeToDepth = 0;
+      if (hdr.next) {
+        const nextP = payload(w.buf, hdr.next);
+        const nextEntries = decodeLeafEntries(nextP, usedLength(nextP));
+        if (nextEntries.length > 0) {
+          const lastPath = prevEntries[prevEntries.length - 1].path;
+          const nextFirstPath = nextEntries[0].path;
+          while (
+            closeToDepth < lastPath.length &&
+            closeToDepth < nextFirstPath.length &&
+            lastPath[closeToDepth].equals(nextFirstPath[closeToDepth])
+          ) {
+            closeToDepth++;
+          }
+          if (closeToDepth === lastPath.length && closeToDepth === nextFirstPath.length && nextEntries[0].hasBeginH) {
+            closeToDepth = Math.max(0, closeToDepth - 1);
+          }
+        }
+      }
+      const reenc = encodeLeafEntries(prevEntries, closeToDepth);
+      if (reenc.length <= PAYLOAD_SIZE - 2) {
+        w.setPayload(hdr.prev, reenc);
+      }
+    }
+  }
+
+  // 2. Remove separator from parent index page, cascading upward if an intermediate index page empties
+  const parents = findParents(w, leaf);
+  for (let depth = parents.length - 1; depth >= 0; depth--) {
+    const { page, index } = parents[depth];
+    const seps = decodeIndexPage(payload(w.buf, page));
+    seps.splice(index, 1);
+    if (seps.length > 0) {
+      if (page === 1 && index === 0) {
+        seps[0] = { path: [], final: { kind: 'node', tag: 1 }, child: seps[0].child };
+      }
+      const enc = encodeIndexPage(seps);
+      w.setPayload(page, enc);
+      if (index === 0 && depth > 0) {
+        // Propagate new leftmost key upward
+        let propSep = seps[0];
+        for (let up = depth - 1; up >= 0; up--) {
+          const u = parents[up];
+          if (u.page === 1 && u.index === 0) break;
+          const uSeps = decodeIndexPage(payload(w.buf, u.page));
+          uSeps[u.index] = { path: propSep.path, final: propSep.final, child: uSeps[u.index].child };
+          w.setPayload(u.page, encodeIndexPage(uSeps));
+          if (u.index > 0) break;
+          propSep = uSeps[0];
+        }
+      }
+      break;
+    }
+    // Index page became empty
+    if (page === 1) {
+      throw new NativeWriteError(`refusing catalog delete that would empty root index block 1`);
+    }
+    const pHdr = readHeader(w.buf, page);
+    if (pHdr.prev) w.setNext(pHdr.prev, pHdr.next);
+    if (pHdr.next) w.setPrev(pHdr.next, pHdr.prev);
+    freed.push(page);
+  }
+
+  // 3. Compact every freed block by relocating w.blocks into its slot (keeping zero free pages)
+  const moves: Array<{ from: number; to: number }> = [];
+  const pending = new Set(freed);
+  while (pending.size > 0) {
+    // If the current tail block is itself freed, truncate it directly first
+    if (pending.has(w.blocks)) {
+      const removed = w.truncateLast();
+      pending.delete(removed);
+      const nbIdx = newBlocks.indexOf(removed);
+      if (nbIdx >= 0) newBlocks.splice(nbIdx, 1);
+      continue;
+    }
+    const dead = Math.max(...pending);
+    pending.delete(dead);
+    const last = w.blocks;
+    const lastHdr = readHeader(w.buf, last);
+    const lastParents = findParents(w, last);
+    const lp = lastParents[lastParents.length - 1];
+    w.buf.copy(w.buf, dead * BLOCK_SIZE, last * BLOCK_SIZE, (last + 1) * BLOCK_SIZE);
+    if (lastHdr.prev) w.setNext(lastHdr.prev, dead);
+    if (lastHdr.next) w.setPrev(lastHdr.next, dead);
+    const lpSeps = decodeIndexPage(payload(w.buf, lp.page));
+    lpSeps[lp.index] = { ...lpSeps[lp.index], child: dead };
+    w.setPayload(lp.page, encodeIndexPage(lpSeps));
+    w.dirty.add(dead);
+    const nbIdx = newBlocks.indexOf(last);
+    if (nbIdx >= 0) newBlocks[nbIdx] = dead;
+    w.truncateLast();
+    moves.push({ from: last, to: dead });
+  }
+  return moves;
 }
 
 /** Updates a parent separator when a leaf's first key changes, propagating upward if index === 0. */
@@ -690,21 +845,43 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
         }
         block = chosen;
       }
-      const startPrev = readHeader(w.buf, block).prev;
+      const startPrevInit = readHeader(w.buf, block).prev;
+      let startPrev = startPrevInit;
       let curLeaf: number | undefined = startPrev || block;
       while (curLeaf) {
         const p = payload(w.buf, curLeaf);
         const entries = decodeLeafEntries(p, usedLength(p));
         const prevFirstKey = entries.length > 0 ? entrySortKey(entries[0]) : undefined;
         const prevFirstBeginH = entries.length > 0 ? entries[0].hasBeginH : false;
-        const filtered = entries.filter(
-          (e) => !(e.path.length >= prefix.length && prefix.every((s, idx) => s.equals(e.path[idx]))),
-        );
+        const filtered: RawLeafEntry[] = [];
+        const removedBeforeNext: RawLeafEntry[] = [];
+        for (const e of entries) {
+          const inSubtree = e.path.length >= prefix.length && prefix.every((s, idx) => s.equals(e.path[idx]));
+          if (inSubtree) {
+            removedBeforeNext.push(e);
+          } else {
+            if (removedBeforeNext.length > 0) {
+              const prevSurviving = filtered.length > 0 ? filtered[filtered.length - 1] : undefined;
+              for (const rem of removedBeforeNext) {
+                transferRemovedBeginH(rem, prevSurviving, e);
+              }
+              removedBeforeNext.length = 0;
+            }
+            filtered.push(e);
+          }
+        }
         const removedCount = entries.length - filtered.length;
         const hdr = readHeader(w.buf, curLeaf);
         if (removedCount > 0) {
           if (filtered.length === 0) {
-            throw new NativeWriteError(`refusing subtree delete that would empty leaf block ${curLeaf}`);
+            let nextLeaf = hdr.next || undefined;
+            const moves = unlinkAndCompactEmptyLeaf(w, curLeaf, newBlocks);
+            for (const m of moves) {
+              if (nextLeaf === m.from) nextLeaf = m.to;
+              if (startPrev === m.from) startPrev = m.to;
+            }
+            curLeaf = nextLeaf;
+            continue;
           }
           let closeToDepth = 0;
           if (hdr.next && filtered.length > 0) {
@@ -769,14 +946,13 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
     if (edit.op === 'delete') {
       if (existingIdx < 0) continue; // already absent
       if (entries.length <= 1) {
-        throw new NativeWriteError(`refusing catalog delete that would empty leaf block ${leaf}`);
+        unlinkAndCompactEmptyLeaf(w, leaf, newBlocks);
+        continue;
       }
-      const removedHadBeginH = entries[existingIdx].hasBeginH;
+      const removed = entries[existingIdx];
       entries.splice(existingIdx, 1);
-      // If we deleted the first entry of a node and another entry of the same node remains immediately after, transfer BeginH
-      if (removedHadBeginH && existingIdx < entries.length && samePath(entries[existingIdx].path, edit.path)) {
-        entries[existingIdx].hasBeginH = true;
-      }
+      // Transfer BeginH for the node itself and any shared ancestor depths if this was the first entry under them.
+      transferRemovedBeginH(removed, existingIdx > 0 ? entries[existingIdx - 1] : undefined, entries[existingIdx]);
     } else {
       const newRaw: RawLeafEntry['entry'] =
         edit.key.kind === 'kv'
@@ -833,33 +1009,44 @@ export function mutateCatalog(source: Buffer, edits: readonly CatalogEdit[]): Ca
         }
         // Determine BeginH: true when starting a new node (not continuing an existing path — including when
         // the immediately preceding entry is a descendant of edit.path, meaning edit.path is ALREADY open!).
-        const prevAlreadyOpenedPath =
-          insertAt > 0 &&
-          entries[insertAt - 1].path.length >= edit.path.length &&
-          edit.path.every((s, idx) => s.equals(entries[insertAt - 1].path[idx]));
-        const sameAsNext = insertAt < entries.length && samePath(entries[insertAt].path, edit.path);
+        const prevEntry = insertAt > 0 ? entries[insertAt - 1] : undefined;
+        const nextEntry = insertAt < entries.length ? entries[insertAt] : undefined;
+        const prevShared = prevEntry ? commonPrefixDepth(prevEntry.path, edit.path) : 0;
+        const nextShared = nextEntry ? commonPrefixDepth(nextEntry.path, edit.path) : 0;
+        const prevAlreadyOpenedPath = prevShared === edit.path.length;
+        const sameAsNext = nextEntry !== undefined && samePath(nextEntry.path, edit.path);
         let hasBeginH = inheritedBeginH;
         let pushBeginH = inheritedPushBeginH.slice();
         if (prevAlreadyOpenedPath) {
           hasBeginH = false;
-          pushBeginH = entries[insertAt - 1].pushBeginH.slice(0, edit.path.length);
+          pushBeginH = prevEntry!.pushBeginH.slice(0, edit.path.length);
         } else if (sameAsNext) {
           // Inserting before the current first entry of an existing node on this leaf -> steal its BeginH
-          hasBeginH = entries[insertAt].hasBeginH || inheritedBeginH;
-          pushBeginH = entries[insertAt].pushBeginH.slice();
-          entries[insertAt].hasBeginH = false;
+          hasBeginH = nextEntry!.hasBeginH || inheritedBeginH;
+          pushBeginH = nextEntry!.pushBeginH.slice();
+          nextEntry!.hasBeginH = false;
+          for (let d = prevShared; d < edit.path.length - 1; d++) {
+            nextEntry!.pushBeginH[d] = false;
+          }
         } else {
           const wantBegin = edit.beginNode !== false;
           hasBeginH = inheritedBeginH || (wantBegin && !pathExistsAnywhere(w, edit.path));
           // Mark intermediate ancestors that are newly created on this leaf with BeginH too
           for (let depth = 0; depth < edit.path.length - 1; depth++) {
             const prefix = edit.path.slice(0, depth + 1);
-            const prevHasPrefix =
-              insertAt > 0 &&
-              entries[insertAt - 1].path.length > depth &&
-              samePath(entries[insertAt - 1].path.slice(0, depth + 1), prefix);
-            if (!prevHasPrefix && wantBegin && !pathExistsAnywhere(w, prefix)) {
+            if (depth >= prevShared && wantBegin && !pathExistsAnywhere(w, prefix)) {
               pushBeginH[depth] = true;
+            }
+          }
+          // If inserting before an existing entry that shares ancestor prefix(es) (e.g. a child node under edit.path),
+          // steal BeginH at every shared depth not already opened by prevEntry so BeginH stays on the first entry!
+          if (nextEntry && nextShared > prevShared) {
+            for (let d = prevShared; d < nextShared; d++) {
+              if (getBeginHAt(nextEntry, d)) {
+                if (d === edit.path.length - 1) hasBeginH = true;
+                else pushBeginH[d] = true;
+                setBeginHAt(nextEntry, d, false);
+              }
             }
           }
         }
