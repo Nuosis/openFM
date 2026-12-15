@@ -661,7 +661,6 @@ ui.signinForm.addEventListener('submit', async (e) => {
     if (createdConnId) {
       void api.deleteFmsConnection(createdConnId).catch(() => undefined);
     }
-    ui.signinCred.value = '';
     ui.signinStatus.hidden = true;
     if (err instanceof ApiError && err.code === 'tls-untrusted') {
       const matched = findMatchingPreset(serverAddress);

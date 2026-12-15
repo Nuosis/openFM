@@ -38,6 +38,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .signin h1 { margin: 0; font-size: 17px; }
 .signin label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 .signin input { width: 100%; padding: 6px 9px; font-size: 13px; }
+.signin input:-webkit-autofill,
+.signin input:-webkit-autofill:hover,
+.signin input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px var(--panel) inset;
+  -webkit-text-fill-color: var(--text);
+  caret-color: var(--text);
+}
 .signin .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
 .error { color: var(--err); margin: 0; font-size: 12px; }
 
