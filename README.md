@@ -107,6 +107,59 @@ openfm --url https://127.0.0.1:7443 --ca runtime/tls/ca.pem -d MyApp -a Admin sc
 
 ---
 
+## Connecting an MCP Client (Alpha)
+
+openFM exposes a **Streamable HTTP MCP endpoint** at `POST /mcp` (JSON-RPC 2.0, protocol `2025-06-18` / `2025-03-26`, JSON responses only — no SSE stream, no query parameters, and browser `Origin` headers are rejected).
+
+### 1. Mint a Bearer agent token
+
+Authenticate against a native FileMaker account inside one hosted `.fmp12` file using `POST /api/client/v1/agent-token`:
+
+```bash
+curl -X POST https://openfm.claritycustomsoftware.com/api/client/v1/agent-token \
+  -H "Content-Type: application/json" \
+  -d '{"database":"MyApp","account":"Admin","password":"<password>"}'
+```
+
+The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to the single database and native FileMaker principal.
+
+### 2. Configure your MCP client
+
+Point any Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `/mcp` with the `Authorization` header:
+
+```json
+{
+  "mcpServers": {
+    "openfm": {
+      "url": "https://openfm.claritycustomsoftware.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <accessToken>"
+      }
+    }
+  }
+}
+```
+
+For local self-hosted servers, replace the origin with `https://127.0.0.1:7443` (and trust your local CA certificate).
+
+### 3. Tools advertised by privilege level
+
+`tools/list` dynamically exposes only the tools permitted for the signed-in FileMaker account:
+
+- **Read (all authorized accounts):** `get_capabilities`, `list_databases`, `inspect_schema`, `list_layouts`, `describe_layout`, `query_records`, `read_portal`, `read_value_list`
+- **Design inspection (`[Full Access]`):** `inspect_definition`, `inspect_calculation`, `inspect_script`, `list_scripts`, `evaluate_stored_calculation`
+- **Record writes (write-admitted on writable DB):** `create_record`, `update_record`, `delete_record`
+- **Native design writes (`[Full Access]` on writable DB):** `add_table`, `add_field`, `update_field_options`, `add_table_occurrence`, `add_relationship`, `set_field_calculation`, `upsert_script`, `upsert_layout_object`, `apply_design_transaction`
+
+### Alpha notes
+
+- **Token lifetime:** Agent tokens are short-lived and stored in memory only (60-minute default lifetime, 30-minute idle timeout; server restarts invalidate active tokens; no OAuth or refresh flow yet).
+- **One token per database:** Each token is scoped to a single hosted `.fmp12` database and native FileMaker account.
+- **Generation pinning:** Writes performed through the same MCP session advance its generation automatically. If another client (PWA, OData, or another MCP session) writes to the file, the next MCP call returns `410` stale and revokes the token — re-mint a token to reconnect.
+- **CLI shortcut:** For one-off terminal calls without manually managing tokens, the [`openfm` CLI](cli/README.md) mints tokens automatically via `openfm mcp tools` and `openfm mcp call <tool_name> --args '{...}'`.
+
+---
+
 ## Native Design Writes (`apply_design_transaction`)
 
 Accounts admitted with native built-in `[Full Access]` design privileges can author schema, logic, and layout bindings atomically in a single generation using transaction-local `$handle` references:
