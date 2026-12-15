@@ -4,6 +4,14 @@ import { FmsWireError, mapFmErrorCode } from './errors.ts';
 import type { FmsDownloadResult, FmsLoginResult, FmsOpenFileResult, FmsUploadActionMode, FmsUploadResult } from './types.ts';
 
 export const TX_HEADER_BYTES = 20;
+/**
+ * Maximum HBAM targetKey length safe for RCUploadWithLock (0x5b).
+ * Grounded in DBEngine.framework disassembly of `DBLockPathObj::DBLockPathObj(int, HBAbstractKey const&, int)`:
+ * the inline lock path key at offset +0x14 is `HBKey<31>` (32 bytes total including length prefix).
+ * Sending a key > 31 bytes via 0x5b overflows `DBLockPathObj` and crashes `fmserverd`; keys > 31 bytes
+ * (such as collation-weight name index kvlong keys) MUST use `RCUploadToHost` (0x0d, `withLock: false`).
+ */
+export const MAX_LOCKED_UPLOAD_KEY_BYTES = 31;
 const MASK = 0x5a;
 
 export const FM_TX_OP = Object.freeze({
@@ -243,10 +251,16 @@ export function encodeUploadRequest(params: {
   withLock?: boolean;
 }): Buffer {
   const op = params.withLock === false ? FM_TX_OP.RCUploadToHost : FM_TX_OP.RCUploadWithLock;
-  if (params.actionMode === 2) {
+  if (op === FM_TX_OP.RCUploadWithLock && params.targetKey.length > MAX_LOCKED_UPLOAD_KEY_BYTES) {
+    throw new FmsWireError(
+      'protocol-malformed',
+      `RCUploadWithLock (0x5b) targetKey length ${params.targetKey.length} exceeds DBLockPathObj HBKey<31> limit (${MAX_LOCKED_UPLOAD_KEY_BYTES} bytes); use RCUploadToHost (withLock: false)`,
+    );
+  }
+  if (params.actionMode === 2 || params.actionMode === 3) {
     throw new FmsWireError(
       'capability-unsupported',
-      'RCUpload actionMode=2 (temp position copy) is disabled because sending it without a pre-allocated HBTempPosition crashes fmserverd',
+      `RCUpload actionMode=${params.actionMode} is disabled because S_SlotUnpack/PutAnchor uploads without a server-allocated position crash fmserverd; use actionMode=1 (uploadLeaf) and actionMode=0 (deleteKey)`,
     );
   }
   const uploadOps = params.uploadOps ?? Buffer.alloc(0);

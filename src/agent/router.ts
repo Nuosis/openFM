@@ -9,6 +9,7 @@ import { confirmBeforePublish, readAuthorized, readJson, useBinding, type Shared
 import { publishTwoPhase } from '../client-api/read-adapter.ts';
 import type { ReadRequestContext } from '../client-api/read-adapter.ts';
 import { executeDesignWrite } from '../client-api/design-write.ts';
+import { isRemoteBinding } from '../client-api/source.ts';
 import { executeClientWrite } from '../client-api/write.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 import { API_VERSION, json } from '../client-api/serialize.ts';
@@ -89,15 +90,17 @@ export class AgentRouter {
           // Inspection and mutation tools are listed only for a principal that holds those admissions now.
           const lease = useBinding(this.s, binding, ctx, drop);
           try {
-            const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+            const remote = isRemoteBinding(binding);
+            const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
+            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly || remote, designWriteAllowed };
             const canWrite = this.s.ops.writeAdmitted(rc);
             const canDesign = this.s.ops.designAdmitted(rc);
             const tools = [
               ...TOOLS,
               ...(canDesign ? INSPECT_TOOL_DEFS : []),
               ...(canWrite ? MUTATE_TOOL_DEFS : []),
-              ...(canDesign && !isReadOnly ? DESIGN_WRITE_TOOL_DEFS : []),
+              ...(canDesign && designWriteAllowed ? DESIGN_WRITE_TOOL_DEFS : []),
             ];
             // Policy-dependent discovery goes through the same publication guards as tool results: serialize once,
             // UTF-8 byte bound, cancellation, then the generation check, before anything is sent.
@@ -162,8 +165,10 @@ export class AgentRouter {
               return send(200, buf);
             }
             readAuthorized(this.s, binding.principal, ctx);
-            const isReadOnly = this.s.config.readOnly === true || this.s.host.config(binding.database)?.readOnly === true;
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: isReadOnly };
+            const remote = isRemoteBinding(binding);
+            const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
+            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly || remote, designWriteAllowed };
             const outcome = await callTool(this.s.ops, rc, binding, p.name, args as Record<string, unknown>);
             // The whole JSON-RPC response (text content + structuredContent + envelope) is serialized once, measured
             // in UTF-8 bytes and checked before commit; a two-phase view result is committed before these bytes are sent

@@ -169,6 +169,37 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
     annotations: MUTATE,
   },
   {
+    name: 'update_relationship',
+    description: 'Update join fields and/or comparison operator of an existing relationship predicate natively.',
+    inputSchema: obj(
+      {
+        relationshipId: idOrHandle,
+        leftFieldId: idOrHandle,
+        rightFieldId: idOrHandle,
+        operator: { type: 'string', enum: ['=', '≠', '!=', '<', '≤', '<=', '>', '≥', '>=', '×', 'x'] },
+        predicateIndex: { type: 'integer', minimum: 1, maximum: 255 },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['relationshipId'],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'update_value_list',
+    description: 'Replace the entries of an existing custom value list natively (single-line strings, inline storage).',
+    inputSchema: obj(
+      {
+        valueListId: idOrHandle,
+        values: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['valueListId', 'values'],
+    ),
+    annotations: MUTATE,
+  },
+  {
     name: 'set_field_calculation',
     description: 'Create or update an unstored native calculation field on a local base table (text or number result, supported AST subset compiled natively to k4/k5/k6).',
     inputSchema: obj(
@@ -206,7 +237,7 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'upsert_layout_object',
-    description: 'Append a field object (local or related occurrence) or a Perform Script button object to an existing native layout blob 7 while preserving all existing objects, styles, and parts.',
+    description: 'Append a field object (local or related occurrence) or a Perform Script button object to an existing native layout blob 7 (inline or chunked) while preserving all existing objects, styles, and parts.',
     inputSchema: obj(
       {
         layoutId: idOrHandle,
@@ -233,6 +264,47 @@ export const DESIGN_WRITE_TOOL_DEFS: ToolDef[] = [
       ['layoutId', 'kind', 'bounds'],
     ),
     annotations: MUTATE,
+  },
+  {
+    name: 'update_layout_object',
+    description: 'Update an existing layout object natively (bounds, name, label, Perform Script scriptId and/or scriptParameterFormula) while preserving all untouched layout bytes.',
+    inputSchema: obj(
+      {
+        layoutId: idOrHandle,
+        objectId: idOrHandle,
+        name: { type: 'string', maxLength: 64 },
+        bounds: obj(
+          {
+            top: { type: 'number' },
+            left: { type: 'number' },
+            bottom: { type: 'number' },
+            right: { type: 'number' },
+          },
+          ['top', 'left', 'bottom', 'right'],
+        ),
+        label: { type: 'string', maxLength: 200 },
+        scriptId: idOrHandle,
+        scriptParameterFormula: { type: 'string', maxLength: 2000 },
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['layoutId', 'objectId'],
+    ),
+    annotations: MUTATE,
+  },
+  {
+    name: 'delete_layout_object',
+    description: 'Remove a top-level non-container layout object (z-order, protobuf definition, name/field-ref indexes, and companion subtree) from an existing native layout.',
+    inputSchema: obj(
+      {
+        layoutId: idOrHandle,
+        objectId: idOrHandle,
+        expectedGeneration: id,
+        transactionId: { type: 'string', maxLength: 128 },
+      },
+      ['layoutId', 'objectId'],
+    ),
+    annotations: DESTRUCTIVE_MUTATE,
   },
   {
     name: 'apply_design_transaction',

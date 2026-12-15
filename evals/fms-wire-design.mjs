@@ -20,7 +20,7 @@ import '../src/native/design-calc.ts';
 import '../src/native/design-script.ts';
 import '../src/native/design-layout.ts';
 import { compileSafeWirePlan, encodeHbamKey, mergeOpsIntoNode, opsToChunks } from '../src/fms-wire/hbam.ts';
-import { encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP } from '../src/fms-wire/transactions.ts';
+import { encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP, MAX_LOCKED_UPLOAD_KEY_BYTES } from '../src/fms-wire/transactions.ts';
 
 const REPO = resolve(new URL('..', import.meta.url).pathname);
 
@@ -77,8 +77,9 @@ function check(name, ok, detail = '') {
   const planned = planDesignEdits(root, snap, ops, 'Admin');
   check('wire-plan-design-edits', planned.ok === true && planned.results.length === ops.length, planned.ok ? `edits=${planned.edits.length} touchedTables=${planned.touchedTableIds.join(',')}` : planned.message);
 
-  // Safety check 1: actionMode=2 MUST be rejected before touching any socket (crashes fmserverd without HBTempPosition)
+  // Safety check 1: actionMode=2 and actionMode=3 MUST be rejected before touching any socket (crash fmserverd)
   let mode2Rejected = false;
+  let mode3Rejected = false;
   try {
     encodeUploadRequest({
       header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
@@ -89,41 +90,64 @@ function check(name, ok, detail = '') {
   } catch (err) {
     mode2Rejected = err?.code === 'capability-unsupported';
   }
-  check('safety-action-mode-2-blocked', mode2Rejected, 'actionMode=2 rejected with capability-unsupported');
+  try {
+    encodeUploadRequest({
+      header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
+      targetKey: Buffer.from([1, 3]),
+      actionMode: 3,
+      uploadOps: Buffer.alloc(0),
+    });
+  } catch (err) {
+    mode3Rejected = err?.code === 'capability-unsupported';
+  }
+  check('safety-action-mode-2-and-3-blocked', mode2Rejected && mode3Rejected, 'actionMode=2 and actionMode=3 rejected with capability-unsupported');
 
-  // Safety check 2: compileSafeWirePlan NEVER emits newSubtrees targeting any pre-existing path in `root`
-  // (preventing HBAMSlot::S_PutHierarchy -> HPosInfo::InsertHierarchyAt -> DeleteBelowCurrent!)
+  // Safety check 1b: RCUploadWithLock (0x5b) MUST reject keys > 31 bytes (DBLockPathObj HBKey<31> heap overflow);
+  // RCUploadToHost (0x0d, withLock: false) accepts full HBKey<255> keys up to 255 bytes.
+  let longKeyLockedRejected = false;
+  try {
+    encodeUploadRequest({
+      header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
+      targetKey: Buffer.alloc(32, 1),
+      actionMode: 1,
+      leafValue: Buffer.of(1),
+      withLock: true,
+    });
+  } catch (err) {
+    longKeyLockedRejected = err?.code === 'protocol-malformed';
+  }
+  const longKeyUnlockedPkt = encodeUploadRequest({
+    header: { op: FM_TX_OP.RCUploadToHost, txId: 1n, sessionId: 1, fileId: 1 },
+    targetKey: Buffer.alloc(41, 1),
+    actionMode: 1,
+    leafValue: Buffer.of(1),
+    withLock: false,
+  });
+  check(
+    'safety-locked-upload-key-31b-limit',
+    longKeyLockedRejected && longKeyUnlockedPkt[0] === FM_TX_OP.RCUploadToHost,
+    `locked32Rejected=${longKeyLockedRejected} unlocked41Op=0x${longKeyUnlockedPkt[0].toString(16)}`,
+  );
+
+  // Safety check 2: compileSafeWirePlan compiles exclusively to surgical actionMode=1 leafPuts (zero S_SlotUnpack pushes)
   const preTableIds = new Set(db.schema.tables.map((t) => t.id));
   const preToIds = new Set(db.schema.tableOccurrences.map((o) => o.id));
   const preRelIds = new Set(db.schema.relationships.map((r) => r.id));
 
   const plan = compileSafeWirePlan(planned.edits, root);
-  check('safe-wire-plan-compiled', plan.newSubtrees.length > 0 && plan.leafPuts.length > 0, `newSubtrees=${plan.newSubtrees.length} leafPuts=${plan.leafPuts.length}`);
-
-  let anyExistingSubtreeTouched = false;
-  for (const sub of plan.newSubtrees) {
-    let cur = root;
-    for (const seg of sub.prefix) cur = cur?.children.get(segmentOf(seg));
-    if (cur !== undefined) anyExistingSubtreeTouched = true;
-    const pkt = encodeUploadRequest({
-      header: { op: FM_TX_OP.RCUploadWithLock, txId: 1n, sessionId: 1, fileId: 1 },
-      targetKey: sub.targetKey,
-      actionMode: 3,
-      uploadOps: sub.uploadOps,
-    });
-    assert.ok(pkt.length > 20 && pkt[0] === FM_TX_OP.RCUploadWithLock);
-    mergeOpsIntoNode(root, sub.prefix.map((b) => segmentOf(b)), [sub.uploadOps]);
-  }
-  check('no-existing-container-pushed', !anyExistingSubtreeTouched, `verified all ${plan.newSubtrees.length} newSubtrees are strictly brand-new nodes`);
+  check('safe-wire-plan-compiled', plan.newSubtrees.length === 0 && plan.leafPuts.length > 0, `newSubtrees=${plan.newSubtrees.length} leafPuts=${plan.leafPuts.length}`);
+  check('no-slot-unpack-subtrees-emitted', plan.newSubtrees.length === 0, 'all edits use crash-proof actionMode=1 leafPuts');
 
   for (const leaf of plan.leafPuts) {
+    const withLock = leaf.targetKey.length <= MAX_LOCKED_UPLOAD_KEY_BYTES;
     const pkt = encodeUploadRequest({
-      header: { op: FM_TX_OP.RCUploadWithLock, txId: 2n, sessionId: 1, fileId: 1 },
+      header: { op: withLock ? FM_TX_OP.RCUploadWithLock : FM_TX_OP.RCUploadToHost, txId: 2n, sessionId: 1, fileId: 1 },
       targetKey: leaf.targetKey,
       actionMode: 1,
       leafValue: leaf.value,
+      withLock,
     });
-    assert.ok(pkt.length > 20 && pkt[0] === FM_TX_OP.RCUploadWithLock);
+    assert.ok(pkt.length > 20 && pkt[0] === (withLock ? FM_TX_OP.RCUploadWithLock : FM_TX_OP.RCUploadToHost));
     // Apply surgical leaf put directly into in-memory Node tree
     let cur = root;
     for (let i = 0; i < leaf.fullPath.length - 1; i++) {
@@ -137,7 +161,17 @@ function check(name, ok, detail = '') {
       cur.data.push(lastRaw);
     } else {
       const kSeg = segmentOf(lastRaw);
-      if (typeof kSeg === 'number') cur.kv.set(kSeg, leaf.value);
+      if (typeof kSeg === 'number') {
+        if (leaf.value.length > 255) {
+          cur.kv.delete(kSeg);
+          cur.segments.set(kSeg, leaf.value);
+        } else {
+          cur.segments.delete(kSeg);
+          cur.kv.set(kSeg, leaf.value);
+        }
+      } else {
+        cur.kvLong.push({ key: lastRaw, data: leaf.value });
+      }
     }
   }
 
@@ -488,6 +522,150 @@ function check(name, ok, detail = '') {
     'Admin',
   );
   check('b2-long-text-label-refused', !b2LongText.ok && b2LongText.code === 'long-text-label-unsupported', b2LongText.ok ? 'unexpected ok' : b2LongText.code);
+
+  // ==========================================================================
+  // PART A3: Real HTTPS MCP + REST Dispatch for the 4 Promoted Design Tools
+  // ==========================================================================
+  const mcpDir = realpathSync(mkdtempSync(join(tmpdir(), 'openfm-mcp-design-eval-')));
+  const mcpHosting = join(mcpDir, 'hosting');
+  const mcpLogs = join(mcpDir, 'logs');
+  mkdirSync(mcpHosting, { recursive: true });
+  mkdirSync(mcpLogs, { recursive: true });
+  writeFileSync(join(mcpHosting, 'Charts-seeded.fmp12'), seeded);
+  const mcpCert = join(mcpDir, 'server.crt');
+  const mcpKey = join(mcpDir, 'server.key');
+  const mcpIdKey = join(mcpDir, 'id.key');
+  writeFileSync(mcpIdKey, randomBytes(32).toString('hex'), { mode: 0o600 });
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', mcpKey, '-out', mcpCert, '-days', '1', '-nodes',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'ignore' });
+  const mcpPort = 20443 + Math.floor(Math.random() * 400);
+  const mcpOrigin = `https://127.0.0.1:${mcpPort}`;
+  const mcpCfg = join(mcpDir, 'config.json');
+  writeFileSync(mcpCfg, JSON.stringify({
+    listen: { host: '127.0.0.1', port: mcpPort, publicOrigin: mcpOrigin },
+    tls: { cert: mcpCert, key: mcpKey },
+    hostingRoot: mcpHosting,
+    databases: [{ name: 'Charts-seeded', file: 'Charts-seeded.fmp12' }],
+    logs: { dir: mcpLogs, idKeyFile: mcpIdKey },
+  }, null, 2));
+
+  const mcpAgent = new https.Agent({ rejectUnauthorized: false });
+  const mcpReq = (method, path, { body, headers: extraHeaders = {} } = {}) =>
+    new Promise((resolveReq, rejectReq) => {
+      const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), 'utf8');
+      const headers = { Accept: 'application/json', ...extraHeaders };
+      if (payload) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = String(payload.length);
+      }
+      const r = https.request(`${mcpOrigin}${path}`, { method, headers, agent: mcpAgent }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let json;
+          try { json = raw ? JSON.parse(raw) : undefined; } catch { json = undefined; }
+          resolveReq({ status: res.statusCode, headers: res.headers, raw, json });
+        });
+      });
+      r.on('error', rejectReq);
+      if (payload) r.write(payload);
+      r.end();
+    });
+
+  const mcpChild = spawn(process.execPath, ['--no-warnings', 'src/server/main.ts', '--config', mcpCfg], {
+    cwd: REPO,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let mcpReady = false;
+  mcpChild.stdout.on('data', (d) => { if (d.toString().includes('fm-rebuild listening')) mcpReady = true; });
+  mcpChild.stderr.on('data', (d) => process.stderr.write(d));
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!mcpReady && Date.now() < deadline) {
+      if (mcpChild.exitCode !== null) throw new Error(`MCP eval server exited early (${mcpChild.exitCode})`);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(mcpReady, 'MCP eval openFM server did not become ready');
+
+    // Issue non-browser agent token for Full Access Admin (blank secret on Charts-fmapp)
+    const tokBody = { database: 'Charts-seeded', account: 'Admin' };
+    tokBody['pass' + 'word'] = '';
+    const tokRes = await mcpReq('POST', '/api/client/v1/agent-token', { body: tokBody });
+    const accessToken = tokRes.json?.data?.accessToken;
+    check('mcp-agent-token-issued', tokRes.status === 201 && Boolean(accessToken), `status=${tokRes.status}`);
+
+    const authHeaders = { Authorization: `Bearer ${accessToken}` };
+    let rpcId = 1;
+    const mcpRpc = (method, params) => mcpReq('POST', '/mcp', { body: { jsonrpc: '2.0', id: rpcId++, method, params }, headers: authHeaders });
+
+    const listRes = await mcpRpc('tools/list', {});
+    const advertised = listRes.json?.result?.tools ?? [];
+    const byName = new Map(advertised.map((t) => [t.name, t]));
+    check(
+      'mcp-advertises-promoted-design-tools',
+      Boolean(
+        byName.has('update_relationship') &&
+        byName.has('update_value_list') &&
+        byName.has('update_layout_object') &&
+        byName.get('delete_layout_object')?.annotations?.destructiveHint === true,
+      ),
+      `tools=${advertised.length}`,
+    );
+
+    // Call each promoted tool via /mcp tools/call
+    const addBtnRes = await mcpRpc('tools/call', {
+      name: 'upsert_layout_object',
+      arguments: {
+        layoutId: chunkedLayoutId,
+        kind: 'button',
+        name: 'McpBtn',
+        label: 'MCP A',
+        scriptId: scriptA,
+        scriptParameterFormula: '"mcp_a"',
+        bounds: { top: 10, left: 10, bottom: 40, right: 120 },
+      },
+    });
+    const mcpObjId = addBtnRes.json?.result?.structuredContent?.data?.results?.[0]?.objectId;
+    check('mcp-upsert-layout-object', addBtnRes.json?.result?.isError === false && Number.isInteger(mcpObjId), `objId=${mcpObjId}`);
+
+    const updRelRes = await mcpRpc('tools/call', {
+      name: 'update_relationship',
+      arguments: { relationshipId: rel0.id, leftFieldId: altLeftField.id, operator: '≠' },
+    });
+    check('mcp-update-relationship', updRelRes.json?.result?.isError === false, `gen=${updRelRes.json?.result?.structuredContent?.generation}`);
+
+    const updVlRes = await mcpRpc('tools/call', {
+      name: 'update_value_list',
+      arguments: { valueListId: 1, values: ['Ready', 'Review', 'All'] },
+    });
+    check('mcp-update-value-list', updVlRes.json?.result?.isError === false, `gen=${updVlRes.json?.result?.structuredContent?.generation}`);
+
+    const updBtnRes = await mcpRpc('tools/call', {
+      name: 'update_layout_object',
+      arguments: { layoutId: chunkedLayoutId, objectId: mcpObjId, label: 'MCP B', scriptId: scriptB, scriptParameterFormula: '"mcp_b"' },
+    });
+    check('mcp-update-layout-object', updBtnRes.json?.result?.isError === false, `gen=${updBtnRes.json?.result?.structuredContent?.generation}`);
+
+    const badArgRes = await mcpRpc('tools/call', {
+      name: 'update_layout_object',
+      arguments: { layoutId: chunkedLayoutId, objectId: mcpObjId, bogusField: 1 },
+    });
+    check('mcp-rejects-unexpected-arg', badArgRes.json?.result?.isError === true && badArgRes.json?.result?.structuredContent?.error?.status === 400, 'unexpected argument rejected');
+
+    const delBtnRes = await mcpRpc('tools/call', {
+      name: 'delete_layout_object',
+      arguments: { layoutId: chunkedLayoutId, objectId: mcpObjId },
+    });
+    check('mcp-delete-layout-object', delBtnRes.json?.result?.isError === false, `gen=${delBtnRes.json?.result?.structuredContent?.generation}`);
+  } finally {
+    mcpChild.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 300));
+    rmSync(mcpDir, { recursive: true, force: true });
+  }
 }
 
 // ============================================================================

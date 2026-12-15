@@ -14,6 +14,7 @@ import {
   encodeUpdateTableRequest,
   encodeUploadRequest,
   FM_TX_OP,
+  MAX_LOCKED_UPLOAD_KEY_BYTES,
   TxStackWriter,
 } from './transactions.ts';
 import { FmsTlsTransport } from './transport.ts';
@@ -270,19 +271,31 @@ export class FmsWireClient {
     });
   }
 
-  /** Put a single leaf value at `targetKey` via RCUploadWithLock (actionMode=1) with schema notification. */
+  /**
+   * Put a single leaf value at `targetKey` (`actionMode=1`: HBPosition::Put + schema notification).
+   * Uses RCUploadWithLock (0x5b) when `targetKey.length <= 31`, and automatically switches to
+   * RCUploadToHost (0x0d, `withLock: false`) for longer keys (e.g. collation-weight name index kvlong keys)
+   * to avoid overflowing FMS's `DBLockPathObj` inline `HBKey<31>` buffer.
+   */
   async uploadLeaf(targetKey: Uint8Array, value: Uint8Array): Promise<FmsUploadResult> {
-    return this.uploadWithLock({ targetKey, actionMode: 1, leafValue: value });
+    return this.uploadWithLock({
+      targetKey,
+      actionMode: 1,
+      leafValue: value,
+      withLock: targetKey.length <= MAX_LOCKED_UPLOAD_KEY_BYTES,
+    });
   }
 
-  /** Delete `targetKey` via RCUploadWithLock (actionMode=0) with schema notification. */
+  /**
+   * Delete `targetKey` (`actionMode=0`: HBPosition::Delete + schema notification).
+   * Automatically switches to RCUploadToHost (0x0d) when `targetKey.length > 31` (DBLockPathObj HBKey<31> limit).
+   */
   async deleteKey(targetKey: Uint8Array): Promise<FmsUploadResult> {
-    return this.uploadWithLock({ targetKey, actionMode: 0 });
-  }
-
-  /** Upload an HBAM slot-pack subtree at a brand-new `targetKey` (`actionMode = 3`: PutAnchor + S_SlotUnpack). */
-  async uploadSubtree(targetKey: Uint8Array, uploadOps: Uint8Array): Promise<FmsUploadResult> {
-    return this.uploadWithLock({ targetKey, actionMode: 3, uploadOps });
+    return this.uploadWithLock({
+      targetKey,
+      actionMode: 0,
+      withLock: targetKey.length <= MAX_LOCKED_UPLOAD_KEY_BYTES,
+    });
   }
 
   /** Trigger RCUpdateTable (0x49) on FMS after base-table schema changes. */
