@@ -12,9 +12,20 @@ import { lookupCommittedReceipt, transact, type CommitReceipt, type TransactFail
 import { TX_ID_RE } from '../native/recover.ts';
 import type { CatalogField, CatalogTable, Cancellation, NativeRecord } from '../native/types.ts';
 import { canonicalDecimal } from '../native/values.ts';
+import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import type { ExpectedVersion, WriteOperationRequest } from '../native/write-plan.ts';
+import {
+  odataCreateRecord,
+  odataDeleteRecord,
+  odataUpdateRecord,
+  remoteCreateRecord,
+  remoteDeleteRecord,
+  remoteUpdateRecord,
+  type FmsRemoteRuntimeConfig,
+} from '../fms-wire/remote-runtime.ts';
 import { ClientError, denied, invalid, notFound, readOnly, stale, unsupported } from './errors.ts';
 import type { Shared } from './router.ts';
+import { isRemoteBinding } from './source.ts';
 
 export interface ClientWriteContext {
   requestId: string;
@@ -271,6 +282,9 @@ export async function executeClientWrite(
   drop: () => void,
   pathRecordId?: number,
 ): Promise<ClientWriteResult> {
+  if (isRemoteBinding(binding)) {
+    return executeRemoteClientWrite(s, binding, op, body, ctx, cancel, drop, pathRecordId);
+  }
   if (s.config.readOnly === true || s.host.config(binding.database)?.readOnly === true) {
     throw readOnly();
   }
@@ -459,5 +473,339 @@ export async function executeClientWrite(
     transactionId: res.transactionId,
     replayed: res.replayed,
     ...(op === 'delete' ? { deleted: true as const } : { values: post.table && post.record ? readCommittedValues(post.table, post.record, binding.principal) : undefined }),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote FileMaker Server bindings (sourceKind 'fms-wire')
+// ---------------------------------------------------------------------------------------------
+// Records are written through FMS's own Data API (layout-scoped) with an OData v4 (table-occurrence-scoped) fallback,
+// so FileMaker Server applies the account's privileges, validation, auto-enter and triggers itself. openFM still
+// re-checks native write policy and client presentation access from the bound snapshot before any request leaves.
+
+interface RemoteFieldPayloads {
+  /** Data API fieldData keyed by field name (US date/timestamp text; empty string clears). */
+  dataApi: Record<string, string>;
+  /** OData v4 entity keyed by field name (ISO dates/timestamps, JSON numbers, null clears). */
+  odata: Record<string, string | number | null>;
+}
+
+const NATIVE_TS_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2}):(\d{2})(\.\d+)? (AM|PM)$/;
+
+function usDate(iso: string): string {
+  const [y, m, d] = iso.split('-');
+  return `${m}/${d}/${y}`;
+}
+
+/** Native "YYYY-MM-DD h:mm:ss[.f] AM" (from formatNativeTimestamp) -> Data API "MM/DD/YYYY HH:MM:SS[.f]". */
+function usTimestamp(native: string): string {
+  const m = NATIVE_TS_RE.exec(native);
+  if (!m) throw invalid('Invalid timestamp value');
+  let hour = Number(m[4]) % 12;
+  if (m[8] === 'PM') hour += 12;
+  return `${m[2]}/${m[3]}/${m[1]} ${String(hour).padStart(2, '0')}:${m[5]}:${m[6]}${m[7] ?? ''}`;
+}
+
+function isoTimestamp(native: string): string {
+  const m = NATIVE_TS_RE.exec(native);
+  if (!m) throw invalid('Invalid timestamp value');
+  let hour = Number(m[4]) % 12;
+  if (m[8] === 'PM') hour += 12;
+  return `${m[1]}-${m[2]}-${m[3]}T${String(hour).padStart(2, '0')}:${m[5]}:${m[6]}${m[7] ?? ''}Z`;
+}
+
+function mapRemoteFields(rawValues: unknown, table: CatalogTable, mode: 'create' | 'update'): RemoteFieldPayloads {
+  // Same validation and writability rules as local writes; only the wire encoding differs.
+  const byId = mapClientFields(rawValues, table, mode);
+  const dataApi: Record<string, string> = Object.create(null);
+  const odata: Record<string, string | number | null> = Object.create(null);
+  for (const [key, value] of Object.entries(byId)) {
+    const field = table.fields.find((f) => String(f.id) === key)!;
+    if (value === null) {
+      dataApi[field.name] = '';
+      odata[field.name] = null;
+      continue;
+    }
+    switch (field.type) {
+      case 'number': {
+        const n = Number(value);
+        dataApi[field.name] = value;
+        odata[field.name] = Number.isFinite(n) && String(n) === value ? n : value;
+        break;
+      }
+      case 'date':
+        dataApi[field.name] = usDate(value);
+        odata[field.name] = value;
+        break;
+      case 'timestamp':
+        dataApi[field.name] = usTimestamp(value);
+        odata[field.name] = isoTimestamp(value);
+        break;
+      default:
+        dataApi[field.name] = value;
+        odata[field.name] = value;
+    }
+  }
+  return { dataApi, odata };
+}
+
+interface RemoteTarget {
+  layout?: string;
+  odataTable?: string;
+}
+
+/** Layout for the Data API route (explicit name/id, else the first supported layout on the table) and OData entity set. */
+function resolveRemoteTarget(snap: ReadSnapshot, table: CatalogTable, body: Record<string, unknown>): RemoteTarget {
+  const layouts = snap.presentation().catalog().layouts;
+  let layout: (typeof layouts)[number] | undefined;
+  if (body.layout !== undefined) {
+    if (typeof body.layout !== 'string' || body.layout === '') throw invalid('layout must be a non-empty string');
+    layout = layouts.find((l) => l.name === body.layout);
+    if (!layout) throw notFound(`Layout '${body.layout}' not found`);
+  } else if (body.layoutId !== undefined) {
+    const id = parseIntParam(body.layoutId, 'layoutId', 1);
+    layout = layouts.find((l) => l.id === id);
+    if (!layout) throw notFound(`Layout ${id} not found`);
+  } else {
+    layout = layouts.find((l) => l.tableId === table.id && l.capability.status === 'supported');
+  }
+  if (layout && layout.tableId !== table.id) {
+    throw invalid(`Layout '${layout.name}' is not based on table ${table.name}`);
+  }
+  const occurrences = snap.catalog().occurrences.filter((o) => o.tableId === table.id && o.local);
+  const occ =
+    (layout?.occurrenceId !== undefined ? occurrences.find((o) => o.id === layout!.occurrenceId) : undefined) ??
+    occurrences.find((o) => o.name === table.name) ??
+    occurrences[0];
+  return { ...(layout ? { layout: layout.name } : {}), ...(occ ? { odataTable: occ.name } : {}) };
+}
+
+function odataKeyOf(body: Record<string, unknown>): string | number | undefined {
+  const k = body.key;
+  if (typeof k === 'number' && Number.isFinite(k)) return k;
+  if (typeof k === 'string' && k !== '') return k;
+  return undefined;
+}
+
+const isFmrestDenied = (e: unknown) => e instanceof ClientError && e.status === 403 && e.code === 'remote-denied';
+
+function numericOrNull(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d{1,15}$/.test(v) ? Number(v) : NaN;
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+async function executeRemoteClientWrite(
+  s: Shared,
+  binding: Binding,
+  op: WriteOperation,
+  body: Record<string, unknown>,
+  ctx: ClientWriteContext,
+  cancel: Cancellation,
+  drop: () => void,
+  pathRecordId?: number,
+): Promise<ClientWriteResult> {
+  if (s.config.readOnly === true) throw readOnly();
+  if (!s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
+  const tableId = parseIntParam(body.tableId, 'tableId', 1);
+  const recordId = op === 'create' ? undefined : parseIntParam(pathRecordId ?? body.recordId, 'recordId', 1);
+  const expectedModId =
+    op === 'create' || body.expectedModId === undefined ? undefined : parseIntParam(body.expectedModId, 'expectedModId', 0);
+  const { txId } = parseOptionalTxId(body.transactionId);
+
+  ctx.db = binding.dbId;
+  ctx.account = s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
+  const tableLogId = s.logs.id('db', binding.database.toLowerCase(), 'table', tableId).replace(/^db_/, 'tbl_');
+
+  const rtCfg: FmsRemoteRuntimeConfig | undefined = s.fmsWire.getRuntimeConfig(binding);
+  const handle = s.fmsWire.getBindingHandle(binding);
+  const lease = s.fmsWire.acquire(binding);
+  if (!rtCfg || !handle || !lease) {
+    lease?.release();
+    throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired; sign in again');
+  }
+
+  let table: CatalogTable;
+  let fields: RemoteFieldPayloads | undefined;
+  let target: RemoteTarget;
+  try {
+    const snap = lease.snapshot;
+    ctx.generation = snap.generation.seq;
+    if (snap.isRetired || snap.generation.seq !== binding.generation) {
+      drop();
+      throw stale('The remote file changed since you signed in; sign in again');
+    }
+    const auth = authorizeWritePolicy(snap, binding.principal, op, tableId);
+    const pres = presentationAccess(snap, binding.principal);
+    const allowed = auth.effect === 'allow' && pres.ok;
+    s.logs.audit({
+      requestId: ctx.requestId,
+      db: ctx.db,
+      account: ctx.account,
+      stage: 'authorize',
+      decision: allowed ? 'allow' : 'deny',
+      reason: allowed ? `client-remote-${op}` : auth.effect !== 'allow' ? auth.reason : pres.ok ? 'presentation' : pres.reason,
+      operation: op,
+      table: tableLogId,
+      generation: ctx.generation,
+    });
+    if (auth.effect !== 'allow') {
+      throw denied(auth.effect === 'deny' ? 'This account does not have write permission' : `Write policy not supported (${auth.reason})`);
+    }
+    if (!pres.ok) {
+      if (pres.status === 410) {
+        drop();
+        throw stale();
+      }
+      throw denied('This account cannot use the client on this file');
+    }
+    const found = snap.catalog().tables.find((t) => t.id === tableId);
+    if (!found) throw notFound(`Table ${tableId} not found`);
+    table = found;
+    if (op !== 'delete') fields = mapRemoteFields(body.values, table, op === 'create' ? 'create' : 'update');
+    target = resolveRemoteTarget(snap, table, body);
+  } finally {
+    lease.release();
+  }
+  if (!target.layout && !target.odataTable) {
+    throw unsupported('remote-write-target', `No layout or table occurrence for table ${table.name} is available for remote writes`);
+  }
+
+  const auditCommit = (decision: 'allow' | 'deny', reason: string) =>
+    s.logs.audit({ requestId: ctx.requestId, db: ctx.db, account: ctx.account, stage: 'commit', decision, reason, operation: op, table: tableLogId, generation: ctx.generation });
+
+  // Data API delete and the OData route carry no modId precondition: check the caller's expectedModId against a fresh
+  // read of the table first. (Data API update sends modId and FMS answers a mismatch with 409 remote-modid-conflict.)
+  const freshModCheck = async (prefetched?: NativeRecord) => {
+    if (expectedModId === undefined) return;
+    let rec = prefetched;
+    if (!rec) {
+      await handle.snapshot.prepareTable(tableId, true);
+      rec = handle.snapshot.record(tableId, recordId!, cancel);
+    }
+    if (!rec) throw notFound(`Record ${recordId} not found`);
+    const cur = rec.modId ?? 0;
+    if (cur !== expectedModId) {
+      throw new ClientError(409, 'record-version-conflict', `Expected modId ${expectedModId} does not match current ${cur}`);
+    }
+  };
+
+  let committedId: number | null = recordId ?? null;
+  let committedMod: number | null = null;
+  let route: 'data-api' | 'odata' = 'data-api';
+  try {
+    cancel.check();
+    const viaOData = async (dataApiError?: unknown) => {
+      if (!target.odataTable) throw dataApiError ?? unsupported('remote-write-target', `No table occurrence for ${table.name}`);
+      route = 'odata';
+      if (op === 'create') {
+        const r = await odataCreateRecord(rtCfg, { table: target.odataTable, fieldData: fields!.odata });
+        committedId = numericOrNull(r.entity?.ROWID);
+        committedMod = numericOrNull(r.entity?.ROWMODID);
+        return;
+      }
+      // Resolve the OData key explicitly from body.key, or from the live record on the server (first declared
+      // keyCandidate field per FileMaker OData v4 metadata, else ROWID for keyless tables) so browser UI edits
+      // and deletes work seamlessly when an account has fmodata without fmrest.
+      let key = odataKeyOf(body);
+      let freshRec: NativeRecord | undefined;
+      if (key === undefined) {
+        await handle.snapshot.prepareTable(tableId, true);
+        freshRec = handle.snapshot.record(tableId, recordId!, cancel);
+        if (freshRec) {
+          if (binding.principal.profile.kind === 'custom') {
+            const accessOp = op === 'delete' ? 'delete' : 'edit';
+            if (!evaluateRecordAccess(handle.snapshot, binding.principal, tableId, accessOp, freshRec, cancel).allowed) {
+              throw denied('This account does not have permission to modify this record');
+            }
+          }
+          const keyField = table.fields.find((f) => f.keyCandidate && f.read.supported);
+          if (keyField) {
+            const v = freshRec.values.get(keyField.id)?.[0];
+            if (v?.t === 'number') {
+              const n = Number(v.v);
+              key = Number.isSafeInteger(n) && String(n) === v.v ? n : v.v;
+            } else if (v?.t === 'text' && v.v !== '') {
+              key = v.v;
+            }
+          } else {
+            key = recordId!;
+          }
+        }
+      }
+      if (key === undefined) {
+        throw dataApiError ?? invalid('The OData route needs the record primary key in "key"');
+      }
+      await freshModCheck(freshRec);
+      if (op === 'update') await odataUpdateRecord(rtCfg, { table: target.odataTable, key, fieldData: fields!.odata });
+      else await odataDeleteRecord(rtCfg, { table: target.odataTable, key });
+    };
+
+    if (!target.layout) {
+      await viaOData();
+    } else {
+      try {
+        if (op === 'create') {
+          const r = await remoteCreateRecord(rtCfg, { layout: target.layout, fieldData: fields!.dataApi });
+          committedId = numericOrNull(r.recordId);
+          committedMod = numericOrNull(r.modId);
+        } else if (op === 'update') {
+          const r = await remoteUpdateRecord(rtCfg, {
+            layout: target.layout,
+            recordId: recordId!,
+            ...(expectedModId !== undefined ? { modId: expectedModId } : {}),
+            fieldData: fields!.dataApi,
+          });
+          committedMod = numericOrNull(r.modId);
+        } else {
+          await freshModCheck();
+          await remoteDeleteRecord(rtCfg, { layout: target.layout, recordId: recordId! });
+        }
+      } catch (e) {
+        // fmrest disabled for this privilege set: retry over OData when the table occurrence is known.
+        if (!isFmrestDenied(e)) throw e;
+        await viaOData(e);
+      }
+    }
+  } catch (e) {
+    const err = e instanceof ClientError ? e : new ClientError(502, 'fms-remote-error', 'Remote FileMaker Server write failed');
+    auditCommit('deny', `remote:${err.code}`);
+    throw err;
+  }
+  auditCommit('allow', `remote-committed:${route}`);
+
+  // Refresh the bound table so the next UI read shows the committed row; the write already succeeded, so a failed
+  // refresh only drops the readback.
+  let values: Record<string, string | number | null> | undefined;
+  try {
+    await handle.snapshot.prepareTable(tableId, true);
+    if (committedId === null && op === 'create') {
+      // OData create without ROWID: FileMaker record ids are monotonic, so the newest row is the created one.
+      let max = 0;
+      for (const r of handle.snapshot.scan(tableId, cancel)) if (r.id > max) max = r.id;
+      committedId = max > 0 ? max : null;
+    }
+    if (op !== 'delete' && committedId !== null) {
+      let rec = handle.snapshot.record(tableId, committedId, cancel);
+      if (rec && binding.principal.profile.kind === 'custom') {
+        if (!evaluateRecordAccess(handle.snapshot, binding.principal, tableId, 'view', rec, cancel).allowed) rec = undefined;
+      }
+      if (rec) {
+        committedMod = rec.modId ?? committedMod;
+        const t = handle.snapshot.catalog().tables.find((x) => x.id === tableId);
+        if (t) values = readCommittedValues(t, rec, binding.principal);
+      }
+    }
+  } catch {
+    /* readback is best effort after a committed remote write */
+  }
+
+  return {
+    recordId: committedId ?? 0,
+    modId: committedMod,
+    tableId,
+    generation: binding.generation,
+    transactionId: txId,
+    replayed: false,
+    ...(op === 'delete' ? { deleted: true as const } : { values }),
   };
 }

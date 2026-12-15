@@ -18,7 +18,7 @@
 import { buildTree, metadataTree, pathValue, readLayoutDesigns, readLayoutDesignsFromTree, withStyleProbe, type FmpDatabase, type FmpFile, type Theme, type LayoutDesign as ReaderDesign, type LayoutObject as ReaderObject, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import {
   SUPPORTED, unsupported,
-  type CapabilityState, type ConditionRule, type FieldBinding, type HideState, type LayoutDesign, type LayoutSummary, type ObjectFormulas,
+  type ButtonNavigation, type CapabilityState, type ConditionRule, type FieldBinding, type MergeToken, type HideState, type LayoutDesign, type LayoutSummary, type ObjectFormulas,
   type PortalDescriptor, type PresentationCatalog, type RenderModel, type RenderObject, type RenderPart, type ThemeSummary, type ValueListDescriptor,
 } from './presentation-types.ts';
 import type { ResolvedStyle, ThemePresentation } from './presentation-types.ts';
@@ -154,6 +154,66 @@ export function fieldCapability(f: CatalogField | undefined): CapabilityState {
   if (f.kind === 'summary') return unsupported('summary-field');
   if (f.kind === 'calculation' && !f.stored && !f.global) return unsupported('unstored-calculation');
   return SUPPORTED; // stored values and saved globals (globals.ts) are native reads
+}
+
+/**
+ * Merge tokens of a text object: `<<TO::Field>>` or `<<Field>>`. FileMaker's symbols (`<<//>>`, `<<::>>`, `<<##>>`,
+ * `<<@@>>`, `<<||>>`, `<<$var>>` …) start with a non-name character and are not field tokens.
+ */
+export function mergeTokens(text: string): { token: string; occurrence?: string; field: string }[] {
+  const out: { token: string; occurrence?: string; field: string }[] = [];
+  for (const m of text.matchAll(/<<([^<>]{1,400})>>/g)) {
+    const inner = m[1];
+    if (/^[\/:#@|$?{}\s]/.test(inner)) continue;
+    const at = inner.lastIndexOf('::');
+    out.push(at > 0 ? { token: m[0], occurrence: inner.slice(0, at), field: inner.slice(at + 2) } : { token: m[0], field: inner });
+  }
+  return out;
+}
+
+/** A literal http(s) address (`"https://…"`), or undefined when the web viewer address is a calculation. */
+export function literalWebUrl(formula: string | undefined): string | undefined {
+  const m = formula && /^\s*"([^"\\]*)"\s*$/.exec(formula);
+  if (!m) return undefined;
+  try {
+    const u = new URL(m[1]);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Non-script button steps the client performs itself: Go to Layout (6) to a fixed layout, Go to Related Record (74). */
+export function buttonNavigation(action: ReaderObject['action']): ButtonNavigation | undefined {
+  if (!action) return undefined;
+  if (action.stepId === 6 && action.layoutId !== undefined) return { kind: 'layout', layoutId: action.layoutId };
+  const to = action.params?.tableOccurrence?.id;
+  if (action.stepId === 74 && to !== undefined) {
+    const layoutId = action.params?.useLayout ? action.params.layout?.id : undefined;
+    return { kind: 'related', occurrenceId: to, ...(layoutId !== undefined ? { layoutId } : {}), ...(action.params?.newWindow ? { newWindow: true } : {}) };
+  }
+  return undefined;
+}
+
+/** Capability of an object by its kind and action (bindings and portals refine it in Presentation.build). */
+export function objectKindCapability(o: Pick<ReaderObject, 'kind' | 'action'>): CapabilityState {
+  switch (o.kind) {
+    case 'text': case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': case 'group': case 'tab-control': case 'tab-panel':
+    case 'field': case 'portal': case 'popover': case 'slide-control': case 'slide-panel': case 'button-bar': case 'web-viewer':
+      return SUPPORTED;
+    case 'graphic': return unsupported('image-asset-not-served');
+    case 'button': case 'popover-button': {
+      // No action: the button does nothing when clicked, as in FileMaker (a popover button opens its popover).
+      if (!o.action) return SUPPORTED;
+      if (o.action.stepId === 1 && o.action.scriptId !== undefined) return SUPPORTED;
+      const nav = buttonNavigation(o.action);
+      if (nav?.kind === 'layout') return SUPPORTED;
+      if (nav?.kind === 'related') return unsupported('go-to-related-record-not-supported');
+      return unsupported('script-action-not-run');
+    }
+    case 'chart': return unsupported('chart');
+    default: return unsupported('unknown-object-kind');
+  }
 }
 
 const CONSTANT_TRUE = new Set(['True', '1']);
@@ -332,24 +392,16 @@ export class Presentation {
       return { state: { kind: 'formula', inFind: o.hide.inFind }, formula: o.hide.formula };
     };
 
-    const kindCapability = (o: ReaderObject): CapabilityState => {
-      switch (o.kind) {
-        case 'text': return o.text && /<<[^>]*::[^>]*>>/.test(o.text) ? unsupported('merge-field-text') : SUPPORTED;
-        case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': case 'group': case 'tab-control': case 'tab-panel': case 'field': case 'portal':
-          return SUPPORTED;
-        case 'graphic': return unsupported('image-asset-not-served');
-        case 'button':
-          return o.action?.stepId === 1 && o.action.scriptId !== undefined
-            ? SUPPORTED
-            : unsupported('script-action-not-run');
-        case 'popover-button': case 'button-bar': return unsupported('script-action-not-run');
-        case 'popover': return unsupported('popover');
-        case 'slide-control': case 'slide-panel': return unsupported('slide-control');
-        case 'web-viewer': return unsupported('web-viewer');
-        case 'chart': return unsupported('chart');
-        default: return unsupported('unknown-object-kind');
-      }
-    };
+    const occByName = new Map(this.catalogRef.occurrences.map((o) => [o.name, o]));
+    const merges = (text: string, context: number | undefined): MergeToken[] => mergeTokens(text).map((t) => {
+      const occurrenceId = t.occurrence !== undefined ? occByName.get(t.occurrence)?.id : context;
+      if (occurrenceId === undefined) return { token: t.token, reason: t.occurrence !== undefined ? 'merge-occurrence-missing' : 'no-layout-context' };
+      const table = tables.get(occ.get(occurrenceId)?.tableId ?? -1);
+      const field = table?.fields.find((x) => x.name === t.field);
+      if (!field) return { token: t.token, reason: 'merge-field-missing' };
+      const b = binding({ tableOccurrenceId: occurrenceId, fieldId: field.id }, 1, context);
+      return { token: t.token, binding: b, ...('reason' in b.capability ? { reason: b.capability.reason } : {}) };
+    });
 
     const theme = d.themeId !== undefined ? this.themes.get(d.themeId) : undefined;
     const tgaps = d.themeId !== undefined ? this.themeGaps().get(d.themeId)?.byPath : undefined;
@@ -371,7 +423,7 @@ export class Presentation {
       if (o.conditions?.length) f.conditions = o.conditions.map((c) => c.formula);
       if (o.tooltip) f.tooltip = o.tooltip;
       if (o.placeholder) f.placeholder = o.placeholder;
-      let capability = kindCapability(o);
+      let capability = objectKindCapability(o);
       const out: RenderObject = {
         id: o.id, kind: o.kind, bounds: { ...o.bounds }, anchors: { ...o.anchors },
         ...(o.name ? { name: o.name } : {}),
@@ -386,11 +438,26 @@ export class Presentation {
         const scriptName = o.action.scriptId !== undefined
           ? this.schema.scripts?.find((s) => s.id === o.action!.scriptId)?.name
           : undefined;
+        const navigation = buttonNavigation(o.action);
         out.action = {
           step: o.action.step,
           ...(o.action.scriptId !== undefined ? { scriptId: o.action.scriptId } : {}),
           ...(scriptName ? { scriptName } : {}),
+          ...(navigation ? { navigation } : {}),
         };
+      }
+      if (o.text && o.kind !== 'field' && o.text.includes('<<')) {
+        const m = merges(o.text, context);
+        if (m.length) out.merges = m;
+      }
+      if (o.kind === 'popover-button' && o.target !== undefined) out.popoverId = o.target;
+      if (o.kind === 'popover' && o.titleBar) out.titleBar = true;
+      if (o.kind === 'slide-control') out.slide = { dots: !o.noDots, swipe: !o.noSwipe };
+      if (o.kind === 'button-bar' && o.activeSegment !== undefined) out.activeSegmentId = o.activeSegment;
+      if (o.kind === 'web-viewer') {
+        const url = literalWebUrl(o.webUrl);
+        out.web = { ...(url ? { url } : {}), dynamic: !url && !!o.webUrl };
+        if (o.webUrl) f.webUrl = o.webUrl;
       }
       if (o.field) {
         out.binding = binding(o.field, o.field.repetitions, context);
@@ -449,13 +516,17 @@ export class Presentation {
     const context = summary.capability.status === 'supported' ? summary.occurrenceId : undefined;
     const objects = d.objects.map((o) => convert(o, context));
     const parts: RenderPart[] = d.parts.map((p) => {
-      const isSummary = p.kind === 'leading-grand-summary' || p.kind === 'trailing-grand-summary' || p.kind === 'sub-summary-leading' || p.kind === 'sub-summary-trailing';
+      const isGrand = p.kind === 'leading-grand-summary' || p.kind === 'trailing-grand-summary';
+      const isSub = p.kind === 'sub-summary-leading' || p.kind === 'sub-summary-trailing';
       return {
         kind: p.kind, kindId: p.kindId, top: p.top, height: p.height,
         resolvedStyle: styleOf(p.style, p.style?.element ?? partElement(p.kind), undefined, undefined),
         ...(p.style?.name ? { style: p.style.name } : {}),
         ...(p.breakField ? { breakField: { occurrenceId: p.breakField.tableOccurrenceId, fieldId: p.breakField.fieldId } } : {}),
-        capability: isSummary ? unsupported('summary-part') : p.kind === 'unknown' ? unsupported('unknown-part') : SUPPORTED,
+        ...(isSub ? { summaryPlacement: p.kind === 'sub-summary-leading' ? 'leading' as const : 'trailing' as const } : {}),
+        capability: isGrand ? unsupported('summary-part')
+          : isSub ? (p.breakField ? SUPPORTED : unsupported('sub-summary-break-field-undecoded'))
+          : p.kind === 'unknown' ? unsupported('unknown-part') : SUPPORTED,
       };
     });
     const render: RenderModel = {

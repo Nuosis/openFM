@@ -1014,11 +1014,35 @@ function menuHidden(n: Node): boolean {
   return !!v?.length && (v[v.length - 1] & 0x08) !== 0;
 }
 
-function readOrder(n: Node | undefined): OrderedItem[] {
+function readOrder(n: Node | undefined, ord?: Node | undefined): OrderedItem[] {
   if (!n) return [];
+  const ordered: [number, Node][] = [];
+  if (ord && ord.kvLong.length > 0) {
+    const seen = new Set<number>();
+    const entries = [...ord.kvLong]
+      .filter((e) => e.key.length === 4 && e.data.length >= 2 && e.data[0] + 1 <= e.data.length)
+      .map((e) => ({
+        pos: ((e.key[0] << 24) | (e.key[1] << 16) | (e.key[2] << 8) | e.key[3]) >>> 0,
+        id: pathValue(e.data.subarray(1, 1 + e.data[0])),
+      }))
+      .sort((a, b) => a.pos - b.pos);
+    for (const { id } of entries) {
+      if (id === undefined || seen.has(id)) continue;
+      const c = n.child(id);
+      if (c) {
+        seen.add(id);
+        ordered.push([id, c]);
+      }
+    }
+    for (const [id, c] of n.numbered()) {
+      if (!seen.has(id)) ordered.push([id, c]);
+    }
+  } else {
+    for (const pair of n.numbered()) ordered.push(pair);
+  }
   const out: OrderedItem[] = [];
   let depth = 0;
-  for (const [id, c] of n.numbered()) {
+  for (const [id, c] of ordered) {
     const kind = entryKind(c);
     if (kind === 'folder-end') {
       depth = Math.max(0, depth - 1);
@@ -1326,8 +1350,8 @@ export function readSchema(file: FmpFile): Schema {
 }
 
 export function readSchemaFromTree(root: Node, header: Header): Schema {
-  const layoutOrder = readOrder(root.child(4, 1, 7));
-  const scriptOrder = readOrder(root.child(17, 1, 7));
+  const layoutOrder = readOrder(root.child(4, 1, 7), root.child(4, 1, 3));
+  const scriptOrder = readOrder(root.child(17, 1, 7), root.child(17, 1, 3));
   const tables: Table[] = [];
   for (const [id, t] of root.child(3, 16, 5)?.numbered() ?? []) {
     tables.push({ id, name: t.name ?? '', fields: readFields(root.child(id, 3, 5)) });

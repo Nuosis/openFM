@@ -58,8 +58,10 @@ export interface RenderPart {
   height: number;
   /** Theme style reference (name in the layout's theme), if any. */
   style?: string;
-  /** Sub-summary: the break field (summaries are C1b; capability says so). */
+  /** Sub-summary: the break field. */
   breakField?: { occurrenceId: number; fieldId: number };
+  /** Sub-summary placement: shown before (leading) or after (trailing) each group of records sorted by breakField. */
+  summaryPlacement?: 'leading' | 'trailing';
   /** C1b B1: static resolved style of the part. */
   resolvedStyle?: ResolvedStyle;
   capability: CapabilityState;
@@ -141,14 +143,31 @@ export interface NumberFormat {
   boolean?: { true: string; false: string };
 }
 
+/** One merge token of a text object (`<<TO::Field>>` or `<<Field>>`), in text order. */
+export interface MergeToken {
+  /** The token exactly as it appears in `text`, brackets included. */
+  token: string;
+  /** Resolved field binding; absent for tokens that do not name a field of this file. */
+  binding?: FieldBinding;
+  /** Why the token cannot be filled (unknown occurrence/field, unsupported binding). */
+  reason?: string;
+}
+
+/** A non-script button action the client performs itself. */
+export type ButtonNavigation =
+  | { kind: 'layout'; layoutId: number }
+  | { kind: 'related'; occurrenceId: number; layoutId?: number; newWindow?: boolean };
+
 export interface RenderObject {
   id: number;
   kind: ObjectKind;
   bounds: Bounds;
   anchors: { left: boolean; top: boolean; right: boolean; bottom: boolean };
   name?: string;
-  /** Static text/label (merge fields already rendered as <<TO::Field>> text). */
+  /** Static text/label (merge fields appear as <<TO::Field>> text; see `merges`). */
   text?: string;
+  /** Merge tokens in `text`; the client fills them from the record (or portal row) it draws. */
+  merges?: MergeToken[];
   /** Theme style name and element reference; the client maps them through /themes. */
   style?: { name?: string; element?: number };
   /** C1b B1: static resolved style (theme + local, allowlisted). */
@@ -174,7 +193,20 @@ export interface RenderObject {
   /** Object has script triggers; they never run in C1a. */
   triggers: boolean;
   /** Button/script action present (Perform Script buttons execute via /scripts/run-button in C3). */
-  action?: { step: string; scriptId?: number; scriptName?: string };
+  action?: { step: string; scriptId?: number; scriptName?: string; navigation?: ButtonNavigation };
+  /** Popover button: the id of its popover object. */
+  popoverId?: number;
+  /** Popover: a title bar shows (its title is `text`). */
+  titleBar?: true;
+  /** Slide control: navigation dots and swipe gestures. */
+  slide?: { dots: boolean; swipe: boolean };
+  /** Button bar: the segment object shown active (absent: none, or decided by a calculation not sent). */
+  activeSegmentId?: number;
+  /**
+   * Web viewer: `url` only when the address is a literal http(s) URL; `dynamic` when it is a calculation (the server
+   * may send its evaluated address as cell `web:<objectId>`). The viewer never runs in the client.
+   */
+  web?: { url?: string; dynamic: boolean };
   children?: RenderObject[];
   capability: CapabilityState;
 }
@@ -230,6 +262,8 @@ export interface ObjectFormulas {
   tooltip?: string;
   placeholder?: string;
   portalFilter?: string;
+  /** Web viewer address calculation. */
+  webUrl?: string;
 }
 
 /** C1b B3: one decoded conditional-formatting rule (server side only; its formula never leaves the server). */

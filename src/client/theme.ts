@@ -164,3 +164,55 @@ export function styleGaps(model: any, walk: (o: any[]) => any[]): Map<string, nu
   for (const o of walk(model.objects ?? [])) add(o.resolvedStyle);
   return out;
 }
+
+// ---- per-record conditional formatting overlays ----
+// A server-evaluated overlay for one object on one record: { fillColor, textColor, bold, italic, underline }.
+// Colors arrive as a StyleColor object, '#rgb'/'#rrggbb' or 'rgb(r g b)' / 'rgb(r, g, b[, a])'; anything else is
+// dropped. The overlay becomes typed style values that flow through applyBox/applyText like every other style.
+
+function overlayColor(c: unknown): { r: number; g: number; b: number; alpha: number } | undefined {
+  if (c && typeof c === 'object') return color(c) ? (c as { r: number; g: number; b: number; alpha: number }) : undefined;
+  if (typeof c !== 'string') return undefined;
+  const s = c.trim();
+  let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+  if (m) {
+    const x = m[1].length === 3 ? m[1].split('').map((d) => d + d).join('') : m[1];
+    return { r: parseInt(x.slice(0, 2), 16), g: parseInt(x.slice(2, 4), 16), b: parseInt(x.slice(4, 6), 16), alpha: 1 };
+  }
+  m = /^rgba?\(\s*(\d{1,3})[\s,]+(\d{1,3})[\s,]+(\d{1,3})(?:\s*[,/]\s*(\d*\.?\d+))?\s*\)$/i.exec(s);
+  if (!m) return undefined;
+  const out = { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), alpha: m[4] === undefined ? 1 : Number(m[4]) };
+  return color(out) ? out : undefined;
+}
+
+/** Typed style values of one overlay (self part), or undefined when it sets nothing valid. */
+export function overlayStyle(overlay: unknown): Record<string, unknown> | undefined {
+  if (!overlay || typeof overlay !== 'object') return undefined;
+  const o = overlay as Record<string, unknown>;
+  const s: Record<string, unknown> = {};
+  const fill = overlayColor(o.fillColor ?? o.backgroundColor);
+  const text = overlayColor(o.textColor ?? o.color);
+  if (fill) s.backgroundColor = fill;
+  if (text) s.color = text;
+  if (typeof o.bold === 'boolean') s.fontWeight = o.bold ? 'bold' : 'normal';
+  if (typeof o.italic === 'boolean') s.fontStyle = o.italic ? 'italic' : 'normal';
+  if (typeof o.underline === 'boolean' || typeof o.strikethrough === 'boolean') {
+    s.textDecoration = [...(o.underline ? ['underline'] : []), ...(o.strikethrough ? ['line-through'] : [])];
+  }
+  return Object.keys(s).length ? s : undefined;
+}
+
+/** A copy of `resolved` with the overlay merged over its 'self' and 'text' parts (overlay wins). */
+export function withOverlay(resolved: any, overlay: unknown): any {
+  const s = overlayStyle(overlay);
+  if (!s) return resolved;
+  const parts = { ...(resolved?.parts ?? {}) };
+  parts.self = { ...(stylePart(resolved, 'self') ?? {}), ...s };
+  const text = stylePart(resolved, 'text');
+  if (text) {
+    const t = { ...text };
+    for (const k of ['color', 'fontWeight', 'fontStyle', 'textDecoration']) if (k in s) t[k] = s[k];
+    parts.text = t;
+  }
+  return { ...(resolved ?? {}), parts };
+}

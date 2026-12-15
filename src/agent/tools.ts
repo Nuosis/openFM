@@ -4,6 +4,14 @@
 // refuse if called. Tool results carry the same envelope (apiVersion, generation, requestId, data/error).
 import type { ReadOperations, ReadRequestContext } from '../client-api/read-adapter.ts';
 import { invalid } from '../client-api/errors.ts';
+import {
+  BEST_PRACTICES_TOOL_DEF,
+  BEST_PRACTICES_TOOL_NAME,
+  getBestPracticesTopic,
+  UnknownBestPracticesTopicError,
+} from './best-practices.ts';
+import { SOLUTION_DDR_DOMAINS } from '../read/solution-ddr.ts';
+import { ANALYSIS_SCOPES } from '../read/solution-analysis.ts';
 
 export interface ToolDef {
   name: string;
@@ -26,6 +34,7 @@ export const TOOLS: ToolDef[] = [
   { name: 'query_records', description: 'Open an ephemeral read-only view on a layout with find/sort, or page an existing view.', inputSchema: obj({ layoutId: id, find: { type: 'object' }, sort: { type: 'array' }, pageSize: { type: 'integer', minimum: 1, maximum: 1000 }, viewId: { type: 'string', maxLength: 100 }, cursor }), annotations: READ },
   { name: 'read_portal', description: 'Related rows of one portal for one parent record of a view.', inputSchema: obj({ viewId: { type: 'string', maxLength: 100 }, recordId: id, objectId: id, cursor }, ['viewId', 'recordId', 'objectId']), annotations: READ },
   { name: 'read_value_list', description: 'Entries of one value list in the context of a view.', inputSchema: obj({ viewId: { type: 'string', maxLength: 100 }, listId: id, cursor }, ['viewId', 'listId']), annotations: READ },
+  BEST_PRACTICES_TOOL_DEF,
 ];
 
 const INSPECT = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false, capability: 'inspect' as const };
@@ -1081,6 +1090,30 @@ export const DESIGN_VERIFY_TOOL_DEFS: ToolDef[] = [
     ),
     annotations: READ,
   },
+  {
+    name: 'export_solution_ddr',
+    description: 'Export a complete, deterministic DDR-equivalent JSON model of the live FileMaker solution (schema, relationship graph, scripts, layouts, value lists, custom functions, file options, data sources, container dirs, custom menus/sets, themes, and credential-redacted security). Filter with domains/flags for large solutions. Full Access only.',
+    inputSchema: obj(
+      {
+        domains: { type: 'array', items: { type: 'string', enum: [...SOLUTION_DDR_DOMAINS] } },
+        includeLayoutObjects: { type: 'boolean' },
+        includeScriptSteps: { type: 'boolean' },
+      },
+      [],
+    ),
+    annotations: INSPECT,
+  },
+  {
+    name: 'analyze_solution',
+    description: 'Run fm2web-equivalent 10-pass solution analysis (schema, script call graph, script semantics, script data access, layouts, feature flows, security, workflow candidates, business features, migration risk + Anchor-Buoy audit + verifyDesignState) directly on the live FileMaker file without a DDR XML export. Full Access only.',
+    inputSchema: obj(
+      {
+        scopes: { type: 'array', items: { type: 'string', enum: [...ANALYSIS_SCOPES] } },
+      },
+      [],
+    ),
+    annotations: INSPECT,
+  },
 ];
 export const DESIGN_VERIFY_NAMES = new Set(DESIGN_VERIFY_TOOL_DEFS.map((t) => t.name));
 
@@ -1198,6 +1231,15 @@ export async function callTool(ops: ReadOperations, ctx: ReadRequestContext, bin
     }
     case 'read_portal': return ops.portal(ctx, str(args.viewId, 'viewId')!, int(args.recordId, 'recordId'), int(args.objectId, 'objectId'), str(args.cursor, 'cursor', true));
     case 'read_value_list': return ops.valueList(ctx, str(args.viewId, 'viewId')!, int(args.listId, 'listId'), str(args.cursor, 'cursor', true));
+    case BEST_PRACTICES_TOOL_NAME: {
+      if (args.topic !== undefined && typeof args.topic !== 'string') throw invalid('topic must be a string');
+      try {
+        return getBestPracticesTopic(args.topic as string | undefined);
+      } catch (e) {
+        if (e instanceof UnknownBestPracticesTopicError) throw invalid(e.message);
+        throw e;
+      }
+    }
   }
   throw invalid(`unknown tool ${name}`);
 }

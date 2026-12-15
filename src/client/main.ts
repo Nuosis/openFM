@@ -7,7 +7,9 @@ import { capabilityGaps, fieldLabel, reasonText, renderLayout, walk, type Render
 import { show } from './format.ts';
 import { sortPanel } from './sort.ts';
 import { Inspector } from './inspect.ts';
-import { renderDesignPanel } from './design.ts';
+import { renderChoiceControl } from './record-controls.ts';
+import { renderScriptsWorkspace, type ScriptsWorkspaceHandle } from './scripts-view.ts';
+import { renderRelationshipGraph, type RelationshipGraphHandle } from './graph-view.ts';
 import { clearDraft, hasDraft, labelKey, newView, readHash, state, writeHash, type FileState, type ViewState } from './state.ts';
 import { applyShellTheme, setShellTheme, shellTheme, styleGaps } from './theme.ts';
 
@@ -27,6 +29,10 @@ const ui = {
   bar: $('workbar'),
   file: $<HTMLSelectElement>('file'),
   addFile: $<HTMLButtonElement>('add-file'),
+  modeLayouts: $<HTMLButtonElement>('mode-layouts'),
+  modeScripts: $<HTMLButtonElement>('mode-scripts'),
+  modeGraph: $<HTMLButtonElement>('mode-graph'),
+  layoutBar: $('layout-bar'),
   layout: $<HTMLSelectElement>('layout'),
   first: $<HTMLButtonElement>('first'),
   prev: $<HTMLButtonElement>('prev'),
@@ -39,7 +45,6 @@ const ui = {
   saveRecBtn: $<HTMLButtonElement>('save-rec-btn'),
   revertRecBtn: $<HTMLButtonElement>('revert-rec-btn'),
   delRecBtn: $<HTMLButtonElement>('del-rec-btn'),
-  designBtn: $<HTMLButtonElement>('design-btn'),
   inspectBtn: $<HTMLButtonElement>('inspect-btn'),
   inspector: $('inspector'),
   themeBtn: $<HTMLButtonElement>('theme-btn'),
@@ -707,14 +712,94 @@ function syncFileSelect(): void {
   for (const f of state.files.values()) ui.file.append(h('option', { value: f.id, text: f.name, selected: f.id === state.fileId }));
 }
 
+type WorkMode = 'layouts' | 'scripts' | 'graph';
+let workMode: WorkMode = 'layouts';
+let activeViewer: { destroy(): void } | undefined;
+let activeGraphHandle: RelationshipGraphHandle | undefined;
+let activeScriptsHandle: ScriptsWorkspaceHandle | undefined;
+
+function destroyViewer(): void {
+  activeViewer?.destroy();
+  activeViewer = undefined;
+  activeGraphHandle = undefined;
+  activeScriptsHandle = undefined;
+}
+
+function syncModeTabs(): void {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  ui.modeScripts.hidden = !file?.inspect;
+  const modes: Array<[WorkMode, HTMLButtonElement]> = [
+    ['layouts', ui.modeLayouts],
+    ['scripts', ui.modeScripts],
+    ['graph', ui.modeGraph],
+  ];
+  for (const [m, btn] of modes) {
+    const active = workMode === m;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  ui.layoutBar.hidden = workMode !== 'layouts';
+  ui.status.hidden = workMode !== 'layouts';
+  ui.stage.classList.toggle('stage-viewer', workMode !== 'layouts');
+}
+
+function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: number; scriptId?: number }): void {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  if (!file) return;
+  if (mode === 'scripts' && !file.inspect) return;
+  if (mode !== 'layouts' && hasDraft(state.view)) {
+    notice('Save or revert your edits before switching views');
+    return;
+  }
+  closePanel();
+  destroyViewer();
+  workMode = mode;
+  syncModeTabs();
+  if (mode === 'layouts') {
+    if (opts?.layoutId !== undefined) {
+      ui.layout.value = String(opts.layoutId);
+      void openLayout(opts.layoutId);
+    } else if (state.view) {
+      render();
+    } else if (file.layouts[0]) {
+      ui.layout.value = String(file.layouts[0].id);
+      void openLayout(file.layouts[0].id);
+    }
+    return;
+  }
+  if (mode === 'scripts') {
+    const handle = renderScriptsWorkspace(ui.stage, {
+      dbId: file.id,
+      initialScriptId: opts?.scriptId,
+      onOpenLayout: (layoutId) => setWorkMode('layouts', { layoutId }),
+      onOpenOccurrence: (occurrenceId) => setWorkMode('graph', { occurrenceId }),
+    });
+    activeViewer = handle;
+    activeScriptsHandle = handle;
+    return;
+  }
+  const handle = renderRelationshipGraph(ui.stage, { dbId: file.id });
+  activeViewer = handle;
+  activeGraphHandle = handle;
+  if (opts?.occurrenceId !== undefined) {
+    window.setTimeout(() => activeGraphHandle?.focusOccurrence(opts.occurrenceId!), 50);
+  }
+}
+
+ui.modeLayouts.addEventListener('click', () => setWorkMode('layouts'));
+ui.modeScripts.addEventListener('click', () => setWorkMode('scripts'));
+ui.modeGraph.addEventListener('click', () => setWorkMode('graph'));
+
 async function selectFile(id: string, layoutId?: number): Promise<void> {
   const file = state.files.get(id);
   if (!file) return;
   if (inspector.isOpen && state.fileId !== id) inspector.close();
-  ui.designBtn.hidden = !file.designWrite;
+  destroyViewer();
+  workMode = 'layouts';
   ui.inspectBtn.hidden = !file.inspect;
   state.fileId = id;
   syncFileSelect();
+  syncModeTabs();
   clear(ui.layout);
   for (const l of file.layouts) ui.layout.append(h('option', { value: String(l.id), text: l.name }));
   showWork();
@@ -755,6 +840,8 @@ function lostFile(id: string, message: string): void {
   if (inspector.isOpen && state.fileId === id) inspector.close();
   state.files.delete(id);
   if (state.fileId === id) {
+    destroyViewer();
+    workMode = 'layouts';
     state.fileId = undefined;
     state.view = undefined;
     state.latest.cancelAll();
@@ -807,7 +894,41 @@ function env(): RenderEnv | undefined {
   const runButton = (obj: any, recordId?: number) => {
     void executeButtonScript(obj, recordId);
   };
-  return { dbId: file.id, file, view, notice, rerender: render, select, loadMore: () => void loadMore(), inspectField, editField, saveRecord: (recordId?: number) => void saveCurrentRecord(recordId), runButton };
+  const navigateLayout = (layoutId: number) => {
+    if (hasDraft(view)) {
+      notice('Save or revert your edits before switching layouts');
+      return;
+    }
+    ui.layout.value = String(layoutId);
+    void openLayout(layoutId);
+  };
+  const editPortalRow = file.writable ? (portalObj: any, _parentRecordId: number, rowRecordId: number, fieldId: number, value: string) => {
+    const tableId = portalObj?.portal?.tableId ?? portalObj?.tableId;
+    if (tableId === undefined) return;
+    void savePortalRowEdit(file, tableId, rowRecordId, fieldId, value);
+  } : undefined;
+  const deletePortalRow = file.writable ? (portalObj: any, _parentRecordId: number, rowRecordId: number) => {
+    const tableId = portalObj?.portal?.tableId ?? portalObj?.tableId;
+    if (tableId === undefined) return;
+    confirmDeletePortalRow(file, tableId, rowRecordId);
+  } : undefined;
+  return {
+    dbId: file.id,
+    file,
+    view,
+    notice,
+    rerender: render,
+    select,
+    loadMore: () => void loadMore(),
+    inspectField,
+    editField,
+    saveRecord: (recordId?: number) => void saveCurrentRecord(recordId),
+    runButton,
+    navigateLayout,
+    renderChoiceControl,
+    editPortalRow,
+    deletePortalRow,
+  };
 }
 
 // ---------- inspector (shown only when the server reports design admission for this file) ----------
@@ -1058,7 +1179,7 @@ ui.next.addEventListener('click', async () => {
 
 // ---------- find / sort panels ----------
 
-let openPanel: 'find' | 'sort' | 'new' | 'delete' | 'design' | undefined;
+let openPanel: 'find' | 'sort' | 'new' | 'delete' | undefined;
 function closePanel(): void {
   openPanel = undefined;
   clear(ui.panel);
@@ -1067,39 +1188,7 @@ function closePanel(): void {
   ui.sortBtn.setAttribute('aria-expanded', 'false');
   ui.newRecBtn.setAttribute('aria-expanded', 'false');
   ui.delRecBtn.setAttribute('aria-expanded', 'false');
-  ui.designBtn.setAttribute('aria-expanded', 'false');
 }
-
-function toggleDesignPanel(): void {
-  const file = state.fileId ? state.files.get(state.fileId) : undefined;
-  if (openPanel === 'design' || !file || !file.designWrite) return closePanel();
-  if (hasDraft(state.view)) {
-    notice('Save or revert your edits before opening Schema');
-    return;
-  }
-  closePanel();
-  openPanel = 'design';
-  const panel = renderDesignPanel(file, {
-    onClose: () => {
-      closePanel();
-      ui.designBtn.focus();
-    },
-    onCommitted: async (msg: string) => {
-      notice(msg);
-      const layoutId = state.view?.layoutId;
-      await addFile({ id: file.id, name: file.name, generation: file.generation + 1 });
-      await selectFile(file.id, layoutId);
-      const refreshed = state.files.get(file.id);
-      if (refreshed?.designWrite) {
-        toggleDesignPanel();
-      }
-    },
-  });
-  ui.panel.append(panel);
-  ui.panel.hidden = false;
-  ui.designBtn.setAttribute('aria-expanded', 'true');
-}
-ui.designBtn.addEventListener('click', toggleDesignPanel);
 
 function togglePanel(kind: 'find' | 'sort'): void {
   const view = state.view;
@@ -1227,7 +1316,7 @@ async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
   try {
     const values: Record<string, string | null> = {};
     for (const [fid, val] of view.draft) values[String(fid)] = val;
-    const r = await api.updateRecord(file.id, rec.recordId, view.model.tableId, rec.modId, values);
+    const r = await api.updateRecord(file.id, rec.recordId, view.model.tableId, rec.modId, values, undefined, view.layoutId);
     notice('Record saved');
     await reloadViewAfterWrite(r.data.generation, rec.recordId);
   } catch (e) {
@@ -1236,6 +1325,68 @@ async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
     writeBusy = false;
     syncControls();
   }
+}
+
+function portalRowModId(rowRecordId: number): number | undefined {
+  const portals = state.view?.portals;
+  if (!portals) return undefined;
+  for (const ps of portals.values()) {
+    const found = ps.rows.find((r) => r.recordId === rowRecordId);
+    if (found) return found.modId;
+  }
+  return undefined;
+}
+
+async function savePortalRowEdit(file: FileState, tableId: number, rowRecordId: number, fieldId: number, value: string): Promise<void> {
+  if (writeBusy) return;
+  writeBusy = true;
+  syncControls();
+  try {
+    const r = await api.updateRecord(file.id, rowRecordId, tableId, portalRowModId(rowRecordId), { [String(fieldId)]: value === '' ? null : value });
+    notice('Portal row saved');
+    await reloadViewAfterWrite(r.data.generation, state.view?.records[state.view.index]?.recordId);
+  } catch (e) {
+    if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Portal row save failed');
+  } finally {
+    writeBusy = false;
+    syncControls();
+  }
+}
+
+function confirmDeletePortalRow(file: FileState, tableId: number, rowRecordId: number): void {
+  closePanel();
+  openPanel = 'delete';
+  const errEl = h('p', { class: 'error', role: 'alert', hidden: true });
+  const cancelBtn = h('button', { type: 'button', text: 'Cancel' }) as HTMLButtonElement;
+  const confirmBtn = h('button', { type: 'button', class: 'danger', text: 'Delete portal row' }) as HTMLButtonElement;
+  cancelBtn.addEventListener('click', () => closePanel());
+  confirmBtn.addEventListener('click', async () => {
+    if (writeBusy) return;
+    writeBusy = true;
+    confirmBtn.disabled = true;
+    errEl.hidden = true;
+    try {
+      const r = await api.deleteRecord(file.id, rowRecordId, tableId, portalRowModId(rowRecordId));
+      closePanel();
+      notice(`Related record #${rowRecordId} deleted`);
+      await reloadViewAfterWrite(r.data.generation, state.view?.records[state.view.index]?.recordId);
+    } catch (e) {
+      if (handle(e, file.id)) return;
+      errEl.textContent = e instanceof ApiError ? e.message : 'Delete failed';
+      errEl.hidden = false;
+    } finally {
+      writeBusy = false;
+      confirmBtn.disabled = false;
+      syncControls();
+    }
+  });
+  const box = h('div', { class: 'panel delete-confirm', role: 'region', 'aria-label': 'Confirm delete portal row' },
+    h('p', { text: `Delete related record #${rowRecordId} permanently from ${file.name}?` }),
+    errEl,
+    h('div', { class: 'panel-actions' }, cancelBtn, confirmBtn));
+  ui.panel.append(box);
+  ui.panel.hidden = false;
+  confirmBtn.focus();
 }
 
 ui.saveRecBtn.addEventListener('click', () => void saveCurrentRecord());
@@ -1282,7 +1433,7 @@ ui.newRecBtn.addEventListener('click', () => {
       for (const [fid, inp] of inputs) {
         if (inp.value !== '') values[String(fid)] = inp.value;
       }
-      const r = await api.createRecord(file.id, view.model.tableId, values);
+      const r = await api.createRecord(file.id, view.model.tableId, values, undefined, view.layoutId);
       closePanel();
       notice(`Record #${r.data.recordId} created`);
       await reloadViewAfterWrite(r.data.generation, r.data.recordId);
@@ -1324,7 +1475,7 @@ ui.delRecBtn.addEventListener('click', () => {
     confirmBtn.disabled = true;
     errEl.hidden = true;
     try {
-      const r = await api.deleteRecord(file.id, rec.recordId, view.model.tableId, rec.modId);
+      const r = await api.deleteRecord(file.id, rec.recordId, view.model.tableId, rec.modId, undefined, view.layoutId);
       closePanel();
       notice(`Record #${rec.recordId} deleted`);
       await reloadViewAfterWrite(r.data.generation);
@@ -1358,6 +1509,8 @@ ui.signOut.addEventListener('click', async () => {
   try {
     const scope = await api.signOut(id);
     diagnosticView = undefined;
+    destroyViewer();
+    workMode = 'layouts';
     if (inspector.isOpen) inspector.close();
     state.latest.cancelAll();
     if (scope === 'all') state.files.clear();
@@ -1400,7 +1553,7 @@ function renderStatus(): void {
   if (view.unavailable) nodes.push(h('p', { class: 'warn', role: 'alert', text: `Records unavailable: ${view.unavailable}` }));
   else if (!view.loading && view.find && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
   for (const t of view.model.layoutTriggers ?? []) nodes.push(h('p', { class: 'warn', text: `${t.event} script not run: the found set and record may differ from FileMaker.` }));
-  const gaps = capabilityGaps(view.model);
+  const gaps = capabilityGaps(view.model, env());
   if (gaps.length) {
     const list = h('ul');
     for (const g of gaps) list.append(h('li', { 'data-object-id': g.id, text: `${g.kind} ${g.id}: ${g.reason}` }));
@@ -1453,7 +1606,7 @@ function syncControls(): void {
 function render(): void {
   const e = env();
   syncControls();
-  if (!e) return;
+  if (!e || workMode !== 'layouts') return;
   renderStatus();
   const canvas = renderLayout(e);
   canvas.dataset.nativeStyles = e.view.model.resolvedStyle ? (styleGaps(e.view.model, walk).size ? 'partial' : 'complete') : 'unavailable';

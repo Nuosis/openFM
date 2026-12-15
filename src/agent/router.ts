@@ -23,9 +23,19 @@ import {
   remoteUpdateRecord,
 } from '../fms-wire/remote-runtime.ts';
 import { previewDesignTransaction, verifyDesignState } from '../native/design-verify.ts';
+import { exportSolutionDdr, SOLUTION_DDR_DOMAINS, type SolutionDdrDomain } from '../read/solution-ddr.ts';
+import { analyzeSolution, ANALYSIS_SCOPES, type AnalysisScope } from '../read/solution-analysis.ts';
 import type { DesignOperation } from '../native/design-write.ts';
 import { API_VERSION, json } from '../client-api/serialize.ts';
 import { cancellation, NativeError } from '../native/types.ts';
+import {
+  BEST_PRACTICES_INITIALIZE_INSTRUCTIONS,
+  BEST_PRACTICES_PROMPTS,
+  BEST_PRACTICES_RESOURCES,
+  getBestPracticesPrompt,
+  readBestPracticesResource,
+  UnknownBestPracticesTopicError,
+} from './best-practices.ts';
 import {
   callTool,
   DESIGN_VERIFY_NAMES,
@@ -98,10 +108,46 @@ export class AgentRouter {
         case 'initialize': {
           const asked = (body.params as { protocolVersion?: string } | undefined)?.protocolVersion;
           const version = asked && PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
-          return send(200, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'fm-rebuild', version: '0.1.0' }, instructions: 'Authenticated native FileMaker access (browse, inspect, and record create/update/delete where authorized).' } });
+          return send(200, {
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: version,
+              capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
+              serverInfo: { name: 'fm-rebuild', version: '0.1.0' },
+              instructions: `Authenticated native FileMaker access (browse, inspect, and record create/update/delete where authorized).\n\n${BEST_PRACTICES_INITIALIZE_INSTRUCTIONS}`,
+            },
+          });
         }
         case 'ping':
           return send(200, { jsonrpc: '2.0', id: body.id, result: {} });
+        case 'resources/list':
+          return send(200, { jsonrpc: '2.0', id: body.id, result: { resources: BEST_PRACTICES_RESOURCES } });
+        case 'resources/read': {
+          const p = body.params as { uri?: unknown } | undefined;
+          if (typeof p?.uri !== 'string' || !p.uri) return send(200, rpcError(body.id, -32602, 'resources/read requires a string uri'));
+          const content = readBestPracticesResource(p.uri);
+          if (!content) return send(200, rpcError(body.id, -32002, `Resource not found: ${p.uri}`));
+          return send(200, { jsonrpc: '2.0', id: body.id, result: { contents: [content] } });
+        }
+        case 'prompts/list':
+          return send(200, { jsonrpc: '2.0', id: body.id, result: { prompts: BEST_PRACTICES_PROMPTS } });
+        case 'prompts/get': {
+          const p = body.params as { name?: unknown; arguments?: unknown } | undefined;
+          if (typeof p?.name !== 'string' || !p.name) return send(200, rpcError(body.id, -32602, 'prompts/get requires a prompt name'));
+          const pArgs = p.arguments === undefined ? undefined : p.arguments;
+          if (pArgs !== undefined && (!pArgs || typeof pArgs !== 'object' || Array.isArray(pArgs))) {
+            return send(200, rpcError(body.id, -32602, 'prompts/get arguments must be an object'));
+          }
+          try {
+            const prompt = getBestPracticesPrompt(p.name, pArgs as Record<string, string | undefined> | undefined);
+            if (!prompt) return send(200, rpcError(body.id, -32602, `Unknown prompt: ${p.name}`));
+            return send(200, { jsonrpc: '2.0', id: body.id, result: prompt });
+          } catch (e) {
+            if (e instanceof UnknownBestPracticesTopicError) return send(200, rpcError(body.id, -32602, e.message));
+            throw e;
+          }
+        }
         case 'tools/list': {
           // Inspection and mutation tools are listed only for a principal that holds those admissions now.
           const lease = useBinding(this.s, binding, ctx, drop);
@@ -109,7 +155,7 @@ export class AgentRouter {
             const remote = isRemoteBinding(binding);
             const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
             const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly || remote, designWriteAllowed };
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly, designWriteAllowed };
             const canWrite = this.s.ops.writeAdmitted(rc);
             const canDesign = this.s.ops.designAdmitted(rc);
             const tools = [
@@ -160,6 +206,42 @@ export class AgentRouter {
                 const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
                 if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
                 data = verifyDesignState(root, lease.snapshot.designSchema());
+              } else if (p.name === 'export_solution_ddr') {
+                if (rawArgs.domains !== undefined) {
+                  if (!Array.isArray(rawArgs.domains) || !rawArgs.domains.every((d) => typeof d === 'string')) {
+                    throw new ClientError(400, 'invalid-request', 'domains must be an array of domain names');
+                  }
+                  const valid = new Set<string>(SOLUTION_DDR_DOMAINS);
+                  const bad = rawArgs.domains.find((d) => !valid.has(d));
+                  if (bad !== undefined) throw new ClientError(400, 'invalid-request', `unknown DDR domain: ${bad}`);
+                }
+                if (rawArgs.includeLayoutObjects !== undefined && typeof rawArgs.includeLayoutObjects !== 'boolean') {
+                  throw new ClientError(400, 'invalid-request', 'includeLayoutObjects must be a boolean');
+                }
+                if (rawArgs.includeScriptSteps !== undefined && typeof rawArgs.includeScriptSteps !== 'boolean') {
+                  throw new ClientError(400, 'invalid-request', 'includeScriptSteps must be a boolean');
+                }
+                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                data = exportSolutionDdr(root, lease.snapshot.designSchema(), {
+                  ...(rawArgs.domains !== undefined ? { domains: rawArgs.domains as SolutionDdrDomain[] } : {}),
+                  ...(rawArgs.includeLayoutObjects !== undefined ? { includeLayoutObjects: rawArgs.includeLayoutObjects as boolean } : {}),
+                  ...(rawArgs.includeScriptSteps !== undefined ? { includeScriptSteps: rawArgs.includeScriptSteps as boolean } : {}),
+                });
+              } else if (p.name === 'analyze_solution') {
+                if (rawArgs.scopes !== undefined) {
+                  if (!Array.isArray(rawArgs.scopes) || !rawArgs.scopes.every((s) => typeof s === 'string')) {
+                    throw new ClientError(400, 'invalid-request', 'scopes must be an array of analysis scope names');
+                  }
+                  const valid = new Set<string>(ANALYSIS_SCOPES);
+                  const bad = rawArgs.scopes.find((s) => !valid.has(s));
+                  if (bad !== undefined) throw new ClientError(400, 'invalid-request', `unknown analysis scope: ${bad}`);
+                }
+                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                data = analyzeSolution(root, lease.snapshot.designSchema(), {
+                  ...(rawArgs.scopes !== undefined ? { scopes: rawArgs.scopes as AnalysisScope[] } : {}),
+                });
               } else {
                 if (!Array.isArray(rawArgs.operations) || rawArgs.operations.length === 0) {
                   throw new ClientError(400, 'invalid-request', 'preview_design_transaction requires a non-empty operations array');
@@ -188,6 +270,10 @@ export class AgentRouter {
               }
               const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
               const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              if (buf.length > this.s.config.client.maxResponseBytes) {
+                throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; filter domains/scopes or omit layout objects / script steps`);
+              }
+              if (!leaseReleased) confirmBeforePublish(this.s, lease.snapshot, drop, binding);
               return send(200, buf);
             }
             if (REMOTE_RUNTIME_NAMES.has(p.name)) {
@@ -265,6 +351,10 @@ export class AgentRouter {
               }
               const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: binding.generation, data };
               const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              if (buf.length > this.s.config.client.maxResponseBytes) {
+                throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; filter domains/scopes or omit layout objects / script steps`);
+              }
+              if (!leaseReleased) confirmBeforePublish(this.s, lease.snapshot, drop, binding);
               return send(200, buf);
             }
             if (DESIGN_WRITE_NAMES.has(p.name)) {
@@ -336,7 +426,7 @@ export class AgentRouter {
             const remote = isRemoteBinding(binding);
             const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
             const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly || remote, designWriteAllowed };
+            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly, designWriteAllowed };
             const outcome = await callTool(this.s.ops, rc, binding, p.name, args as Record<string, unknown>);
             // The whole JSON-RPC response (text content + structuredContent + envelope) is serialized once, measured
             // in UTF-8 bytes and checked before commit; a two-phase view result is committed before these bytes are sent

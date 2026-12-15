@@ -262,14 +262,14 @@ export interface ViewRequest {
   pageSize: number;
 }
 
-export const createRecord = (id: string, tableId: number, values: Record<string, string | number | null>, transactionId?: string) =>
-  call<WriteRecordResult>('POST', `${db(id)}/records`, { tableId, values, ...(transactionId ? { transactionId } : {}) });
+export const createRecord = (id: string, tableId: number, values: Record<string, string | number | null>, transactionId?: string, layoutId?: number) =>
+  call<WriteRecordResult>('POST', `${db(id)}/records`, { tableId, values, ...(layoutId !== undefined ? { layoutId } : {}), ...(transactionId ? { transactionId } : {}) });
 
-export const updateRecord = (id: string, recordId: number, tableId: number, expectedModId: number, values: Record<string, string | number | null>, transactionId?: string) =>
-  call<WriteRecordResult>('PATCH', `${db(id)}/records/${recordId}`, { tableId, expectedModId, values, ...(transactionId ? { transactionId } : {}) });
+export const updateRecord = (id: string, recordId: number, tableId: number, expectedModId: number | undefined, values: Record<string, string | number | null>, transactionId?: string, layoutId?: number) =>
+  call<WriteRecordResult>('PATCH', `${db(id)}/records/${recordId}`, { tableId, ...(expectedModId !== undefined ? { expectedModId } : {}), values, ...(layoutId !== undefined ? { layoutId } : {}), ...(transactionId ? { transactionId } : {}) });
 
-export const deleteRecord = (id: string, recordId: number, tableId: number, expectedModId: number, transactionId?: string) =>
-  call<WriteRecordResult>('DELETE', `${db(id)}/records/${recordId}`, { tableId, expectedModId, ...(transactionId ? { transactionId } : {}) });
+export const deleteRecord = (id: string, recordId: number, tableId: number, expectedModId?: number, transactionId?: string, layoutId?: number) =>
+  call<WriteRecordResult>('DELETE', `${db(id)}/records/${recordId}`, { tableId, ...(expectedModId !== undefined ? { expectedModId } : {}), ...(layoutId !== undefined ? { layoutId } : {}), ...(transactionId ? { transactionId } : {}) });
 
 export interface DesignWriteResult {
   database: string;

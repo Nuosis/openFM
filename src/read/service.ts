@@ -17,6 +17,7 @@ import { authorize } from '../auth/authorize.ts';
 import { isFieldReadable, makeRecordViewFilter, tablePolicyOf } from '../auth/record-policy.ts';
 import { listLayouts, presentationAccess, renderModel, valueListFor, type PresentationAccess } from '../auth/presentation-policy.ts';
 import { CalcRefusal, evaluateField, evaluateText, truthy } from '../calc/evaluate.ts';
+import { prepare } from '../calc/capabilities.ts';
 import { summarize } from '../calc/summary.ts';
 import { display, displayTemporal } from '../calc/format.ts';
 import type { CalcContext } from '../calc/context.ts';
@@ -301,6 +302,54 @@ function ruleOutcome(env: Env, contextOcc: number, rec: NativeRecord, formula: s
   }
 }
 
+function authorizedResolver(env: Env): Resolver {
+  const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
+  const base = env.resolver;
+  if (!canView) return base;
+  return new Proxy(base, {
+    get(target, prop) {
+      if (prop === 'related') {
+        return (fromOcc: number, rec: NativeRecord, toOcc: number, cancel: Cancellation, budget: Budget, path?: number[]) => {
+          const toTable = target.tableOf(toOcc);
+          return target.related(fromOcc, rec, toOcc, cancel, budget, path).filter((r) => canView(toTable, r));
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
+function authorizeFormulaDeps(env: Env, text: string, contextOcc: number, seen = new Set<string>()): Cell | undefined {
+  const prep = prepare(env.ctx.snapshot, text, contextOcc);
+  if (prep.status !== 'supported') return { status: 'unsupported', reason: prep.reason };
+  for (const dep of prep.dependencies) {
+    if (!dep.global && dep.occurrenceId !== contextOcc) {
+      authorizeReach(env, contextOcc, dep.occurrenceId);
+    } else {
+      const d = authorize(env.ctx.principal, 'read', { database: env.ctx.snapshot.database, tableId: dep.tableId }, env.ctx.snapshot);
+      if (d.effect !== 'allow') return { status: 'denied', reason: 'dependency-denied' };
+    }
+    if (!isFieldReadable(tablePolicyOf(env.ctx.principal.profile, dep.tableId), dep.fieldId)) {
+      return { status: 'denied', reason: 'field-no-access' };
+    }
+    const f = env.resolver.field(dep.tableId, dep.fieldId);
+    if (f?.kind === 'calculation' && !f.stored && !f.global) {
+      const def = env.ctx.snapshot.fieldDefinitions().get(dep.tableId)?.get(dep.fieldId);
+      if (def?.calculation?.text) {
+        const subOcc = def.calculation.contextOccurrenceId ?? dep.occurrenceId;
+        const k = `${subOcc}:${dep.tableId}:${dep.fieldId}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          const sub = authorizeFormulaDeps(env, def.calculation.text, subOcc, seen);
+          if (sub) return sub;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: NativeRecord): RecordOut {
   const design = env.ctx.snapshot.presentation(env.ctx.cancellation).design(env.model.layoutId, env.ctx.cancellation);
   const formulas = design?.formulas;
@@ -313,10 +362,55 @@ function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: N
     if (o.hide.kind !== 'none' || cond || (hiddenAbove && (o.hide.kind !== 'none' || cond))) presentation.push(objectPresentation(o, own, cond, (f) => ruleOutcome(env, contextOcc, rec, f)));
     if (hidden) out.hidden.push(o.id);
     if (o.binding) out.cells[o.id] = hidden ? { status: 'hidden' } : fieldCell(env, o, contextOcc, rec);
+    if (!hidden && o.merges?.length) {
+      for (let i = 0; i < o.merges.length; i++) {
+        const m = o.merges[i];
+        if (m.binding) out.cells[`m:${o.id}:${i}`] = fieldCell(env, { ...o, binding: m.binding }, contextOcc, rec);
+      }
+    }
+    if (!hidden && o.web?.dynamic) {
+      const wf = formulas?.get(o.id)?.webUrl;
+      if (wf) {
+        out.cells[`web:${o.id}`] = guard(() => {
+          const blocked = authorizeFormulaDeps(env, wf, contextOcc);
+          if (blocked) return blocked;
+          const webCtx: CalcContext = { ...calcCtx(env, contextOcc, rec), resolver: authorizedResolver(env) };
+          const val = evaluateText(webCtx, wf);
+          return cellOf(val, o, undefined, env.ctx.snapshot.catalog().dateOrder);
+        });
+      }
+    }
     if (o.portal) return; // portal rows come from readPortal
     for (const c of o.children ?? []) visit(c, hidden);
   };
   for (const o of objects) visit(o, false);
+  if (contextOcc === env.model.occurrenceId) {
+    for (const p of env.model.parts) {
+      const bf = p.breakField;
+      if (!bf) continue;
+      const key = `break:${bf.occurrenceId}:${bf.fieldId}`;
+      if (key in out.cells) continue;
+      out.cells[key] = guard(() => {
+        const path = bf.occurrenceId === contextOcc ? [] : authorizeReach(env, contextOcc, bf.occurrenceId);
+        const table = env.resolver.tableOf(bf.occurrenceId);
+        const auth = authorize(env.ctx.principal, 'read', { database: env.ctx.snapshot.database, tableId: table }, env.ctx.snapshot);
+        if (auth.effect !== 'allow' || !isFieldReadable(tablePolicyOf(env.ctx.principal.profile, table), bf.fieldId)) {
+          return { status: 'denied', reason: 'field-no-access' };
+        }
+        const f = env.resolver.field(table, bf.fieldId);
+        const cap = f ? fieldCapability(f) : { status: 'unsupported' as const, reason: 'field-missing' };
+        const fakeObj: RenderObject = {
+          id: -1,
+          kind: 'field',
+          bounds: { top: 0, left: 0, bottom: 0, right: 0 },
+          hide: { kind: 'none' },
+          capability: cap,
+          binding: { occurrenceId: bf.occurrenceId, fieldId: bf.fieldId, tableId: table, path, repetition: 1, repetitions: 1, capability: cap },
+        };
+        return fieldCell(env, fakeObj, contextOcc, rec);
+      });
+    }
+  }
   if (presentation.length) out.presentation = presentation;
   return out;
 }

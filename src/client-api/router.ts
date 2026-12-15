@@ -5,7 +5,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { authenticate, type Credentials, type Principal } from '../auth/accounts.ts';
 import { authorize } from '../auth/authorize.ts';
+import { designAdmission } from '../auth/presentation-policy.ts';
+import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
 import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
+import { buildRelationshipGraphData, buildScriptDetail, buildScriptsWorkspaceData } from '../read/graph-layout.ts';
 import type { Host } from '../native/host.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
@@ -707,7 +710,7 @@ export class ClientRouter {
     };
     try {
       const isConfigReadOnly = this.s.config.readOnly === true || (!isRemoteBinding(binding) && this.s.host.config(binding.database)?.readOnly === true);
-      const isReadOnly = isRemoteBinding(binding) || isConfigReadOnly;
+      const isReadOnly = isConfigReadOnly;
       const rc: ReadRequestContext = {
         snapshot: lease.snapshot,
         principal: binding.principal,
@@ -735,8 +738,8 @@ export class ClientRouter {
         this.checkOrigin(req);
         if (!this.s.sessions.checkCsrf(session, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
       }
-      if (isRemoteBinding(binding) && (resource === 'records' || resource === 'scripts')) {
-        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server record/script execution routes are not yet enabled');
+      if (isRemoteBinding(binding) && resource === 'scripts') {
+        throw new ClientError(403, 'capability-unsupported', 'Remote FileMaker Server layout-button script execution is not yet enabled on this route');
       }
       if (resource === 'records') {
         if (method === 'POST' && segs.length === 3) {
@@ -933,6 +936,53 @@ export class ClientRouter {
       if (resource === 'layouts' && segs.length === 3 && method === 'GET') return out(await this.s.ops.layouts(rc));
       if (resource === 'layouts' && segs.length === 4 && method === 'GET') return out(await this.s.ops.describeLayout(rc, intId(id, 'layoutId')));
       if (resource === 'themes' && segs.length === 4 && method === 'GET') return out(await this.s.ops.theme(rc, intId(id, 'themeId')));
+      if (resource === 'graph' && segs.length === 3 && method === 'GET') {
+        this.s.ops.access(rc);
+        const isCustom = binding.principal.profile.kind === 'custom';
+        let scopeOpt: { occurrenceIds?: ReadonlySet<number> } | undefined;
+        if (isCustom) {
+          const cat = lease.snapshot.catalog();
+          const visibleTables = new Set(
+            cat.tables
+              .filter((t) => authorize(binding.principal, 'read', { database: lease.snapshot.database, tableId: t.id }, lease.snapshot).effect === 'allow')
+              .map((t) => t.id),
+          );
+          scopeOpt = { occurrenceIds: new Set(cat.occurrences.filter((o) => visibleTables.has(o.tableId)).map((o) => o.id)) };
+        }
+        const graph = buildRelationshipGraphData(lease.snapshot, scopeOpt);
+        if (isCustom) {
+          const occTable = new Map<number, number | null>();
+          for (const occ of graph.occurrences) {
+            occTable.set(occ.id, occ.baseTableId);
+            if (occ.baseTableId !== null) {
+              const tp = tablePolicyOf(binding.principal.profile, occ.baseTableId);
+              occ.fields = occ.fields.filter((f) => isFieldReadable(tp, f.id));
+            }
+          }
+          const fieldAllowed = (occId: number, fieldId: number): boolean => {
+            const tid = occTable.get(occId);
+            if (tid === null || tid === undefined) return true;
+            return isFieldReadable(tablePolicyOf(binding.principal.profile, tid), fieldId);
+          };
+          graph.relationships = graph.relationships.filter((rel) =>
+            rel.predicates.every((p) => fieldAllowed(rel.leftOccurrenceId, p.leftFieldId) && fieldAllowed(rel.rightOccurrenceId, p.rightFieldId)),
+          );
+        }
+        return out(graph);
+      }
+      if (resource === 'scripts-workspace' && method === 'GET') {
+        const adm = designAdmission(lease.snapshot, binding.principal);
+        if (!adm.ok) {
+          if (adm.status === 410) throw new ClientError(410, 'stale-generation', 'The file changed since you signed in; sign in again');
+          throw denied('Script inspection is not permitted for this account');
+        }
+        if (segs.length === 3) return out(buildScriptsWorkspaceData(lease.snapshot));
+        if (segs.length === 4) {
+          const detail = buildScriptDetail(lease.snapshot, intId(id, 'scriptId'));
+          if (!detail) throw notFound('No such script');
+          return out(detail);
+        }
+      }
       if (resource === 'inspect' && id === 'scripts' && segs.length === 4 && method === 'GET') {
         return out(this.s.ops.listScripts(rc, url.searchParams.get('cursor') ?? undefined));
       }

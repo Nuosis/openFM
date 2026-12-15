@@ -9,6 +9,12 @@ import { applyBox, stylePart } from './theme.ts';
 
 type DrawObject = (host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx?: number, dy?: number) => void;
 
+/** Portal row records → the portal object and the parent record they were drawn for (merge fallback, row edits). */
+const rowContext = new WeakMap<RecordData, { portal: any; parent: RecordData }>();
+export function portalRowOf(row: RecordData | undefined): { portal: any; parent: RecordData } | undefined {
+  return row ? rowContext.get(row) : undefined;
+}
+
 const portalKey = (env: RenderEnv, recordId: number, objectId: number) => `${env.view.viewId}|${env.view.revision ?? ''}|${recordId}|${objectId}`;
 
 async function load(env: RenderEnv, recordId: number, objectId: number, more: boolean): Promise<void> {
@@ -50,6 +56,7 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
   applyBox(box, stylePart(obj.resolvedStyle, 'self'));
   const rowStyle = stylePart(obj.resolvedStyle, 'row');
   const altStyle = stylePart(obj.resolvedStyle, 'row_alt') ?? rowStyle;
+  const activeStyle = stylePart(obj.resolvedStyle, 'row_active');
   let st: PortalState | undefined;
   if (rec && env.view.viewId) {
     const key = portalKey(env, rec.recordId, obj.id);
@@ -61,6 +68,31 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
     box.dataset.parentRecordId = String(rec.recordId);
   }
   const rows = st?.rows ?? [];
+  // Selected row: the row record id, kept per portal object in the view's panel map so a redraw keeps it.
+  const selectedId = env.view.tabs.get(obj.id);
+  const canDelete = !!(desc.allowDelete && env.deletePortalRow && rec);
+  const select = (i: number) => {
+    const r = rows[i];
+    if (!r) return;
+    env.view.tabs.set(obj.id, r.recordId);
+    env.rerender();
+    (document.querySelector(`.fm-portal[data-object-id="${obj.id}"]`) as HTMLElement | null)?.focus();
+  };
+  const remove = (r: RecordData) => {
+    if (!rec || !env.deletePortalRow) return;
+    env.deletePortalRow(obj, rec.recordId, r.recordId);
+  };
+  box.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.target !== box) return;
+    const at = rows.findIndex((r) => r.recordId === selectedId);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      select(at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1))));
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && canDelete && at >= 0) {
+      e.preventDefault();
+      remove(rows[at]);
+    }
+  });
   const inner = h('div', { class: 'fm-portal-rows' });
   inner.style.height = `${Math.max(height, rows.length * rowH + (st?.next ? rowH : 0))}px`;
   for (let i = 0; i < Math.max(visibleRows, rows.length); i++) {
@@ -68,13 +100,31 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
     place(row, 0, i * rowH, width, rowH);
     applyBox(row, i % 2 ? altStyle : rowStyle);
     const r = rows[i];
-    if (r) row.dataset.recordId = String(r.recordId);
+    const selected = !!r && r.recordId === selectedId;
+    if (r) {
+      row.dataset.recordId = String(r.recordId);
+      row.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected) {
+        row.classList.add('fm-portal-row-active');
+        applyBox(row, activeStyle);
+      }
+    }
     inner.append(row);
     if (!r) continue;
+    if (rec) rowContext.set(r, { portal: obj, parent: rec });
     // Row objects are laid out relative to the first row; shift each row down by its index.
     const host = h('div', { class: 'fm-portal-cells' });
     place(host, 0, i * rowH, width, rowH);
     for (const child of obj.children ?? []) drawObject(host, child, r, env, obj.bounds.left, obj.bounds.top);
+    host.addEventListener('click', (e: Event) => {
+      if (selected || (e.target as HTMLElement).closest('input, textarea, select, button, a')) return;
+      select(i);
+    });
+    if (selected && canDelete) {
+      const del = h('button', { type: 'button', class: 'fm-portal-row-delete', 'aria-label': 'Delete row', title: 'Delete row', text: '×', onclick: (e: Event) => { e.stopPropagation(); remove(r); } });
+      place(del, Math.max(0, width - 22), 2, 18, Math.max(0, Math.min(18, rowH - 4)));
+      host.append(del);
+    }
     inner.append(host);
   }
   if (st?.next) {
@@ -83,6 +133,12 @@ export function drawPortal(obj: any, rec: RecordData | undefined, env: RenderEnv
     inner.append(btn);
   }
   box.append(inner);
+  // Keep the selected row in view when the portal scrolls.
+  const selIndex = rows.findIndex((r) => r.recordId === selectedId);
+  if (desc.scrolling && selIndex >= 0) queueMicrotask(() => {
+    const top = selIndex * rowH;
+    if (top < box.scrollTop || top + rowH > box.scrollTop + height) box.scrollTop = Math.max(0, top - (height - rowH) / 2);
+  });
   if (st) {
     const countText = st.status === 'loading' ? '…' : st.status === 'unavailable' ? '⚠' : `${rows.length}${st.total !== undefined ? ` of ${st.total}` : st.next ? '+' : ''}`;
     const badge = h('span', { class: 'fm-portal-count', 'aria-live': 'polite', text: countText });

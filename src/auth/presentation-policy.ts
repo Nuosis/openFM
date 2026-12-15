@@ -183,6 +183,9 @@ export function renderModel(snapshot: Snapshot, access: PresentationAccess, layo
       out.binding = filterBinding(o.binding);
       if (out.binding.capability.status === 'denied') out.capability = out.binding.capability;
     }
+    if (o.merges) {
+      out.merges = o.merges.map((m) => (m.binding ? { ...m, binding: filterBinding(m.binding) } : m));
+    }
     if (o.portal) {
       out.portal = filterPortal(o.portal);
       if (out.portal.capability.status === 'denied') out.capability = out.portal.capability;

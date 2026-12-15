@@ -22,9 +22,11 @@ export function bindingCapabilities(binding: Binding, localReadOnly: boolean): B
     return {
       sourceKind: 'fms-wire',
       sourceLabel: binding.sourceLabel,
-      readOnly: true,
-      writes: false,
-      scripts: false,
+      readOnly: localReadOnly,
+      // Record CRUD and script execution go through FMS's Data API / OData (src/fms-wire/remote-runtime.ts), where
+      // FileMaker Server enforces the account's privileges. Design writes stay MCP-only; the browser UI never edits design.
+      writes: !localReadOnly,
+      scripts: !localReadOnly,
       designWrites: binding.principal.privilegeSetId === 1,
     };
   }

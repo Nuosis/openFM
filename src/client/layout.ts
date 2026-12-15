@@ -1,12 +1,26 @@
-// Native layout renderer: draws a RenderModel (geometry, parts, objects, bindings, portals, tab panels) for the
-// current record. Field controls are read-only. Objects the client cannot show faithfully become a capability notice
-// in the object's own bounds; nothing is replaced with sample-specific content.
+// Native layout renderer: draws a RenderModel (geometry, parts, objects, bindings, portals, tab panels, popovers,
+// slide controls, button bars, web viewer cards, sub-summary bands) for the current record. Fields are read-only
+// unless the env admits writes. Objects the client cannot show faithfully become a capability notice in the object's
+// own bounds; nothing is replaced with sample-specific content.
 import type { RecordData } from './api.ts';
 import { h, place } from './dom.ts';
 import { rawText, show, type NumberFormat } from './format.ts';
-import { drawPortal } from './portal.ts';
+import { drawPortal, portalRowOf } from './portal.ts';
 import { labelKey, type FileState, type ViewState } from './state.ts';
-import { applyBox, applyFill, applyResolved, applyText, stylePart } from './theme.ts';
+import { applyBox, applyFill, applyResolved, applyText, stylePart, withOverlay } from './theme.ts';
+
+export type ChoiceDisplay = 'checkbox' | 'radio' | 'dropdown' | 'popup';
+
+export interface ChoiceControlArgs {
+  display: ChoiceDisplay;
+  fieldId: number;
+  recordId: number;
+  value: string;
+  entries: ReadonlyArray<{ value: string; display: string }>;
+  label: string;
+  dirty: boolean;
+  onChange: (nextValue: string, el: HTMLElement) => void;
+}
 
 export interface RenderEnv {
   dbId: string;
@@ -23,6 +37,16 @@ export interface RenderEnv {
   saveRecord?(recordId?: number): void;
   /** Execute a supported Perform Script button object on the layout (C3). */
   runButton?(obj: any, recordId?: number): void;
+  /** Go to Layout button: switch the window to this layout. */
+  navigateLayout?: (layoutId: number) => void;
+  /** Go to Related Record button: `obj.action.navigation` names the occurrence and optional target layout. */
+  openRelated?: (obj: any, recordId?: number) => void;
+  /** Editable checkbox/radio/drop-down/pop-up control (record-controls.ts); the built-in control is used when absent. */
+  renderChoiceControl?: (args: ChoiceControlArgs) => HTMLElement;
+  /** Edit one field of a portal row (the hook owns persistence and redraw). */
+  editPortalRow?: (portal: any, parentRecordId: number, rowRecordId: number, fieldId: number, value: string, el: HTMLElement) => void;
+  /** Delete a portal row (only offered when the portal allows deletion; the hook confirms with the user). */
+  deletePortalRow?: (portal: any, parentRecordId: number, rowRecordId: number) => void;
 }
 
 const REASONS: Record<string, string> = {
@@ -39,6 +63,11 @@ const REASONS: Record<string, string> = {
   'conditional-formatting': 'Conditional formatting is not supported yet; content withheld',
   'formatting-unsupported': 'Conditional formatting is not supported here; base style shown',
   'formatting-error': 'Conditional formatting failed; base style shown',
+  'navigation-unavailable': 'This button’s navigation is not available here',
+  'web-viewer-address-unavailable': 'The web address is not available',
+  'sub-summary-total': 'Group totals are not calculated yet',
+  'merge-field-missing': 'A merged field no longer exists',
+  'merge-occurrence-missing': 'A merged field’s table occurrence no longer exists',
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -72,6 +101,60 @@ function valueOf(rec: RecordData | undefined, obj: any): unknown {
   return rec.cells[String(obj.id)];
 }
 
+// ---- merge fields ----
+
+/** Object ids by bound field (labelKey), per model: where a record's cell for a merged field can be found. */
+const bindingIndexes = new WeakMap<object, Map<string, number[]>>();
+function bindingIndex(model: any): Map<string, number[]> {
+  let idx = bindingIndexes.get(model);
+  if (!idx) {
+    idx = new Map();
+    for (const o of walk(model.objects)) {
+      const b = o.binding;
+      if (!b || (b.repetition ?? 1) !== 1) continue;
+      const k = labelKey(b.occurrenceId, b.fieldId);
+      idx.set(k, [...(idx.get(k) ?? []), o.id]);
+    }
+    bindingIndexes.set(model, idx);
+  }
+  return idx;
+}
+
+/** A record's value for a field: an explicit cell `key`, else the cell of any object bound to that field. */
+function fieldValue(rec: RecordData | undefined, env: RenderEnv, occurrenceId: number, fieldId: number, key?: string): unknown {
+  for (let r = rec; r; r = portalRowOf(r)?.parent) {
+    if (key && key in r.cells) return r.cells[key];
+    for (const id of bindingIndex(env.view.model).get(labelKey(occurrenceId, fieldId)) ?? []) {
+      const v = r.cells[String(id)];
+      if (v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
+/** Display text of a cell for interpolation ('' for empty, hidden, concealed or refused cells). */
+function cellText(v: unknown): string | undefined {
+  if (v === undefined) return undefined;
+  const first = (v as { repetitions?: unknown[] } | null)?.repetitions?.[0] ?? v;
+  const st = (first as { status?: string } | null)?.status;
+  if (st === 'hidden' || st === 'concealed') return '';
+  const s = show(first, undefined);
+  return s.ok ? s.text : '';
+}
+
+/** `obj.text` with its merge tokens filled from the record (or portal row, then its parent record). */
+export function mergedText(obj: any, rec: RecordData | undefined, env: RenderEnv): { text: string; gaps: string[] } {
+  let text: string = obj.text ?? '';
+  const gaps: string[] = [];
+  (obj.merges ?? []).forEach((m: any, i: number) => {
+    let value: string | undefined;
+    if (m.binding && m.binding.capability?.status === 'supported') value = cellText(fieldValue(rec, env, m.binding.occurrenceId, m.binding.fieldId, `m:${obj.id}:${i}`));
+    if (value === undefined) gaps.push(m.reason ?? (rec ? 'merge-value-not-sent' : 'no-record'));
+    text = text.split(m.token).join(value ?? '');
+  });
+  return { text, gaps };
+}
+
 const isHidden = (v: unknown) => !!v && typeof v === 'object' && (v as { status?: string }).status === 'hidden';
 
 /** Notice box occupying an object's bounds. */
@@ -103,15 +186,114 @@ function listEntries(env: RenderEnv, listId: number | undefined) {
   return listId === undefined ? undefined : env.view.lists.get(listId);
 }
 
-function isEditableScalarField(obj: any, rec: RecordData | undefined, env: RenderEnv): { fieldId: number; type: string; multiline: boolean } | undefined {
-  if (!env.editField || !rec) return undefined;
+interface EditTarget {
+  fieldId: number;
+  type: string;
+  multiline: boolean;
+  recordId: number;
+  dirty: boolean;
+  /** Text shown in the control (pending draft, else the stored value). */
+  current: string;
+  write(value: string, el: HTMLElement): void;
+  save(): void;
+}
+
+function scalarField(env: RenderEnv, tableId: number | undefined, fieldId: number): any {
+  const field = env.file.tables.find((t) => t.id === tableId)?.fields?.find((f: any) => f.id === fieldId);
+  return field && field.kind === 'normal' && !field.global && (field.repetitions ?? 1) === 1 && field.type !== 'container' ? field : undefined;
+}
+
+/** Where an edit of this field control goes: the current record (draft) or a portal row (env hook); else read-only. */
+function editTarget(obj: any, rec: RecordData | undefined, env: RenderEnv, v: unknown): EditTarget | undefined {
   const b = obj.binding;
-  if (!b || b.occurrenceId !== env.view.model.occurrenceId || (b.repetitions ?? 1) !== 1 || obj.concealed || obj.portal) return undefined;
-  const table = env.file.tables.find((t) => t.id === env.view.model.tableId);
-  const field = table?.fields?.find((f: any) => f.id === b.fieldId);
-  if (!field || field.kind !== 'normal' || field.global || (field.repetitions ?? 1) !== 1 || field.type === 'container') return undefined;
-  const height = obj.bounds.bottom - obj.bounds.top;
-  return { fieldId: field.id, type: field.type, multiline: height > 34 };
+  if (!rec || !b || (b.repetitions ?? 1) !== 1 || obj.concealed || obj.portal) return undefined;
+  const multiline = obj.bounds.bottom - obj.bounds.top > 34;
+  const row = portalRowOf(rec);
+  if (row) {
+    if (!env.editPortalRow || b.occurrenceId !== row.portal.portal?.occurrenceId) return undefined;
+    const field = scalarField(env, row.portal.portal?.tableId, b.fieldId);
+    if (!field) return undefined;
+    return {
+      fieldId: field.id, type: field.type, multiline, recordId: rec.recordId, dirty: false, current: rawText(v) ?? '',
+      write: (value, el) => env.editPortalRow!(row.portal, row.parent.recordId, rec.recordId, field.id, value, el),
+      save: () => env.saveRecord?.(row.parent.recordId),
+    };
+  }
+  if (!env.editField || b.occurrenceId !== env.view.model.occurrenceId) return undefined;
+  const field = scalarField(env, env.view.model.tableId, b.fieldId);
+  if (!field) return undefined;
+  const recId = rec.recordId;
+  const dirty = env.view.draftRecordId === recId && env.view.draft.has(field.id);
+  return {
+    fieldId: field.id, type: field.type, multiline, recordId: recId, dirty,
+    current: dirty ? (env.view.draft.get(field.id) ?? '') : (rawText(v) ?? ''),
+    write: (value, el) => env.editField!(recId, field.id, value, el),
+    save: () => env.saveRecord?.(recId),
+  };
+}
+
+const LINE = /\r\n|\r|\n/;
+
+/** Built-in editable checkbox set, radio set, pop-up menu or drop-down list (when env.renderChoiceControl is absent). */
+function builtInChoice(a: ChoiceControlArgs): HTMLElement {
+  const known = new Set(a.entries.map((e) => e.value));
+  if (a.display === 'popup') {
+    const sel = h('select', { class: `fm-field fm-popup fm-editable${a.dirty ? ' fm-dirty' : ''}`, 'aria-label': a.label, 'data-field-id': a.fieldId, 'data-record-id': a.recordId }) as HTMLSelectElement;
+    sel.append(h('option', { value: '', text: '' }));
+    if (a.value && !known.has(a.value)) sel.append(h('option', { value: a.value, text: a.value }));
+    for (const e of a.entries) sel.append(h('option', { value: e.value, text: e.display }));
+    sel.value = a.value;
+    sel.addEventListener('change', () => a.onChange(sel.value, sel));
+    return sel;
+  }
+  if (a.display === 'dropdown') {
+    const id = `fm-dl-${a.fieldId}-${a.recordId}-${Math.random().toString(36).slice(2, 8)}`;
+    const input = h('input', { type: 'text', class: 'fm-editable', list: id, 'aria-label': a.label, autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement;
+    input.value = a.value;
+    input.style.width = '100%';
+    input.style.height = '100%';
+    const dl = h('datalist', { id });
+    for (const e of a.entries) dl.append(h('option', { value: e.value, label: e.display === e.value ? undefined : e.display }));
+    const wrap = h('div', { class: `fm-field fm-dropdown${a.dirty ? ' fm-dirty' : ''}`, 'data-field-id': a.fieldId, 'data-record-id': a.recordId }, input, dl);
+    input.addEventListener('input', () => a.onChange(input.value, wrap));
+    return wrap;
+  }
+  const radio = a.display === 'radio';
+  const chosen = new Set(a.value.split(LINE).filter((x) => x !== ''));
+  const group = h('div', { class: `fm-field fm-choices fm-editable${a.dirty ? ' fm-dirty' : ''}`, role: radio ? 'radiogroup' : 'group', 'aria-label': a.label, 'data-field-id': a.fieldId, 'data-record-id': a.recordId });
+  const name = `fm-r-${a.fieldId}-${a.recordId}-${Math.random().toString(36).slice(2, 8)}`;
+  const inputs: HTMLInputElement[] = [];
+  const emit = () => {
+    const picked = inputs.filter((i) => i.checked).map((i) => i.value);
+    // Values not in the list stay stored (FileMaker keeps them); checkbox values are return-separated.
+    const extra = radio ? [] : [...chosen].filter((x) => !known.has(x));
+    a.onChange(radio ? (picked[0] ?? '') : [...picked, ...extra].join('\r'), group);
+  };
+  for (const e of a.entries) {
+    const input = h('input', { type: radio ? 'radio' : 'checkbox', name: radio ? name : undefined, value: e.value, checked: chosen.has(e.value) }) as HTMLInputElement;
+    input.addEventListener('change', emit);
+    inputs.push(input);
+    group.append(h('label', { class: 'fm-choice' }, input, h('span', { text: e.display })));
+  }
+  for (const x of chosen) if (!known.has(x)) group.append(h('span', { class: 'fm-choice-extra', text: x }));
+  return group;
+}
+
+function choiceControl(obj: any, target: EditTarget, list: { entries: any[] }, env: RenderEnv, label: string): HTMLElement {
+  const display = obj.display as ChoiceDisplay;
+  const args: ChoiceControlArgs = {
+    display, fieldId: target.fieldId, recordId: target.recordId, value: target.current,
+    entries: list.entries.filter((e: any) => !e.separator).map((e: any) => ({ value: e.value, display: e.display })),
+    label, dirty: target.dirty, onChange: (next, el) => target.write(next, el),
+  };
+  const el = env.renderChoiceControl ? env.renderChoiceControl(args) : builtInChoice(args);
+  el.addEventListener('keydown', (e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      target.save();
+    }
+  });
+  return el;
 }
 
 /** One repetition of a field control. */
@@ -122,24 +304,24 @@ function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?:
   const empty = v === undefined;
   const problem = !empty && !shown.ok ? shown.reason : undefined;
   const display = obj.display ?? 'edit';
-  const editable = !problem ? isEditableScalarField(obj, rec, env) : undefined;
-  if (editable && rec && (display === 'edit' || display === 'dropdown' || display === 'popup' || !display)) {
-    const recId = rec.recordId;
-    const ownsDraft = env.view.draftRecordId === recId;
-    const hasDraft = ownsDraft && env.view.draft.has(editable.fieldId);
-    const currentText = hasDraft ? (env.view.draft.get(editable.fieldId) ?? '') : (rawText(v) ?? '');
+  const editable = !problem ? editTarget(obj, rec, env, v) : undefined;
+  const choice = display === 'checkbox' || display === 'radio' || display === 'dropdown' || display === 'popup';
+  if (editable && choice && list?.status === 'ready') return choiceControl(obj, editable, list, env, label);
+  if (editable && (display === 'edit' || display === 'dropdown' || display === 'popup')) {
+    const recId = editable.recordId;
+    const cls = `fm-field fm-editable${editable.dirty ? ' fm-dirty' : ''}`;
     const ctrl = editable.multiline
-      ? (h('textarea', { class: `fm-field fm-editable${hasDraft ? ' fm-dirty' : ''}`, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
-      : (h('input', { type: 'text', class: `fm-field fm-editable${hasDraft ? ' fm-dirty' : ''}`, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
-    ctrl.value = currentText;
-    ctrl.addEventListener('input', () => env.editField!(recId, editable.fieldId, ctrl.value, ctrl));
+      ? (h('textarea', { class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
+      : (h('input', { type: 'text', class: cls, 'aria-label': label, 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
+    ctrl.value = editable.current;
+    ctrl.addEventListener('input', () => editable.write(ctrl.value, ctrl));
     ctrl.addEventListener('keydown', (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        env.saveRecord?.(recId);
-      } else if (!editable.multiline && e.key === 'Enter' && env.view.draftRecordId === recId && env.view.draft.size > 0) {
+        editable.save();
+      } else if (!editable.multiline && e.key === 'Enter' && (portalRowOf(rec) || (env.view.draftRecordId === recId && env.view.draft.size > 0))) {
         e.preventDefault();
-        env.saveRecord?.(recId);
+        editable.save();
       }
     });
     return ctrl;
@@ -292,6 +474,7 @@ export function drawObject(host: HTMLElement, obj: any, rec: RecordData | undefi
   if (!p.visible) return;
   const before = host.childElementCount;
   drawVisible(host, p.obj, rec, env, dx, dy);
+  if (dx === 0 && host.classList.contains('fm-canvas')) anchor(host, before, obj);
   if (p.failure && host.childElementCount > before) {
     const mark = formattingMark(obj, p.failure, env);
     mark.style.left = `${obj.bounds.right - dx - 14}px`;
@@ -315,7 +498,10 @@ export function presentationOf(obj: any, rec: RecordData | undefined): { visible
   if (pres && pres.visibility !== 'visible') return { visible: false, obj };
   if (rec?.hidden.has(obj.id) || isHidden(valueOf(rec, obj))) return { visible: false, obj };
   const status = pres?.formattingStatus?.status;
-  const styled = pres?.style && status === 'applied' ? { ...obj, resolvedStyle: pres.style } : obj;
+  let styled = pres?.style && status === 'applied' ? { ...obj, resolvedStyle: pres.style } : obj;
+  // A simple server-evaluated overlay ({ fillColor, textColor, bold, italic, underline }) for this record only.
+  const overlay = (rec as { conditionalStyles?: Record<string, unknown> } | undefined)?.conditionalStyles?.[String(obj.id)];
+  if (overlay) styled = { ...styled, resolvedStyle: withOverlay(styled.resolvedStyle, overlay) };
   return status === 'unsupported' || status === 'error' ? { visible: true, obj: styled, failure: { status, reason: pres.formattingStatus.reason } } : { visible: true, obj: styled };
 }
 
@@ -327,6 +513,204 @@ function formattingMark(obj: any, failure: { status: string; reason?: string }, 
   return h('button', { type: 'button', class: 'fm-format-mark', title: full, 'aria-label': full, 'data-object-id': obj.id, 'data-formatting': failure.status, text: '⚠', onclick: (e: Event) => { e.stopPropagation(); env.notice(full); } });
 }
 
+// ---- responsive anchoring ----
+// Objects anchored right keep their distance to the canvas's right edge; anchored left and right they stretch. The
+// canvas grows past the layout width only when some object is anchored right (see renderLayout).
+const layoutWidths = new WeakMap<HTMLElement, number>();
+
+function anchor(host: HTMLElement, from: number, obj: any): void {
+  const lw = layoutWidths.get(host);
+  const a = obj.anchors;
+  if (lw === undefined || !a?.right) return;
+  const right = `${Math.max(0, lw - obj.bounds.right)}px`;
+  for (let i = from; i < host.childElementCount; i++) {
+    const el = host.children[i] as HTMLElement;
+    if (el.dataset.objectId !== String(obj.id)) continue;
+    el.style.right = right;
+    if (a.left) el.style.width = 'auto';
+    else el.style.left = 'auto';
+  }
+}
+
+function hasRightAnchor(objects: any[] | undefined): boolean {
+  return (objects ?? []).some((o) => o.anchors?.right);
+}
+
+// ---- buttons, button bars, popovers, slide controls, web viewers ----
+
+/** Click behavior of a supported button, or the reason it cannot act here. */
+function buttonAction(obj: any, rec: RecordData | undefined, env: RenderEnv): { run?: () => void; title?: string; reason?: string } {
+  const a = obj.action;
+  if (!a) return {};
+  if (a.step === 'Perform Script' && a.scriptId !== undefined) {
+    return env.runButton ? { run: () => env.runButton!(obj, rec?.recordId), title: a.scriptName ? `Run script: ${a.scriptName}` : undefined } : { reason: 'script-action-not-run' };
+  }
+  const nav = a.navigation;
+  if (nav?.kind === 'layout') return env.navigateLayout ? { run: () => env.navigateLayout!(nav.layoutId) } : { reason: 'navigation-unavailable' };
+  if (nav?.kind === 'related') return env.openRelated ? { run: () => env.openRelated!(obj, rec?.recordId) } : { reason: 'navigation-unavailable' };
+  return { reason: 'script-action-not-run' };
+}
+
+function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, extra: Record<string, string | undefined> = {}): void {
+  const act = buttonAction(obj, rec, env);
+  if (act.reason) return void host.append(unavailable(obj, act.reason, env, dx, dy));
+  const label = obj.merges ? mergedText(obj, rec, env).text : (obj.text || obj.name || obj.action?.scriptName || '');
+  const el = h('button', {
+    type: 'button', class: 'fm-obj fm-button', 'data-object-id': obj.id,
+    ...(obj.action?.scriptId !== undefined ? { 'data-script-id': String(obj.action.scriptId) } : {}),
+    ...(obj.action?.navigation ? { 'data-navigation': obj.action.navigation.kind } : {}),
+    ...(obj.name ? { 'data-object-name': obj.name } : {}),
+    ...(act.title ? { title: act.title } : {}),
+    ...(!label ? { 'aria-label': obj.name || obj.action?.step || 'Button' } : {}),
+    ...extra,
+    text: label,
+    onclick: (e: Event) => { e.stopPropagation(); act.run?.(); },
+  });
+  applyResolved(el, obj.resolvedStyle);
+  host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
+}
+
+function drawButtonBar(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
+  const bar = h('div', { class: 'fm-obj fm-buttonbar', role: 'group', 'data-object-id': obj.id, ...(obj.name ? { 'aria-label': obj.name } : {}) });
+  applyBox(bar, stylePart(obj.resolvedStyle, 'self'));
+  host.append(place(bar, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
+  for (const seg of obj.children ?? []) {
+    const p = presentationOf(seg, rec);
+    if (!p.visible) continue;
+    if (p.obj.capability?.status !== 'supported') { host.append(unavailable(p.obj, p.obj.capability?.reason, env, dx, dy)); continue; }
+    const active = seg.id === obj.activeSegmentId;
+    drawButton(host, p.obj, rec, env, dx, dy, { 'aria-pressed': active ? 'true' : 'false', class: `fm-obj fm-button fm-segment${active ? ' fm-segment-active' : ''}` });
+  }
+}
+
+const openPopovers = (env: RenderEnv) => new Set(env.view.tabs.values());
+
+function drawPopoverButton(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
+  const popover = (obj.children ?? []).find((c: any) => c.id === obj.popoverId) ?? walk(env.view.model.objects).find((c) => c.id === obj.popoverId);
+  const open = !!popover && env.view.tabs.get(obj.id) === popover.id;
+  const label = obj.merges ? mergedText(obj, rec, env).text : (obj.text || obj.name || '');
+  const toggle = () => {
+    if (!popover) return;
+    if (open) env.view.tabs.delete(obj.id);
+    else env.view.tabs.set(obj.id, popover.id);
+    env.rerender();
+    (document.querySelector(open ? `.fm-popover-button[data-object-id="${obj.id}"]` : `.fm-popover[data-object-id="${popover.id}"]`) as HTMLElement | null)?.focus();
+  };
+  const btn = h('button', {
+    type: 'button', class: 'fm-obj fm-button fm-popover-button', 'data-object-id': obj.id, 'aria-haspopup': 'dialog', 'aria-expanded': open ? 'true' : 'false',
+    ...(!label ? { 'aria-label': obj.name || 'Popover' } : {}), text: label, disabled: !popover,
+    onclick: (e: Event) => { e.stopPropagation(); toggle(); },
+  });
+  applyResolved(btn, obj.resolvedStyle);
+  host.append(place(btn, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
+  if (open && popover && (obj.children ?? []).includes(popover)) drawPopover(host, popover, rec, env, dx, dy, obj.id);
+}
+
+function drawPopover(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, buttonId?: number): void {
+  const owner = buttonId ?? [...env.view.tabs.entries()].find(([, v]) => v === obj.id)?.[0];
+  if (owner === undefined) return;
+  const p = presentationOf(obj, rec);
+  if (!p.visible) return;
+  const pop = p.obj;
+  const w = pop.bounds.right - pop.bounds.left, hgt = pop.bounds.bottom - pop.bounds.top;
+  const title = pop.titleBar ? (pop.merges ? mergedText(pop, rec, env).text : pop.text ?? '') : '';
+  const box = h('div', { class: 'fm-obj fm-popover', role: 'dialog', tabindex: -1, 'data-object-id': pop.id, 'aria-label': title || pop.name || 'Popover' });
+  applyBox(box, stylePart(pop.resolvedStyle, 'self'));
+  box.style.zIndex = '20';
+  box.style.overflow = 'hidden';
+  const close = () => {
+    env.view.tabs.delete(owner);
+    env.rerender();
+    (document.querySelector(`.fm-popover-button[data-object-id="${owner}"]`) as HTMLElement | null)?.focus();
+  };
+  box.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    close();
+  });
+  box.addEventListener('click', (e: Event) => e.stopPropagation());
+  if (title) {
+    const bar = h('div', { class: 'fm-popover-title', text: title });
+    applyText(bar, stylePart(pop.resolvedStyle, 'self'));
+    box.append(bar);
+  }
+  // Children are drawn inside the popover box, offset by its origin, so they stay above the layout.
+  drawObjects(box, pop.children ?? [], rec, env, pop.bounds.left, pop.bounds.top);
+  host.append(place(box, pop.bounds.left - dx, pop.bounds.top - dy, w, hgt));
+}
+
+function drawSlides(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
+  const panels = (obj.children ?? []).filter((c: any) => c.kind === 'slide-panel');
+  const current = env.view.tabs.get(obj.id);
+  const index = Math.max(0, panels.findIndex((p: any) => p.id === current));
+  const panel = panels[index];
+  const w = obj.bounds.right - obj.bounds.left, hgt = obj.bounds.bottom - obj.bounds.top;
+  const go = (i: number) => {
+    if (!panels.length) return;
+    const next = panels[(i + panels.length) % panels.length];
+    env.view.tabs.set(obj.id, next.id);
+    env.rerender();
+    (document.querySelector(`.fm-slidecontrol[data-object-id="${obj.id}"]`) as HTMLElement | null)?.focus();
+  };
+  const box = h('div', {
+    class: 'fm-obj fm-slidecontrol', role: 'region', tabindex: 0, 'data-object-id': obj.id, 'aria-roledescription': 'carousel',
+    'aria-label': obj.name ? `${obj.name}: ${index + 1} of ${panels.length}` : `${index + 1} of ${panels.length}`,
+    onkeydown: (e: KeyboardEvent) => {
+      if (e.target !== box) return;
+      if (e.key === 'ArrowRight') { e.preventDefault(); go(index + 1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); go(index - 1); }
+    },
+  });
+  applyBox(box, stylePart(obj.resolvedStyle, 'self'));
+  applyBox(box, stylePart(panel?.resolvedStyle, 'self'));
+  if (obj.slide?.swipe !== false && panels.length > 1) {
+    let startX: number | undefined;
+    box.addEventListener('pointerdown', (e: PointerEvent) => { startX = e.clientX; });
+    box.addEventListener('pointerup', (e: PointerEvent) => {
+      if (startX === undefined) return;
+      const d = e.clientX - startX;
+      startX = undefined;
+      if (Math.abs(d) > 40) go(index + (d < 0 ? 1 : -1));
+    });
+  }
+  host.append(place(box, obj.bounds.left - dx, obj.bounds.top - dy, w, hgt));
+  if (panel) drawObjects(host, panel.children ?? [], rec, env, dx, dy);
+  if (obj.slide?.dots !== false && panels.length > 1) {
+    const dots = h('div', { class: 'fm-slide-dots', role: 'tablist', 'data-object-id': obj.id });
+    panels.forEach((p: any, i: number) => {
+      const on = i === index;
+      dots.append(h('button', { type: 'button', role: 'tab', class: `fm-slide-dot${on ? ' fm-slide-dot-active' : ''}`, 'aria-selected': on ? 'true' : 'false', 'aria-label': `${i + 1} of ${panels.length}`, tabindex: on ? 0 : -1, text: on ? '●' : '○', onclick: (e: Event) => { e.stopPropagation(); go(i); } }));
+    });
+    dots.style.position = 'absolute';
+    dots.style.display = 'flex';
+    dots.style.justifyContent = 'center';
+    dots.style.gap = '4px';
+    dots.style.zIndex = '5';
+    host.append(place(dots, obj.bounds.left - dx, obj.bounds.bottom - dy - 16, w, 14));
+  }
+}
+
+/** Read-only web viewer card: the address as a link (http/https only), never an embedded page. */
+function drawWebViewer(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
+  let url: string | undefined = obj.web?.url;
+  if (!url && obj.web?.dynamic && rec) {
+    const v = cellText(rec.cells[`web:${obj.id}`]);
+    if (v) url = v;
+  }
+  let safe: URL | undefined;
+  try {
+    const u = url ? new URL(url) : undefined;
+    if (u && (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password) safe = u;
+  } catch {
+    safe = undefined;
+  }
+  if (!safe) return void host.append(unavailable(obj, 'web-viewer-address-unavailable', env, dx, dy));
+  const card = h('div', { class: 'fm-obj fm-webviewer', 'data-object-id': obj.id, role: 'group', 'aria-label': obj.name || 'Web viewer' },
+    h('a', { href: safe.href, target: '_blank', rel: 'noopener noreferrer nofollow', referrerpolicy: 'no-referrer', class: 'fm-webviewer-link', text: `${safe.host}${safe.pathname === '/' ? '' : safe.pathname}` }));
+  applyBox(card, stylePart(obj.resolvedStyle, 'self'));
+  host.append(place(card, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
+}
+
 function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
   if (obj.capability?.status !== 'supported') return void host.append(unavailable(obj, obj.capability?.reason, env, dx, dy));
   const width = obj.bounds.right - obj.bounds.left;
@@ -336,7 +720,12 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
       host.append(drawField(obj, rec, env, dx, dy));
       return;
     case 'text': {
-      const el = h('div', { class: 'fm-obj fm-text', 'data-object-id': obj.id, text: obj.text ?? '' });
+      const merged = obj.merges ? mergedText(obj, rec, env) : undefined;
+      const el = h('div', { class: 'fm-obj fm-text', 'data-object-id': obj.id, text: merged ? merged.text : (obj.text ?? '') });
+      if (merged?.gaps.length) {
+        el.dataset.mergeGap = String(merged.gaps.length);
+        el.title = [...new Set(merged.gaps)].map(reasonText).join('; ');
+      }
       applyResolved(el, obj.resolvedStyle);
       host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
       return;
@@ -356,28 +745,24 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
     case 'portal':
       host.append(drawPortal(obj, rec, env, dx, dy, drawObject));
       return;
-    case 'button': {
-      if (obj.action?.step === 'Perform Script' && obj.action?.scriptId !== undefined && env.runButton) {
-        const label = obj.text || obj.name || obj.action.scriptName || 'Run Script';
-        const el = h('button', {
-          type: 'button',
-          class: 'fm-obj fm-button',
-          'data-object-id': obj.id,
-          'data-script-id': String(obj.action.scriptId),
-          ...(obj.name ? { 'data-object-name': obj.name } : {}),
-          title: obj.action.scriptName ? `Run script: ${obj.action.scriptName}` : label,
-          text: label,
-          onclick: () => env.runButton!(obj, rec?.recordId),
-        });
-        applyResolved(el, obj.resolvedStyle);
-        host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
-        return;
-      }
-      host.append(unavailable(obj, 'script-action-not-run', env, dx, dy));
+    case 'button':
+      drawButton(host, obj, rec, env, dx, dy);
       return;
-    }
-    case 'popover-button': case 'button-bar':
-      host.append(unavailable(obj, 'script-action-not-run', env, dx, dy));
+    case 'button-bar':
+      drawButtonBar(host, obj, rec, env, dx, dy);
+      return;
+    case 'popover-button':
+      drawPopoverButton(host, obj, rec, env, dx, dy);
+      return;
+    case 'popover':
+      // A popover outside its button's children is drawn where it stands, only while open.
+      if (openPopovers(env).has(obj.id)) drawPopover(host, obj, rec, env, dx, dy);
+      return;
+    case 'slide-control':
+      drawSlides(host, obj, rec, env, dx, dy);
+      return;
+    case 'web-viewer':
+      drawWebViewer(host, obj, rec, env, dx, dy);
       return;
     default:
       host.append(unavailable(obj, obj.kind, env, dx, dy));
@@ -398,10 +783,40 @@ function layoutWidth(model: any): number {
   return model.width ?? Math.max(400, ...walk(model.objects).map((o) => o.bounds.right));
 }
 
-function partBand(p: any, top: number, width: number): HTMLElement {
+function partBand(p: any, top: number, width: number, stretch = false): HTMLElement {
   const el = h('div', { class: `fm-part fm-part-${p.kind}`, 'data-part': p.kind });
   applyBox(el, stylePart(p.resolvedStyle, 'self'));
-  return place(el, 0, top, width, p.height);
+  place(el, 0, top, width, p.height);
+  if (stretch) {
+    el.style.width = 'auto';
+    el.style.right = '0px';
+  }
+  return el;
+}
+
+const isSubSummary = (p: any) => p.kind === 'sub-summary-leading' || p.kind === 'sub-summary-trailing';
+
+/** Group key of a record for a sub-summary's break field (cell `break:<occ>:<field>`, else a bound object's cell). */
+function breakKey(rec: RecordData | undefined, part: any, env: RenderEnv): string | undefined {
+  const bf = part.breakField;
+  if (!rec || !bf) return undefined;
+  const v = fieldValue(rec, env, bf.occurrenceId, bf.fieldId, `break:${bf.occurrenceId}:${bf.fieldId}`);
+  return v === undefined ? undefined : (rawText(v) ?? cellText(v) ?? '');
+}
+
+/** Sub-summary parts shown in list view: those whose break field is in the current sort. */
+function activeSubSummaries(parts: any[], env: RenderEnv): any[] {
+  return parts.filter((p) => isSubSummary(p) && p.capability?.status === 'supported' && p.breakField
+    && env.view.sort.some((k) => k.occurrenceId === p.breakField.occurrenceId && k.fieldId === p.breakField.fieldId));
+}
+
+/** Objects of a sub-summary band: per-group totals are not computed, so summary-field values are a notice. */
+function subSummaryObjects(objects: any[]): any[] {
+  const mark = (o: any): any => {
+    if (o.binding?.evaluation === 'summary') return { ...o, capability: { status: 'unsupported', reason: 'sub-summary-total' } };
+    return o.children ? { ...o, children: o.children.map(mark) } : o;
+  };
+  return objects.map(mark);
 }
 
 /** Render the layout for the view's current record (form), the loaded records (list) or a table. */
@@ -413,13 +828,21 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   const themeName = model.themeId !== undefined ? (env.file.themes.get(model.themeId)?.name ?? env.file.themes.get(model.themeId)?.displayName) : undefined;
   if (themeName) canvas.dataset.themeName = themeName;
   canvas.style.width = `${width}px`;
+  // Right-anchored objects follow the window: the canvas fills the available width, never narrower than the layout.
+  const stretch = model.view !== 'table' && hasRightAnchor(walk(model.objects));
+  if (stretch) {
+    canvas.style.width = '100%';
+    canvas.style.minWidth = `${width}px`;
+    canvas.dataset.anchored = 'true';
+    layoutWidths.set(canvas, width);
+  }
   applyBox(canvas, stylePart(model.resolvedStyle, 'self'));
   const rec = env.view.records[env.view.index];
   const body = parts.find((p) => p.kind === 'body');
   if (model.view === 'form' || !body) {
     const height = parts.reduce((m, p) => Math.max(m, p.top + p.height), 0);
     canvas.style.height = `${height}px`;
-    for (const p of parts) canvas.append(partBand(p, p.top, width));
+    for (const p of parts) canvas.append(partBand(p, p.top, width, stretch));
     drawObjects(canvas, model.objects ?? [], rec, env);
     return canvas;
   }
@@ -428,11 +851,23 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     const p = partOf(parts, o);
     byPart.set(p, [...(byPart.get(p) ?? []), o]);
   }
-  const before = parts.filter((p) => p.top < body.top);
-  const after = parts.filter((p) => p.top > body.top);
+  // Sub-summary parts never draw as fixed bands: in list view they repeat per group of the sorted break field.
+  const before = parts.filter((p) => p.top < body.top && !isSubSummary(p));
+  const after = parts.filter((p) => p.top > body.top && !isSubSummary(p));
+  const subs = model.view === 'list' ? activeSubSummaries(parts, env) : [];
+  const leading = subs.filter((p) => p.kind === 'sub-summary-leading');
+  const trailing = subs.filter((p) => p.kind === 'sub-summary-trailing');
   let y = 0;
+  const band = (p: any, r: RecordData | undefined, group?: string) => {
+    const el = partBand(p, y, width, stretch);
+    el.classList.add('fm-sub-summary');
+    if (group !== undefined) el.dataset.group = group;
+    canvas.append(el);
+    drawObjects(canvas, subSummaryObjects(byPart.get(p) ?? []), r, env, 0, p.top - y);
+    y += p.height;
+  };
   for (const p of before) {
-    canvas.append(partBand(p, y, width));
+    canvas.append(partBand(p, y, width, stretch));
     drawObjects(canvas, byPart.get(p) ?? [], rec, env, 0, p.top - y);
     y += p.height;
   }
@@ -444,16 +879,28 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     grid.style.height = `${Math.max(body.height, 28 * (env.view.records.length + 2))}px`;
   } else {
     const rows = env.view.records.length || 1;
+    const recs = env.view.records;
     for (let i = 0; i < rows; i++) {
-      const r = env.view.records[i];
-      const band = partBand(body, y, width);
-      band.classList.add('fm-list-row');
-      if (r) band.dataset.recordId = String(r.recordId);
-      if (r && i === env.view.index) band.classList.add('fm-current');
-      if (r) band.addEventListener('click', () => env.select(i));
-      canvas.append(band);
+      const r = recs[i];
+      // Leading sub-summaries open a group when the break value changes (outer parts first).
+      for (const p of leading) {
+        const k = breakKey(r, p, env);
+        if (k !== undefined && (i === 0 || breakKey(recs[i - 1], p, env) !== k)) band(p, r, k);
+      }
+      const row = partBand(body, y, width, stretch);
+      row.classList.add('fm-list-row');
+      if (r) row.dataset.recordId = String(r.recordId);
+      if (r && i === env.view.index) row.classList.add('fm-current');
+      if (r) row.addEventListener('click', () => env.select(i));
+      canvas.append(row);
       drawObjects(canvas, byPart.get(body) ?? [], r, env, 0, body.top - y);
       y += body.height;
+      // Trailing sub-summaries close a group; the last loaded group stays open while more records can follow.
+      for (const p of trailing) {
+        const k = breakKey(r, p, env);
+        const last = i === rows - 1;
+        if (k !== undefined && ((last && !env.view.next) || (!last && breakKey(recs[i + 1], p, env) !== k))) band(p, r, k);
+      }
     }
     if (env.view.next) {
       canvas.append(place(h('button', { type: 'button', class: 'fm-more', text: 'More records', onclick: () => env.loadMore() }), 8, y + 4, 140, 24));
@@ -461,7 +908,7 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     }
   }
   for (const p of after) {
-    canvas.append(partBand(p, y, width));
+    canvas.append(partBand(p, y, width, stretch));
     drawObjects(canvas, byPart.get(p) ?? [], rec, env, 0, p.top - y);
     y += p.height;
   }
@@ -534,14 +981,15 @@ function renderTable(env: RenderEnv, bodyObjects: any[]): HTMLElement {
 }
 
 /** Objects the client shows as unavailable on this layout, for the capability summary. */
-export function capabilityGaps(model: any): { id: number; kind: string; reason: string }[] {
+export function capabilityGaps(model: any, env?: RenderEnv): { id: number; kind: string; reason: string }[] {
   const out: { id: number; kind: string; reason: string }[] = [];
   for (const o of walk(model.objects)) {
     if (o.hide && o.hide.kind !== 'none') continue;
     let reason: string | undefined;
     if (o.capability?.status !== 'supported') reason = o.capability?.reason ?? 'unavailable';
-    else if (o.kind === 'button' || o.kind === 'popover-button' || o.kind === 'button-bar') reason = 'script-action-not-run';
+    else if (o.kind === 'button' && o.action) reason = env ? buttonAction(o, undefined, env).reason : undefined;
     else if (o.binding && o.binding.capability?.status !== 'supported') reason = o.binding.capability?.reason;
+    else if (o.merges?.some((m: any) => m.reason)) reason = o.merges.find((m: any) => m.reason).reason;
     if (reason) out.push({ id: o.id, kind: o.kind, reason: reasonText(reason) });
     if (o.triggers) out.push({ id: o.id, kind: o.kind, reason: 'Script triggers do not run in this client' });
   }

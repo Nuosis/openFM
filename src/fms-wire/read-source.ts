@@ -322,7 +322,7 @@ export class FmsWireSource {
         scope,
         sourceKind: 'fms-wire',
         sourceLabel: hostLabel,
-        readOnly: true,
+        readOnly: false,
       };
       const allowedEntry = this.config.allowedHosts.find(
         (h) => h.host.toLowerCase() === params.host.toLowerCase() && (h.port ?? 5003) === params.port,
