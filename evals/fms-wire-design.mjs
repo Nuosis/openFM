@@ -661,6 +661,29 @@ function check(name, ok, detail = '') {
       arguments: { layoutId: chunkedLayoutId, objectId: mcpObjId },
     });
     check('mcp-delete-layout-object', delBtnRes.json?.result?.isError === false, `gen=${delBtnRes.json?.result?.structuredContent?.generation}`);
+
+    // Negative controls on remote fms-wire agent-token issuance & token revocation
+    const fmsFromBrowser = await mcpReq('POST', '/api/client/v1/agent-token', {
+      body: { kind: 'fms-wire', host: 'fms21.example.com:5003', file: 'Demo.fmp12', account: 'admin' },
+      headers: { Origin: mcpOrigin },
+    });
+    check('mcp-fms-token-refuses-browser-origin', fmsFromBrowser.status === 403, `status=${fmsFromBrowser.status}`);
+
+    const fmsDisabled = await mcpReq('POST', '/api/client/v1/agent-token', {
+      body: { kind: 'fms-wire', host: 'fms21.example.com:5003', file: 'Demo.fmp12', account: 'admin' },
+    });
+    check('mcp-fms-token-host-not-allowed-fail-closed', fmsDisabled.status === 403 || fmsDisabled.status === 501, `status=${fmsDisabled.status} code=${fmsDisabled.json?.error?.code}`);
+
+    const fmsBadShape = await mcpReq('POST', '/api/client/v1/agent-token', {
+      body: { kind: 'fms-wire', host: 'h:5003', connectionId: 'c1', file: 'Demo.fmp12', account: 'admin' },
+    });
+    check('mcp-fms-token-rejects-host-and-connectionId', fmsBadShape.status === 400, `status=${fmsBadShape.status}`);
+
+    const revokeRes = await mcpReq('DELETE', '/api/client/v1/agent-token', { headers: authHeaders });
+    check('mcp-agent-token-revoke-204', revokeRes.status === 204, `status=${revokeRes.status}`);
+
+    const afterRevoke = await mcpRpc('tools/list', {});
+    check('mcp-revoked-token-rejected-401', afterRevoke.status === 401, `status=${afterRevoke.status}`);
   } finally {
     mcpChild.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 300));

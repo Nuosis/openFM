@@ -483,13 +483,101 @@ export class ClientRouter {
 
     if (segs[0] === 'agent-token' && segs.length === 1) {
       // Agent tokens: non-browser clients only (a browser Origin is refused); the value is returned once, never as a cookie.
-      if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST', { Allow: 'POST' });
       if (req.headers.origin !== undefined) throw denied('Agent tokens are not issued to browser origins');
+      if (method === 'DELETE') {
+        const auth = String(req.headers.authorization ?? '');
+        const m = /^Bearer ([A-Za-z0-9_-]{16,200})$/.exec(auth);
+        const bearer = m?.[1];
+        const session = this.s.sessions.get(bearer, 'agent');
+        if (!session || !bearer) throw unauthenticated();
+        const boundDb = [...session.bindings.values()][0]?.dbId;
+        this.s.sessions.revoke(bearer, 'signed-out');
+        this.s.logs.audit({ requestId: ctx.requestId, db: boundDb, stage: 'authenticate', decision: 'deny', reason: 'signed-out [client/agent]' });
+        return send(204, undefined);
+      }
+      if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST to issue an agent token or DELETE to revoke it', { Allow: 'POST, DELETE' });
       const body = await readJson(req, this.s.config.client.maxBodyBytes);
-      const { database, creds } = credentialsFrom(body);
-      const binding = clientSignIn(this.s, req, database, creds, ctx, 'agent');
-      const issued = this.s.sessions.issueAgent(binding);
-      return send(201, envelope(ctx.requestId, { tokenType: 'Bearer', accessToken: issued.token, expiresAt: new Date(issued.expiresAt).toISOString(), database: { id: binding.dbId, name: binding.database } }, { generation: binding.generation }));
+      if (body.kind !== undefined && body.kind !== 'local' && body.kind !== 'fms-wire') {
+        throw invalid('kind must be "local" or "fms-wire"');
+      }
+      let binding: Binding;
+      if (body.kind === 'fms-wire') {
+        if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+        const hasHost = body.host !== undefined;
+        const hasConn = body.connectionId !== undefined;
+        if (hasHost === hasConn) throw invalid('provide either host or connectionId');
+        if (hasHost && (typeof body.host !== 'string' || !body.host.trim() || body.host.length > 255)) {
+          throw invalid('host is required');
+        }
+        if (hasConn && (typeof body.connectionId !== 'string' || !body.connectionId || body.connectionId.length > 100)) {
+          throw invalid('connectionId is required');
+        }
+        if (hasConn && body.acceptUntrustedTls !== undefined) {
+          throw invalid('acceptUntrustedTls cannot be combined with connectionId');
+        }
+        if (body.acceptUntrustedTls !== undefined && typeof body.acceptUntrustedTls !== 'boolean') {
+          throw invalid('acceptUntrustedTls must be a boolean');
+        }
+        const file = body.file;
+        const account = body.account;
+        const secret = body[SECRET_FIELD] ?? '';
+        if (typeof file !== 'string' || !file || file.length > 255) throw invalid('file is required');
+        if (typeof account !== 'string' || !account || account.length > 256) throw invalid('account is required');
+        if (typeof secret !== 'string' || secret.length > 512) throw invalid('the credential must be a string');
+        const remote = req.socket.remoteAddress ?? 'unknown';
+        const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+        if (wait) throw tooMany(wait);
+        try {
+          const opened = hasHost
+            ? await this.s.fmsWire.openDirectFileBinding({
+                host: body.host as string,
+                acceptUntrustedTls: body.acceptUntrustedTls === true,
+                file,
+                account,
+                secret,
+              })
+            : await this.s.fmsWire.openFileBinding({
+                connectionId: body.connectionId as string,
+                file,
+                account,
+                secret,
+              });
+          binding = opened.binding;
+          ctx.db = binding.dbId;
+          ctx.generation = binding.generation;
+          this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/agent]`, generation: binding.generation });
+        } catch (e) {
+          this.s.ipLimiter.fail(`client-ip:${remote}`);
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/agent]` });
+          throw e;
+        }
+      } else {
+        const { database, creds } = credentialsFrom(body);
+        binding = clientSignIn(this.s, req, database, creds, ctx, 'agent');
+      }
+      let issued: { token: string; expiresAt: number };
+      try {
+        issued = this.s.sessions.issueAgent(binding);
+      } catch (e) {
+        if (binding.sourceKind === 'fms-wire') this.s.fmsWire?.disposeBinding(binding);
+        throw e;
+      }
+      return send(201, envelope(ctx.requestId, {
+        tokenType: 'Bearer',
+        accessToken: issued.token,
+        expiresAt: new Date(issued.expiresAt).toISOString(),
+        database: {
+          id: binding.dbId,
+          name: binding.database,
+          ...(binding.sourceKind === 'fms-wire'
+            ? {
+                sourceKind: 'fms-wire' as const,
+                ...(binding.sourceLabel ? { sourceLabel: binding.sourceLabel } : {}),
+                readOnly: binding.readOnly === true,
+              }
+            : {}),
+        },
+      }, { generation: binding.generation }));
     }
 
     if (segs[0] !== 'databases') throw notFound();

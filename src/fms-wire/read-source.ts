@@ -152,7 +152,7 @@ export class FmsWireSource {
   }
 
   /**
-   * Open a dedicated authenticated native wire session for one browser file binding.
+   * Open a dedicated authenticated native wire session for one file binding via an existing discovery connection.
    * Re-validates destination/TLS policy on the new socket so discovery and file sessions stay isolated.
    */
   async openFileBinding(params: {
@@ -166,6 +166,46 @@ export class FmsWireSource {
       throw new FmsWireError('disconnected', 'Remote FileMaker Server connection not found or expired');
     }
     conn.lastUsedAt = Date.now();
+    return this.openTargetFileBinding({
+      host: conn.targetHost,
+      port: conn.targetPort,
+      acceptUntrustedTls: conn.acceptUntrustedTls,
+      file: params.file,
+      account: params.account,
+      secret: params.secret,
+    });
+  }
+
+  /**
+   * Open a dedicated authenticated native wire session directly from a host string (for non-browser MCP agent tokens).
+   * Enforces the same target allowlist, DNS/SSRF validation, TLS policy, and connection capacity limits.
+   */
+  async openDirectFileBinding(params: {
+    host: string;
+    acceptUntrustedTls?: boolean;
+    file: string;
+    account: string;
+    secret: string;
+  }): Promise<{ binding: Binding; hostLabel: string; serverVersion: string; tlsAuthorized: boolean }> {
+    const target = parseFmsTarget(params.host);
+    return this.openTargetFileBinding({
+      host: target.host,
+      port: target.port,
+      acceptUntrustedTls: params.acceptUntrustedTls === true,
+      file: params.file,
+      account: params.account,
+      secret: params.secret,
+    });
+  }
+
+  private async openTargetFileBinding(params: {
+    host: string;
+    port: number;
+    acceptUntrustedTls: boolean;
+    file: string;
+    account: string;
+    secret: string;
+  }): Promise<{ binding: Binding; hostLabel: string; serverVersion: string; tlsAuthorized: boolean }> {
     this.sweepStale();
     if (this.connections.size + this.bindings.size >= this.config.limits.maxConnections) {
       throw new FmsWireError('resource-limit', 'Maximum concurrent FileMaker Server connections reached');
@@ -174,8 +214,8 @@ export class FmsWireSource {
     const client = new FmsWireClient(this.config);
     try {
       const meta = await client.connect({
-        target: { host: conn.targetHost, port: conn.targetPort },
-        acceptUntrustedTls: conn.acceptUntrustedTls,
+        target: { host: params.host, port: params.port },
+        acceptUntrustedTls: params.acceptUntrustedTls,
       });
       await client.openFile(params.file);
       const loginInput: { account: string; password: string } = { account: params.account, password: params.secret };

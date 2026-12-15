@@ -107,7 +107,7 @@ export class AgentRouter {
             rc.cancellation.check();
             const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { tools } }), 'utf8');
             if (buf.length > this.s.config.client.maxResponseBytes) return send(200, rpcError(body.id, -32603, `The response exceeds ${this.s.config.client.maxResponseBytes} bytes`, { status: 429, code: 'resource-limit' }));
-            confirmBeforePublish(this.s, lease.snapshot, drop);
+            confirmBeforePublish(this.s, lease.snapshot, drop, binding);
             rc.cancellation.check();
             return send(200, buf);
           } finally {
@@ -178,7 +178,7 @@ export class AgentRouter {
               const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: lease.snapshot.generation.seq, data };
               const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
               if (buf.length > this.s.config.client.maxResponseBytes) throw new ClientError(429, 'resource-limit', `The response exceeds ${this.s.config.client.maxResponseBytes} bytes; request a smaller page`);
-              confirmBeforePublish(this.s, lease.snapshot, drop);
+              confirmBeforePublish(this.s, lease.snapshot, drop, binding);
               // The deadline may pass during serialization: check again immediately before the synchronous commit.
               rc.cancellation.check();
               return () => send(200, buf);
