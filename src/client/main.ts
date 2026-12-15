@@ -137,16 +137,148 @@ function clearPendingSignIn(): void {
   ui.signinStatus.textContent = '';
 }
 
+const SAVED_HOSTS_KEY = 'openfm.savedHosts.v1';
+const DISMISSED_HOSTS_KEY = 'openfm.dismissedHosts.v1';
+
+interface SavedHost {
+  address: string;
+  label: string;
+  allowUntrustedTls?: boolean;
+}
+
+function formatHostPort(host: string, port = 5003): string {
+  const h = host.trim().toLowerCase();
+  if (!h) return '';
+  if (h.includes(':') && !h.startsWith('[')) return `[${h}]:${port}`;
+  return `${h}:${port}`;
+}
+
+function normalizeRemoteAddress(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    if (close < 0) return trimmed;
+    const rest = trimmed.slice(close + 1);
+    return rest ? trimmed : `${trimmed}:5003`;
+  }
+  const colons = trimmed.split(':').length - 1;
+  if (colons === 0) return `${trimmed}:5003`;
+  if (colons > 1) return `[${trimmed}]:5003`;
+  return trimmed;
+}
+
+function defaultHostLabel(normalizedAddress: string): string {
+  const base = normalizedAddress.endsWith(':5003') ? normalizedAddress.slice(0, -5) : normalizedAddress;
+  return base.startsWith('[') && base.endsWith(']') ? base.slice(1, -1) : base;
+}
+
+function loadSavedHosts(): SavedHost[] {
+  try {
+    const raw = window.localStorage.getItem(SAVED_HOSTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: SavedHost[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item.address !== 'string') continue;
+      const address = normalizeRemoteAddress(item.address);
+      if (!address || seen.has(address)) continue;
+      seen.add(address);
+      const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : defaultHostLabel(address);
+      out.push({
+        address,
+        label,
+        ...(item.allowUntrustedTls === true ? { allowUntrustedTls: true } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedHosts(hosts: SavedHost[]): void {
+  try {
+    window.localStorage.setItem(SAVED_HOSTS_KEY, JSON.stringify(hosts));
+  } catch {
+    // ignore storage quota/privacy mode failures
+  }
+}
+
+function loadDismissedHosts(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_HOSTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === 'string').map(normalizeRemoteAddress).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedHosts(set: Set<string>): void {
+  try {
+    window.localStorage.setItem(DISMISSED_HOSTS_KEY, JSON.stringify([...set]));
+  } catch {
+    // ignore storage quota/privacy mode failures
+  }
+}
+
+function findMatchingPreset(raw: string): api.RemoteHostOption | undefined {
+  const norm = normalizeRemoteAddress(raw);
+  if (!norm) return undefined;
+  return remoteHostOptions.find((h) => formatHostPort(h.host, h.port) === norm);
+}
+
+function rememberConnectedHost(address: string, allowUntrustedTls: boolean): void {
+  const norm = normalizeRemoteAddress(address);
+  if (!norm) return;
+  const dismissed = loadDismissedHosts();
+  if (dismissed.delete(norm)) saveDismissedHosts(dismissed);
+  const preset = findMatchingPreset(norm);
+  const label = preset?.label || defaultHostLabel(norm);
+  const saved = loadSavedHosts();
+  const idx = saved.findIndex((h) => h.address === norm);
+  const next: SavedHost = {
+    address: norm,
+    label,
+    ...(allowUntrustedTls ? { allowUntrustedTls: true } : {}),
+  };
+  if (idx >= 0) saved[idx] = next;
+  else saved.push(next);
+  saveSavedHosts(saved);
+  renderServerChips();
+}
+
+function removeHostChip(address: string): void {
+  const norm = normalizeRemoteAddress(address);
+  if (!norm) return;
+  const saved = loadSavedHosts().filter((h) => h.address !== norm);
+  saveSavedHosts(saved);
+  if (findMatchingPreset(norm)) {
+    const dismissed = loadDismissedHosts();
+    dismissed.add(norm);
+    saveDismissedHosts(dismissed);
+  }
+  if (normalizeRemoteAddress(ui.serverAddress.value) === norm) {
+    ui.serverAddress.value = '';
+  }
+  renderServerChips();
+}
+
 function syncTlsOptInVisibility(): void {
-  const raw = ui.serverAddress.value.trim().toLowerCase();
-  if (isLocalServerAddress(raw)) {
+  const raw = ui.serverAddress.value.trim();
+  if (!raw || isLocalServerAddress(raw)) {
     ui.fmsTlsWrap.hidden = true;
     ui.fmsTlsWrap.classList.remove('highlight');
     ui.fmsUntrusted.checked = false;
   } else {
-    const hostOnly = raw.replace(/:\d+$/, '');
-    const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
-    ui.fmsTlsWrap.hidden = !(matched?.allowInsecureTlsOptIn);
+    const matched = findMatchingPreset(raw);
+    const allowed = matched ? matched.allowInsecureTlsOptIn !== false : true;
+    ui.fmsTlsWrap.hidden = !allowed;
     if (ui.fmsTlsWrap.hidden) {
       ui.fmsTlsWrap.classList.remove('highlight');
       ui.fmsUntrusted.checked = false;
@@ -156,12 +288,104 @@ function syncTlsOptInVisibility(): void {
 }
 
 function syncServerChipSelection(): void {
-  const current = ui.serverAddress.value.trim().toLowerCase();
-  for (const chip of ui.serverChips.querySelectorAll<HTMLButtonElement>('button.fms-chip')) {
+  const raw = ui.serverAddress.value.trim();
+  const currentNorm = raw && !isLocalServerAddress(raw) ? normalizeRemoteAddress(raw) : '';
+  for (const chip of ui.serverChips.querySelectorAll<HTMLElement>('.fms-chip')) {
     const target = (chip.dataset.address ?? '').toLowerCase();
-    const active = target === 'openfm' ? isLocalServerAddress(current) : current === target;
+    const active = target === 'openfm' ? Boolean(raw) && isLocalServerAddress(raw) : Boolean(currentNorm) && currentNorm === target;
     chip.classList.toggle('active', active);
   }
+}
+
+function renderServerChips(setDefaultIfEmpty = false): void {
+  ui.serverChips.innerHTML = '';
+  const dismissed = loadDismissedHosts();
+  const saved = loadSavedHosts();
+  const savedByAddr = new Map(saved.map((h) => [h.address, h]));
+  const chips: Array<{ label: string; address: string; removable: boolean; allowUntrustedTls?: boolean }> = [];
+  const seen = new Set<string>();
+
+  for (const h of remoteHostOptions) {
+    const addr = formatHostPort(h.host, h.port);
+    if (!addr || dismissed.has(addr) || seen.has(addr)) continue;
+    seen.add(addr);
+    const savedMatch = savedByAddr.get(addr);
+    chips.push({
+      label: h.label,
+      address: addr,
+      removable: true,
+      allowUntrustedTls: savedMatch?.allowUntrustedTls,
+    });
+  }
+
+  for (const h of saved) {
+    if (seen.has(h.address)) continue;
+    seen.add(h.address);
+    chips.push({
+      label: h.label,
+      address: h.address,
+      removable: true,
+      allowUntrustedTls: h.allowUntrustedTls,
+    });
+  }
+
+  if (localDatabaseCount > 0) {
+    chips.push({ label: 'openFM (local)', address: 'openFM', removable: false });
+  }
+
+  if (chips.length > 0) {
+    for (const c of chips) {
+      const chip = document.createElement('div');
+      chip.className = 'fms-chip';
+      chip.dataset.address = c.address;
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'fms-chip-select';
+      selectBtn.textContent = c.label;
+      selectBtn.addEventListener('click', () => {
+        ui.serverAddress.value = c.address;
+        ui.fmsTlsWrap.classList.remove('highlight');
+        ui.signinError.hidden = true;
+        ui.fmsUntrusted.checked = c.allowUntrustedTls === true;
+        syncTlsOptInVisibility();
+        ui.signinAccount.focus();
+      });
+      chip.appendChild(selectBtn);
+
+      if (c.removable) {
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'fms-chip-remove';
+        removeBtn.setAttribute('aria-label', `Remove ${c.label}`);
+        removeBtn.title = `Remove ${c.label}`;
+        removeBtn.textContent = '×';
+        removeBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          removeHostChip(c.address);
+        });
+        chip.appendChild(removeBtn);
+      }
+
+      ui.serverChips.appendChild(chip);
+    }
+    ui.serverChips.hidden = false;
+    if (setDefaultIfEmpty && !ui.serverAddress.value.trim()) {
+      const firstRemote = chips.find((c) => c.address !== 'openFM');
+      if (firstRemote && localDatabaseCount === 0) {
+        ui.serverAddress.value = firstRemote.address;
+        ui.fmsUntrusted.checked = firstRemote.allowUntrustedTls === true;
+      } else if (localDatabaseCount > 0) {
+        ui.serverAddress.value = 'openFM';
+      } else if (firstRemote) {
+        ui.serverAddress.value = firstRemote.address;
+        ui.fmsUntrusted.checked = firstRemote.allowUntrustedTls === true;
+      }
+    }
+  } else {
+    ui.serverChips.hidden = true;
+  }
+  syncTlsOptInVisibility();
 }
 
 async function refreshSources(): Promise<void> {
@@ -169,46 +393,9 @@ async function refreshSources(): Promise<void> {
     const r = await api.sources();
     remoteHostOptions = r.data.remoteHosts ?? [];
     localDatabaseCount = r.data.local?.length ?? 0;
-    ui.serverChips.innerHTML = '';
-    const chips: Array<{ label: string; address: string }> = [];
-    for (const h of remoteHostOptions) {
-      chips.push({ label: h.label, address: `${h.host}:${h.port}` });
-    }
-    if (localDatabaseCount > 0 || chips.length === 0) {
-      chips.push({ label: 'openFM (local)', address: 'openFM' });
-    }
-    if (chips.length > 0) {
-      for (const c of chips) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'fms-chip';
-        btn.dataset.address = c.address;
-        btn.textContent = c.label;
-        btn.addEventListener('click', () => {
-          ui.serverAddress.value = c.address;
-          ui.fmsTlsWrap.classList.remove('highlight');
-          ui.signinError.hidden = true;
-          syncTlsOptInVisibility();
-          ui.signinAccount.focus();
-        });
-        ui.serverChips.appendChild(btn);
-      }
-      ui.serverChips.hidden = false;
-      if (!ui.serverAddress.value.trim()) {
-        if (remoteHostOptions.length > 0 && localDatabaseCount === 0) {
-          ui.serverAddress.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
-        } else if (localDatabaseCount > 0) {
-          ui.serverAddress.value = 'openFM';
-        } else if (remoteHostOptions.length > 0) {
-          ui.serverAddress.value = `${remoteHostOptions[0].host}:${remoteHostOptions[0].port}`;
-        }
-      }
-      syncTlsOptInVisibility();
-    } else {
-      ui.serverChips.hidden = true;
-    }
+    renderServerChips(true);
   } catch {
-    // non-fatal: manual server entry still works
+    renderServerChips(true);
   }
 }
 
@@ -454,6 +641,7 @@ ui.signinForm.addEventListener('submit', async (e) => {
         ui.signinError.hidden = false;
         return;
       }
+      rememberConnectedHost(formatHostPort(conn.data.host, conn.data.port), ui.fmsUntrusted.checked);
       const tlsNote = conn.data.tlsAuthorized ? '' : ' · Unverified TLS';
       const detail = `${conn.data.serverVersion}${tlsNote} · ${account} · ${files.length} file${files.length === 1 ? '' : 's'} available`;
       const connId = createdConnId;
@@ -476,9 +664,8 @@ ui.signinForm.addEventListener('submit', async (e) => {
     ui.signinCred.value = '';
     ui.signinStatus.hidden = true;
     if (err instanceof ApiError && err.code === 'tls-untrusted') {
-      const hostOnly = serverAddress.toLowerCase().replace(/:\d+$/, '');
-      const matched = remoteHostOptions.find((h) => h.host.toLowerCase() === hostOnly);
-      if (matched?.allowInsecureTlsOptIn) {
+      const matched = findMatchingPreset(serverAddress);
+      if (!matched || matched.allowInsecureTlsOptIn !== false) {
         ui.fmsTlsWrap.hidden = false;
         ui.fmsTlsWrap.classList.add('highlight');
       }

@@ -185,14 +185,38 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
   gap: 6px;
 }
 .fms-chip {
-  font-size: 12px;
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
   border-radius: 999px;
-  cursor: pointer;
+  background: var(--panel);
+  font-size: 12px;
+  overflow: hidden;
 }
 .fms-chip.active {
   border-color: var(--accent);
   color: var(--accent);
+}
+.fms-chip-select {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 0;
+}
+.fms-chip-remove {
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 8px 4px 6px;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 0;
+}
+.fms-chip-remove:hover {
+  color: var(--err);
 }
 .signin label.fms-tls-opt {
   display: flex;
