@@ -717,7 +717,7 @@ function check(name, ok, detail = '') {
     check('mcp-fms-token-refuses-browser-origin', fmsFromBrowser.status === 403, `status=${fmsFromBrowser.status}`);
 
     const fmsDisabled = await mcpReq('POST', '/api/client/v1/agent-token', {
-      body: { kind: 'fms-wire', host: 'fms21.example.com:5003', file: 'Demo.fmp12', account: 'admin' },
+      body: { kind: 'fms-wire', host: '127.0.0.1:5003', file: 'Demo.fmp12', account: 'admin' },
     });
     check('mcp-fms-token-host-not-allowed-fail-closed', fmsDisabled.status === 403 || fmsDisabled.status === 501, `status=${fmsDisabled.status} code=${fmsDisabled.json?.error?.code}`);
 
