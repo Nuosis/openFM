@@ -70,7 +70,8 @@ export interface RunButtonScriptResult {
 
 export interface TriggerNotRun {
   readonly executed: false;
-  readonly reason: 'no-trigger';
+  readonly reason: string;
+  readonly message?: string;
 }
 
 export const MAX_EXEC_STEPS = 250;
@@ -1188,31 +1189,40 @@ export async function executeTriggerScript(
   }
   const contextLayout = layoutId;
 
-  return runResolved(
-    s,
-    binding,
-    { origin: { layoutId: contextLayout, trigger }, ...(recordId !== undefined ? { recordId } : {}), globals },
-    (snap) => {
-      let scriptId: number | undefined;
-      let parameterFormula: string | undefined;
-      if (trigger === 'OnFirstWindowOpen') {
-        scriptId = snap.designSchema().fileOptions?.onFirstWindowOpen?.scriptId;
-        if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
-      } else {
-        const presentation = snap.presentation(cancel);
-        const render = presentation.design(contextLayout, cancel)?.render;
-        if (!render) throw notFound(`Layout ${contextLayout} not found`);
-        scriptId = render.layoutTriggers.find((t) => t.event === trigger && t.scriptId !== undefined)?.scriptId;
-        if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
-        parameterFormula = presentation.triggerParameter(contextLayout, trigger, cancel);
-      }
-      const design = supportedDesign(snap, contextLayout, cancel);
-      const script = (snap.designSchema().scripts ?? []).find((sc) => sc.id === scriptId);
-      if (!script) throw notFound(`Script ${scriptId} configured for ${trigger} does not exist`);
-      return { script, design, ...(parameterFormula !== undefined ? { parameterFormula } : {}) };
-    },
-    ctx,
-    cancel,
-    drop,
-  );
+  try {
+    return await runResolved(
+      s,
+      binding,
+      { origin: { layoutId: contextLayout, trigger }, ...(recordId !== undefined ? { recordId } : {}), globals },
+      (snap) => {
+        let scriptId: number | undefined;
+        let parameterFormula: string | undefined;
+        if (trigger === 'OnFirstWindowOpen') {
+          scriptId = snap.designSchema().fileOptions?.onFirstWindowOpen?.scriptId;
+          if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
+        } else {
+          const presentation = snap.presentation(cancel);
+          const render = presentation.design(contextLayout, cancel)?.render;
+          if (!render) throw notFound(`Layout ${contextLayout} not found`);
+          scriptId = render.layoutTriggers.find((t) => t.event === trigger && t.scriptId !== undefined)?.scriptId;
+          if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
+          parameterFormula = presentation.triggerParameter(contextLayout, trigger, cancel);
+        }
+        const design = supportedDesign(snap, contextLayout, cancel);
+        const script = (snap.designSchema().scripts ?? []).find((sc) => sc.id === scriptId);
+        if (!script) throw notFound(`Script ${scriptId} configured for ${trigger} does not exist`);
+        return { script, design, ...(parameterFormula !== undefined ? { parameterFormula } : {}) };
+      },
+      ctx,
+      cancel,
+      drop,
+    );
+  } catch (err) {
+    // Automatic lifecycle triggers that use an unsupported script step or formula degrade honestly to executed:false
+    // instead of failing file/layout open with a 501 network error. Auth/validation errors (4xx) still propagate.
+    if (err instanceof ClientError && err.status === 501) {
+      return { executed: false, reason: err.code, message: err.message };
+    }
+    throw err;
+  }
 }
