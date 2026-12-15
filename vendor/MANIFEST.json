@@ -50,8 +50,8 @@
      "path": "vendor/fmp12-reader/src/chunks.ts",
      "original": "engine/packages/fmp12/src/chunks.ts",
      "original_sha256": "325255700a853d7b2644a5e4eefe0800aac0d85682e2074df1a524e02a719b19",
-     "local_sha256": "325255700a853d7b2644a5e4eefe0800aac0d85682e2074df1a524e02a719b19",
-     "modified": false,
+     "local_sha256": "e9d14d7d3c7364f093aa71767b646b18b8cc3b0a16930320bbafc1270f6041b4",
+     "modified": true,
      "upstream": {
       "repository": "https://github.com/sitotisai/tabularius",
       "revision": "907e8f9d83b36792fb6ef759be11af483d5f8ab7",
@@ -59,8 +59,9 @@
       "git_blob": "171f7f4b2e6ccd91e8a7fad213434a1b30bfb50e",
       "handoff_copy": "<upstream-reader>/engine/packages/fmp12/src/chunks.ts"
      },
-     "local_git_blob": "171f7f4b2e6ccd91e8a7fad213434a1b30bfb50e",
-     "local_changes": "none (byte-identical to upstream blob)"
+     "local_git_blob": "1b7662e7b641668cbe4c62a78c609a7877d03c00",
+     "local_changes": "fm-rebuild (2026-12-14): adds optional stopAtZeroPadding = true parameter to decodePayload() so exact-length FMS wire S_SlotPack streams (src/fms-wire/hbam.ts) do not truncate on valid 1-byte zero data chunks (0x00 0x00 / 0xc0 0x00). Disk-page callers retain the default stopAtZeroPadding = true behavior.",
+     "modification": "fm-rebuild (2026-12-14): adds optional stopAtZeroPadding = true parameter to decodePayload() so exact-length FMS wire S_SlotPack streams (src/fms-wire/hbam.ts) do not truncate on valid 1-byte zero data chunks (0x00 0x00 / 0xc0 0x00). Disk-page callers retain the default stopAtZeroPadding = true behavior."
     },
     {
      "path": "vendor/fmp12-reader/src/containers.ts",
@@ -308,7 +309,7 @@
      "source": "<upstream-reader>/engine/NOTICE"
     }
    },
-   "local_diff": "--- engine 907e8f9 packages/fmp12/src/records.ts\n+++ vendor/fmp12-reader/src/records.ts\n@@ RawRecord interface @@\n+  /** fm-rebuild modification: raw bytes of the one-byte key 252 (record bookkeeping; believed to be the\n+   * modification count). Exposed undecoded; its meaning is unverified against FileMaker. */\n+  meta?: Uint8Array;\n@@ readStoredValues @@\n-        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) continue;\n+        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) { current.meta = chunk.data; continue; }\n--- engine 907e8f9 packages/fmp12/src/scsu.ts\n+++ vendor/fmp12-reader/src/scsu.ts\n+export function decodeTextExact(raw: Uint8Array, xorMask = 0x5a): string { return scsu(raw, Infinity, xorMask).text; }\n--- packages/fmp12/src/records.ts (CR1)\n-import { decodeText } from './scsu.ts';   (and three setValue(..., decodeText(...)) calls)\n+import { decodeTextExact } from './scsu.ts';   (setValue(..., decodeTextExact(...)))\n--- packages/fmp12/src/index.ts\n-export { decodeScsu, decodeText, inspectText } from './scsu.ts';\n+export { decodeScsu, decodeText, decodeTextExact, inspectText } from './scsu.ts';\n"
+   "local_diff": "--- engine 907e8f9 packages/fmp12/src/records.ts\n+++ vendor/fmp12-reader/src/records.ts\n@@ RawRecord interface @@\n+  /** fm-rebuild modification: raw bytes of the one-byte key 252 (record bookkeeping; believed to be the\n+   * modification count). Exposed undecoded; its meaning is unverified against FileMaker. */\n+  meta?: Uint8Array;\n@@ readStoredValues @@\n-        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) continue;\n+        if (section === 5 && !chunk.wide && chunk.key === RECORD_META_KEY) { current.meta = chunk.data; continue; }\n--- engine 907e8f9 packages/fmp12/src/scsu.ts\n+++ vendor/fmp12-reader/src/scsu.ts\n+export function decodeTextExact(raw: Uint8Array, xorMask = 0x5a): string { return scsu(raw, Infinity, xorMask).text; }\n--- packages/fmp12/src/records.ts (CR1)\n-import { decodeText } from './scsu.ts';   (and three setValue(..., decodeText(...)) calls)\n+import { decodeTextExact } from './scsu.ts';   (setValue(..., decodeTextExact(...)))\n--- packages/fmp12/src/index.ts\n-export { decodeScsu, decodeText, inspectText } from './scsu.ts';\n+export { decodeScsu, decodeText, decodeTextExact, inspectText } from './scsu.ts';\n--- engine 907e8f9 packages/fmp12/src/chunks.ts\n+++ vendor/fmp12-reader/src/chunks.ts\n-export function decodePayload(p: Uint8Array, ends?: number[]): DecodeResult {\n+export function decodePayload(p: Uint8Array, ends?: number[], stopAtZeroPadding = true): DecodeResult {\n-        if (i >= end || p[i] === 0x00) break; // end of payload padding\n+        if (stopAtZeroPadding && (i >= end || p[i] === 0x00)) break; // end of payload padding\n"
   },
   "fmp12-calc": {
    "origin": "tabularius packages/calc (parser closure only: parser.ts and its imports)",

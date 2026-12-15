@@ -66,7 +66,7 @@ export interface DecodeResult {
  * The chunks in a block payload. With `ends`, the byte offset just past the
  * opcode that produced each chunk is recorded too (for tools that rewrite blocks).
  */
-export function decodePayload(p: Uint8Array, ends?: number[]): DecodeResult {
+export function decodePayload(p: Uint8Array, ends?: number[], stopAtZeroPadding = true): DecodeResult {
   const chunks: Chunk[] = [];
   const end = p.length;
   let i = 0;
@@ -98,7 +98,7 @@ export function decodePayload(p: Uint8Array, ends?: number[]): DecodeResult {
       }
       i++;
       if (c === 0x00) {
-        if (i >= end || p[i] === 0x00) break; // end of payload padding
+        if (stopAtZeroPadding && (i >= end || p[i] === 0x00)) break; // end of payload padding
         chunks.push({ type: 'data', data: take(1) });
       } else if (c <= 0x05) {
         const key = u8();

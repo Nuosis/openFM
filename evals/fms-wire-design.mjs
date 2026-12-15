@@ -10,14 +10,14 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FmpDatabase, Node, bufferSource, buildTree, readSchemaFromTree, segmentOf } from '../vendor/fmp12-reader/src/index.ts';
+import { FmpDatabase, Node, bufferSource, buildTree, decodePayload, readSchemaFromTree, segmentOf } from '../vendor/fmp12-reader/src/index.ts';
 import { buildCatalog } from '../src/native/catalog.ts';
 import { Presentation } from '../src/native/layouts.ts';
 import { planDesignEdits } from '../src/native/design-write.ts';
 import '../src/native/design-calc.ts';
 import '../src/native/design-script.ts';
 import '../src/native/design-layout.ts';
-import { compileSafeWirePlan, encodeHbamKey, mergeOpsIntoNode } from '../src/fms-wire/hbam.ts';
+import { compileSafeWirePlan, encodeHbamKey, mergeOpsIntoNode, opsToChunks } from '../src/fms-wire/hbam.ts';
 import { encodeUpdateTableRequest, encodeUploadRequest, FM_TX_OP } from '../src/fms-wire/transactions.ts';
 
 const REPO = resolve(new URL('..', import.meta.url).pathname);
@@ -160,6 +160,51 @@ function check(name, ok, detail = '') {
   const rel = after.relationships.find((r) => r.leftTableOccurrenceId === to1?.id && r.rightTableOccurrenceId === to2?.id);
   const scr = after.scripts?.find((s) => s.name === 'WireEvalScript');
   check('wire-roundtrip-schema-to-rel-script', Boolean(t1 && t2 && f3 && to1 && to2 && rel && scr), `t1=${t1?.id} t2=${t2?.id} f3=${f3?.id} to1=${to1?.id} to2=${to2?.id} rel=${rel?.id} scr=${scr?.id}`);
+
+  // Regression check: multi-packet wire S_SlotPack streams containing 1-byte zero data chunks
+  // (0x00 0x00 and 0xc0 0x00) must NOT truncate like zero-padded 4KB disk pages.
+  const pkt1 = Buffer.from([
+    0x20, 0x05,             // push(5)
+    0x20, 0x38,             // push(56)
+    0x00, 0x00,             // data([0x00]) — previously triggered disk zero-padding break!
+    0xc0, 0x00,             // data([0x00]) + pop (exits 56)
+    0x20, 0x39,             // push(57)
+    0x01, 0x10, 0x41,       // kv(16, [0x41])
+    0x40,                   // pop (exits 57)
+  ]);
+  const pkt2 = Buffer.from([
+    0x28, 0x80, 0x4d,       // push(205)
+    0x01, 0x10, 0x42,       // kv(16, [0x42])
+    0x40,                   // pop (exits 205)
+    0x40,                   // pop (exits 5)
+  ]);
+  const wireRoot = new Node();
+  mergeOpsIntoNode(wireRoot, [17], [pkt1, pkt2]);
+  const s5 = wireRoot.child(17)?.child(5);
+  const n56 = s5?.child(56);
+  const n57 = s5?.child(57);
+  const n205 = s5?.child(205);
+  const streamChunks = [...opsToChunks([Buffer.of(17)], [pkt1, pkt2])];
+  check(
+    'wire-zero-data-chunk-not-truncated',
+    Boolean(
+      n56?.data.length === 2 &&
+      n56.data[0][0] === 0 &&
+      n56.data[1][0] === 0 &&
+      n57?.kv.get(16)?.[0] === 0x41 &&
+      n205?.kv.get(16)?.[0] === 0x42 &&
+      n56.children.size === 0 &&
+      streamChunks.length === 4,
+    ),
+    `s56.data=${n56?.data.length} s57=${n57?.kv.get(16)?.[0]} s205=${n205?.kv.get(16)?.[0]} streamChunks=${streamChunks.length}`,
+  );
+  // Default disk-page decodePayload(buf) must still stop at 0x00 0x00 zero padding.
+  const diskDec = decodePayload(pkt1);
+  check(
+    'disk-zero-padding-still-stops',
+    !diskDec.error && diskDec.chunks.length === 2,
+    `chunks=${diskDec.chunks.length}`,
+  );
 }
 
 // ============================================================================

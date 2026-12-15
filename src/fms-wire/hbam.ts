@@ -61,7 +61,7 @@ export function* opsToChunks(
   const baseDepth = prefixRaw.length;
   for (const ops of opsBuffers) {
     if (!ops.length) continue;
-    const { chunks, error } = decodePayload(ops);
+    const { chunks, error } = decodePayload(ops, undefined, false);
     if (error) {
       throw new FmsWireError('protocol-malformed', `HBAM opcode decode error: ${error.message}`);
     }
@@ -97,7 +97,7 @@ export function mergeOpsIntoNode(
   const baseDepth = stack.length;
   for (const ops of opsBuffers) {
     if (!ops.length) continue;
-    const { chunks, error } = decodePayload(ops);
+    const { chunks, error } = decodePayload(ops, undefined, false);
     if (error) {
       throw new FmsWireError('protocol-malformed', `HBAM opcode decode error: ${error.message}`);
     }
@@ -279,7 +279,7 @@ export function compileCatalogEditsForWire(edits: readonly CatalogEdit[]): WireC
 
     const uploadOps = Buffer.concat(parts);
     // Self-check: ensure our generated slot-pack stream decodes cleanly before touching FMS.
-    const check = decodePayload(uploadOps);
+    const check = decodePayload(uploadOps, undefined, false);
     if (check.error) {
       throw new FmsWireError('protocol-malformed', `Generated invalid HBAM upload stream: ${check.error.message}`);
     }
@@ -426,7 +426,7 @@ export function compileSafeWirePlan(
     }
 
     const uploadOps = Buffer.concat(parts);
-    const check = decodePayload(uploadOps);
+    const check = decodePayload(uploadOps, undefined, false);
     if (check.error) {
       throw new FmsWireError('protocol-malformed', `Generated invalid HBAM subtree upload stream: ${check.error.message}`);
     }
