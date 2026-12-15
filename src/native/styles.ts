@@ -380,7 +380,9 @@ export function themeLayers(theme: Theme | undefined, gaps: ThemeGaps | undefine
     if (c) layers.push({ layer: { kind: 'theme-contextual', path: c.path }, rules: c.rules, unknowns: gaps?.get(c.path.join(',')) });
   }
   if (styleName) {
-    const named = theme.styles.find((s) => s.name === styleName);
+    const named =
+      (element !== undefined ? theme.styles.find((s) => s.name === styleName && s.element === element) : undefined) ??
+      theme.styles.find((s) => s.name === styleName);
     if (named) layers.push({ layer: { kind: 'theme-named-style', name: styleName, ...(displayName ? { displayName } : {}), ...(named.element !== undefined ? { element: named.element } : {}) }, rules: named.rules, unknowns: gaps?.get(`name:${styleName}`) });
     else extra.push(unresolved(`named-style:${displayName ?? 'unnamed'}`, 'theme-named-style'));
   }
