@@ -109,8 +109,22 @@ const cap = (o) => o?.capability?.status === 'supported' ? 'supported' : `${o?.c
   const d22 = pres.design(22);
   const tabs = find(d22?.render, (o) => o.kind === 'tab-control');
   report.check(S, 'tab control and panels supported', tabs?.capability.status === 'supported' && tabs.children.every((p) => p.capability.status === 'supported'), { tabs: cap(tabs) });
-  const charts = pres.catalog().layouts.flatMap((l) => walk(pres.design(l.id)?.render.objects).filter((o) => o.kind === 'chart'));
-  report.check(S, 'charts stay refused', charts.length > 0 && charts.every((o) => o.capability.reason === 'chart'), { charts: charts.length });
+  const charts = pres.catalog().layouts.flatMap((l) => {
+    const d = pres.design(l.id);
+    return walk(d?.render.objects).filter((o) => o.kind === 'chart').map((o) => ({ o, spec: d?.charts?.get(o.id), renderJson: JSON.stringify(d?.render ?? {}) }));
+  });
+  const supportedCharts = charts.filter((c) => c.o.capability.status === 'supported');
+  const refusedCharts = charts.filter((c) => c.o.capability.status !== 'supported');
+  report.check(
+    S,
+    'decoded charts supported with server-side specs; undecoded charts stay refused',
+    charts.length === 50
+      && supportedCharts.length === 49
+      && refusedCharts.length === 1
+      && supportedCharts.every((c) => c.o.chart && c.spec && !c.renderJson.includes('xFormula') && !c.renderJson.includes('yFormula'))
+      && refusedCharts.every((c) => c.o.capability.status === 'unsupported'),
+    { total: charts.length, supported: supportedCharts.length, refused: refusedCharts.length },
+  );
   const inert = find(pres.design(50)?.render, (o) => o.id === 23);
   report.check(S, 'button without an action is supported (does nothing, as in FileMaker)', inert?.kind === 'button' && !inert.action && inert.capability.status === 'supported', { capability: cap(inert) });
 }

@@ -10,7 +10,11 @@
 // classes, and the Save-as-XML export writes object-local CSS as `self:normal .self {...}` blocks of type
 // ObjectCustomStyle on top of ThemeCustomStyle names (CP0 Flicks/Charts XML). That ordering is CSS specificity of
 // those selectors; it is inferred from the exported structure, not from rendered FileMaker output. Longer
-// contextual paths and non-normal states are reported unsupported rather than guessed.
+// contextual paths are reported unsupported rather than guessed. Hover (2), pressed (3), focus (4) and checked (7)
+// rules of the object itself and of its icon become synthetic parts (self_hover, icon_pressed, self_active, ...);
+// other non-normal states (placeholder, 6, 15, 16, and states of text/inner_border/... parts) stay ignored.
+// State numbers are vendor STYLE_STATES, confirmed on the Flicks/Charts theme sheets (U3A): 1 is normal and carries
+// 683 self rules in Flicks; 2/3/4/7 carry 155/126/148/60 self rules and 68/74/41/49 icon rules.
 import { Pb, STYLE_ELEMENTS, STYLE_PARTS, STYLE_STATES, type StyleRule, type Theme } from '../../vendor/fmp12-reader/src/index.ts';
 import type { BorderLineStyle, ResolvedStyle, StyleColor, StyleGradient, StyleGradientStop, StyleLayer, StyleLayerKind, StyleLength, StylePart, ThemePresentation, TypedStyle, UnsupportedStyle } from './presentation-types.ts';
 
@@ -33,6 +37,38 @@ export const STYLE_LIMITS = {
   lineHeightPoints: { min: 1, max: 400 },    // points
 } as const;
 const within = (v: number | undefined, r: { min: number; max: number }) => (v !== undefined && v >= r.min && v <= r.max ? v : undefined);
+
+/**
+ * One typed box shadow (U3A). Lengths are points (= CSS px); `color` is the allowlisted StyleColor. Never CSS text.
+ * Wire contract shared with src/client/theme.ts shadowCss(): SHADOW_LIMITS below, at most `count.max` shadows.
+ */
+export interface StyleShadow {
+  inset?: boolean;
+  offsetX: number;
+  offsetY: number;
+  blur: number;
+  spread?: number;
+  color: StyleColor;
+}
+
+export const SHADOW_LIMITS = { offset: { min: -64, max: 64 }, blur: { min: 0, max: 128 }, spread: { min: -64, max: 64 }, count: { min: 1, max: 4 } } as const;
+
+/** Synthetic interactive-state parts (U3A), beside the presentation-types StylePart union. */
+export type InteractiveStylePart = 'self_hover' | 'self_pressed' | 'self_focus' | 'icon_hover' | 'icon_pressed' | 'icon_focus';
+/** StylePart plus the interactive-state parts; coordinator folds these into presentation-types StylePart. */
+export type StylePartExt = StylePart | InteractiveStylePart;
+/** TypedStyle plus `boxShadow` (U3A); `null` = `box-shadow: none` at this layer (clears an inherited shadow). */
+export interface TypedStyleExt extends TypedStyle {
+  boxShadow?: StyleShadow[] | null;
+}
+
+/** Synthetic part of an object/icon rule per state: 7 checked -> *_active; 2 hover, 3 pressed, 4 focus. */
+const STATE_PARTS: Record<number, { self: StylePartExt; icon: StylePartExt }> = {
+  2: { self: 'self_hover', icon: 'icon_hover' },
+  3: { self: 'self_pressed', icon: 'icon_pressed' },
+  4: { self: 'self_focus', icon: 'icon_focus' },
+  7: { self: 'self_active', icon: 'icon_active' },
+};
 
 /** Default theme element per object kind and field display (vendor STYLE_ELEMENTS), used when the object stores none. */
 export function defaultElement(kind: string, display?: string): number | undefined {
@@ -131,23 +167,80 @@ export function linearGradient(v: string): StyleGradient | undefined {
   return { kind: 'linear', angle: angle < 0 ? angle + 360 : angle, stops };
 }
 
+/** Splits at whitespace outside parentheses. */
+function topLevelTokens(v: string): string[] {
+  const out: string[] = [];
+  let depth = 0, cur = '';
+  for (const c of v) {
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    if (depth < 0) return [];
+    if (/\s/.test(c) && depth === 0) { if (cur) out.push(cur); cur = ''; }
+    else cur += c;
+  }
+  if (depth !== 0) return [];
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** A shadow length: `0` or a signed px value (the reader writes points as px). */
+function shadowLength(v: string): number | undefined {
+  if (v === '0') return 0;
+  const m = /^(-?\d{1,3}(?:\.\d{1,3})?)px$/.exec(v);
+  return m ? Number(m[1]) + 0 : undefined;
+}
+
+/**
+ * Parses a CSS `box-shadow` value as the reader writes it (vendor styles.ts property 122:
+ * `[inset ]<x> <y> <blur> <spread> <color>`), also accepting 2-4 lengths, `inset` first or last and the color first or
+ * last, comma-separated up to SHADOW_LIMITS.count.max shadows. `none` -> null. Anything else (other units, out-of-range
+ * values, non-rgb colors, extra tokens) -> undefined.
+ */
+export function boxShadow(v: string): StyleShadow[] | null | undefined {
+  const t = v.trim();
+  if (t === 'none') return null;
+  if (t.length > 600) return undefined;
+  const list = topLevelCommas(t);
+  if (list.length < SHADOW_LIMITS.count.min || list.length > SHADOW_LIMITS.count.max) return undefined;
+  const out: StyleShadow[] = [];
+  for (const one of list) {
+    const toks = topLevelTokens(one);
+    let inset = false;
+    if (toks[0] === 'inset') { inset = true; toks.shift(); } else if (toks.at(-1) === 'inset') { inset = true; toks.pop(); }
+    let c: StyleColor | undefined;
+    if (/^rgba?\(/.test(toks.at(-1) ?? '')) c = stopColor(toks.pop()!);
+    else if (/^rgba?\(/.test(toks[0] ?? '')) c = stopColor(toks.shift()!);
+    if (!c || toks.length < 2 || toks.length > 4) return undefined;
+    const n = toks.map(shadowLength);
+    if (n.some((x) => x === undefined)) return undefined;
+    const [x, y, blur = 0, spread] = n as number[];
+    if (within(x, SHADOW_LIMITS.offset) === undefined || within(y, SHADOW_LIMITS.offset) === undefined || within(blur, SHADOW_LIMITS.blur) === undefined) return undefined;
+    if (spread !== undefined && within(spread, SHADOW_LIMITS.spread) === undefined) return undefined;
+    out.push({ ...(inset ? { inset: true } : {}), offsetX: x, offsetY: y, blur, ...(spread !== undefined ? { spread } : {}), color: c });
+  }
+  return out;
+}
+
 /** Convert one rule's CSS map into an allowlisted style for its part, collecting what is not converted. */
-export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored: { property: string; reason: Ignored }[] = []): { part?: StylePart; style: TypedStyle } {
+export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored: { property: string; reason: Ignored }[] = []): { part?: StylePartExt; style: TypedStyleExt } {
   const partName = STYLE_PARTS[rule.part] as StylePart | undefined;
   const state = STYLE_STATES[rule.state] ?? `state-${rule.state}`;
-  const style: TypedStyle = {};
-  // Checked (state 7) rules of the object and its icon style the active button-bar segment / active tab: they become
-  // the synthetic parts self_active / icon_active. Their unconverted properties never change normal-state rendering,
-  // so they are counted as ignored (non-normal-state), not unsupported.
-  const active = rule.state === 7 && (partName === 'self' || partName === 'icon');
-  const target: StylePart | undefined = active ? (partName === 'self' ? 'self_active' : 'icon_active') : partName;
+  const style: TypedStyleExt = {};
+  // Checked (7), hover (2), pressed (3) and focus (4) rules of the object and its icon become synthetic parts
+  // (self_active / icon_active, self_hover / icon_hover, ...): the active segment or tab and the interactive states.
+  // None of them changes normal-state rendering, so each such rule is also counted as ignored (non-normal-state) for
+  // transparency, and its unconverted properties are ignored, never unsupported.
+  const synthetic = (partName === 'self' || partName === 'icon') && STATE_PARTS[rule.state] ? STATE_PARTS[rule.state][partName] : undefined;
+  const target: StylePartExt | undefined = synthetic ?? partName;
   const miss = (property: string, reason: UnsupportedStyle['reason']) => {
-    if (active) ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' });
+    if (synthetic) ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' });
     else unsupported.push({ part: partName ?? 'unknown', state, property, reason });
   };
   if (!partName) { for (const k of Object.keys(rule.css)) miss(k, 'unknown-part'); return { style }; }
-  // Hover/pressed/focus/... rules do not change normal-state rendering (B1b): counted as ignored, not unsupported.
-  if (rule.state !== 1 && !active) { ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' }); return { part: partName, style }; }
+  // Other non-normal rules (placeholder, text/inner_border/... in any non-normal state) do not change normal-state
+  // rendering (B1b): counted as ignored, not unsupported.
+  if (rule.state !== 1 && !synthetic) { ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' }); return { part: partName, style }; }
+  if (synthetic) ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' });
   const side = (s: string) => ((style.border ??= {})[s as 'top'] ??= {});
   for (const [k, v] of Object.entries(rule.css)) {
     let ok = true;
@@ -188,7 +281,13 @@ export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored
       if (/^\d{1,3}(\.\d{1,4})?$/.test(v)) { const x = within(Number(v), STYLE_LIMITS.lineHeightMultiple); ok = x !== undefined; if (ok) style.lineHeight = { multiple: x! }; }
       else { const p = within(points(v), STYLE_LIMITS.lineHeightPoints); ok = p !== undefined; if (ok) style.lineHeight = { points: p! }; }
     }
-    else if (k === 'box-shadow') { miss(k, 'effect'); continue; }
+    else if (k === 'box-shadow') {
+      // Typed shadows only (U3A); `none` clears an inherited shadow. Malformed / out-of-range values stay an effect gap.
+      const sh = boxShadow(v);
+      if (sh === undefined) { miss(k, 'effect'); continue; }
+      style.boxShadow = sh;
+    }
+    else if (k === 'filter' || k === 'backdrop-filter' || k === 'text-shadow' || k === 'mix-blend-mode') { miss(k, 'effect'); continue; }
     else if (k === '--fm-vertical-align') {
       const a = ({ 'flex-start': 'top', center: 'center', 'flex-end': 'bottom' } as Record<string, 'top' | 'center' | 'bottom'>)[v];
       ok = !!a; if (a) style.verticalAlign = a;
@@ -207,9 +306,10 @@ export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored
  * `backgroundGradient: null` (background-image: none) clears an inherited gradient; a background color alone does not
  * (FileMaker headers declare a transparent background-color beside their gradient).
  */
-export function merge(into: TypedStyle, add: TypedStyle): void {
-  for (const [k, v] of Object.entries(add) as [keyof TypedStyle, unknown][]) {
-    if (k === 'backgroundGradient') into.backgroundGradient = add.backgroundGradient ? { ...add.backgroundGradient, stops: add.backgroundGradient.stops.map((s) => ({ ...s })) } : add.backgroundGradient;
+export function merge(into: TypedStyleExt, add: TypedStyleExt): void {
+  for (const [k, v] of Object.entries(add) as [keyof TypedStyleExt, unknown][]) {
+    if (k === 'boxShadow') into.boxShadow = add.boxShadow ? add.boxShadow.map((x) => ({ ...x, color: { ...x.color } })) : add.boxShadow;
+    else if (k === 'backgroundGradient') into.backgroundGradient = add.backgroundGradient ? { ...add.backgroundGradient, stops: add.backgroundGradient.stops.map((s) => ({ ...s })) } : add.backgroundGradient;
     else if (k === 'border') {
       const b = (into.border ??= {});
       for (const s of SIDES) if (add.border?.[s]) b[s] = { ...b[s], ...add.border[s] };
@@ -296,7 +396,7 @@ export function classifyGap(e: GapEntry): Classified {
 
 /** Apply layers lowest first. */
 export function resolve(themeId: number | undefined, element: number | undefined, layers: LayerInput[], extra: UnsupportedStyle[] = []): ResolvedStyle {
-  const parts: Partial<Record<StylePart, TypedStyle>> = {};
+  const parts: Partial<Record<StylePartExt, TypedStyleExt>> = {};
   const unsupported: UnsupportedStyle[] = [...extra];
   const ignored = new Map<string, { property: string; reason: Ignored; count: number }>();
   const ignore = (property: string, reason: Ignored) => { const k = `${property}|${reason}`; const e = ignored.get(k); if (e) e.count++; else ignored.set(k, { property, reason, count: 1 }); };

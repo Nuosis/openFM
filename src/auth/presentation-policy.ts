@@ -49,7 +49,7 @@ function evaluationOf(snapshot: Snapshot, b: FieldBinding, layoutOcc: number | u
     const s = def?.summary;
     if (!s) return { ...b, capability: unsupportedCap('summary-definition-missing') };
     if (b.occurrenceId !== layoutOcc) return { ...b, capability: unsupportedCap('summary-outside-layout-occurrence') };
-    if (s.running || s.restartFieldId) return { ...b, capability: unsupportedCap('summary-running-or-restart') };
+    if (!s.running && s.restartFieldId) return { ...b, capability: unsupportedCap('summary-restart-without-running') };
     if (!SUMMARY_TYPES.has(s.type)) return { ...b, capability: unsupportedCap(`summary-${s.type}`) };
     return { ...b, evaluation: 'summary', capability: SUPPORTED };
   }

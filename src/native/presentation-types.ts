@@ -217,6 +217,8 @@ export interface RenderObject {
   graphicImageId?: number;
   /** Container field: how the stored image is fitted to the object. */
   containerFormat?: 'crop' | 'reduce' | 'enlarge' | 'reduce-or-enlarge';
+  /** Decoded chart descriptor (client-safe only; formulas live on LayoutDesign.charts server-side). */
+  chart?: { objectId: number; chartType: import('./charts.ts').ChartType; dataSource: import('./charts.ts').ChartDataSource };
   children?: RenderObject[];
   capability: CapabilityState;
 }
@@ -299,6 +301,8 @@ export interface LayoutDesign {
    * formula the reader cannot decode makes the object's formatting 'unsupported', never silently skipped).
    */
   conditions?: Map<number, { rules: ConditionRule[]; complete: boolean; stored: number }>;
+  /** Server-side decoded chart specs by object id (formulas never leave the server). */
+  charts?: Map<number, import('./charts.ts').ChartSpec>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -372,6 +376,8 @@ export interface TypedStyle {
   iconColor?: StyleColor;
   /** Icon size (FileMaker `-fm-icon-size`), non-negative. */
   iconSize?: StyleLength;
+  /** Typed allowlisted box-shadow list (`null` clears inherited shadows). */
+  boxShadow?: import('./styles.ts').StyleShadow[] | null;
 }
 
 export interface StyleGradientStop {
@@ -398,7 +404,9 @@ export type StylePart = 'self' | 'inner_border' | 'text' | 'icon' | 'repeat_bord
   /** Button-bar segment dividers (part 29). */
   | 'divider'
   /** Synthetic: the checked/active state (state 7) of the object itself and of its icon (active segment, active tab). */
-  | 'self_active' | 'icon_active';
+  | 'self_active' | 'icon_active'
+  /** Synthetic: interactive hover (state 2), pressed (state 3), and focus (state 4) states of self and icon. */
+  | 'self_hover' | 'self_pressed' | 'self_focus' | 'icon_hover' | 'icon_pressed' | 'icon_focus';
 
 /** A property we did not convert, and why. `property` is a CSS-like name or `native:<id>` for an unknown property id. */
 export interface UnsupportedStyle {

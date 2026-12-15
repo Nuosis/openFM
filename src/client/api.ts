@@ -51,6 +51,7 @@ export interface Page {
   totalCount?: number;
   offset?: number;
   quickFind?: string;
+  grandSummaries?: Record<string, any>;
   records: RecordData[];
   next?: string;
 }
@@ -399,8 +400,22 @@ export async function openView(id: string, req: ViewRequest, signal?: AbortSigna
   return normPage((await call<any>('POST', `${db(id)}/views`, req, signal)).data);
 }
 
-export async function updateView(id: string, viewId: string, change: { find?: FindRequest | null; quickFind?: string | null; showAll?: boolean; sort?: SortKey[]; currentRecordId?: number }, signal?: AbortSignal): Promise<Page> {
+export async function updateView(
+  id: string,
+  viewId: string,
+  change: { find?: FindRequest | null; multiFind?: unknown; omitRecordId?: number; showOmitted?: boolean; quickFind?: string | null; showAll?: boolean; sort?: SortKey[]; currentRecordId?: number },
+  signal?: AbortSignal,
+): Promise<Page> {
   return normPage((await call<any>('PATCH', `${db(id)}/views/${encodeURIComponent(viewId)}`, change, signal)).data);
+}
+
+export async function chartData(id: string, viewId: string, objectId: number, recordId?: number, signal?: AbortSignal): Promise<any> {
+  const qs = recordId !== undefined ? `?recordId=${encodeURIComponent(String(recordId))}` : '';
+  return (await call<any>('GET', `${db(id)}/views/${encodeURIComponent(viewId)}/charts/${objectId}${qs}`, undefined, signal)).data;
+}
+
+export function exportViewUrl(id: string, viewId: string, format: 'csv' | 'tsv'): string {
+  return `${ROOT}${db(id)}/views/${encodeURIComponent(viewId)}/export?format=${encodeURIComponent(format)}`;
 }
 
 export async function records(id: string, viewId: string, cursor: string | undefined, signal?: AbortSignal): Promise<Page> {
@@ -477,6 +492,7 @@ function normPage(d: any, used?: string): Page {
     totalCount: count(d?.totalCount),
     offset: count(d?.offset),
     quickFind: typeof d?.quickFind === 'string' ? d.quickFind : undefined,
+    ...(d?.grandSummaries && typeof d.grandSummaries === 'object' ? { grandSummaries: d.grandSummaries } : {}),
     records: Array.isArray(list) ? list.map(normRecord) : [],
     next: nextOf(d, used),
   };

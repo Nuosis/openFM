@@ -269,6 +269,8 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}'],
   [/^databases\/[^/]+\/views\/[^/]+\/records\/[^/]+\/portals\/[^/]+\/rows$/, 'databases/{dbId}/views/{viewId}/records/{id}/portals/{id}/rows'],
   [/^databases\/[^/]+\/views\/[^/]+\/value-lists\/[^/]+$/, 'databases/{dbId}/views/{viewId}/value-lists/{id}'],
+  [/^databases\/[^/]+\/views\/[^/]+\/export$/, 'databases/{dbId}/views/{viewId}/export'],
+  [/^databases\/[^/]+\/views\/[^/]+\/charts\/[^/]+$/, 'databases/{dbId}/views/{viewId}/charts/{id}'],
 ];
 function template(segs: string[]): string {
   const path = segs.join('/');
@@ -1201,8 +1203,25 @@ export class ClientRouter {
         const cursor = url.searchParams.get('cursor') ?? undefined;
         const jumpParam = url.searchParams.get('jump') ?? undefined;
         const recordIdParam = url.searchParams.get('recordId') ?? undefined;
-        if ([...url.searchParams.keys()].some((k) => k !== 'cursor' && k !== 'jump' && k !== 'recordId')) throw invalid('Only cursor, jump or recordId parameters are accepted');
+        const formatParam = url.searchParams.get('format') ?? undefined;
+        if ([...url.searchParams.keys()].some((k) => k !== 'cursor' && k !== 'jump' && k !== 'recordId' && k !== 'format')) {
+          throw invalid('Only cursor, jump, recordId or format parameters are accepted');
+        }
         if (cursor !== undefined && jumpParam !== undefined) throw invalid('cursor and jump cannot be combined');
+        if (segs.length === 5 && sub === 'export' && (method === 'GET' || method === 'HEAD')) {
+          if (cursor !== undefined || jumpParam !== undefined || recordIdParam !== undefined) throw invalid('export accepts only the format parameter');
+          const fmt = formatParam ?? 'csv';
+          if (fmt !== 'csv' && fmt !== 'tsv') throw invalid('format must be csv or tsv');
+          const exported = await this.s.ops.exportRecords(rc, viewId, fmt);
+          confirmBeforePublish(this.s, lease.snapshot, drop, binding);
+          return send(200, exported.bytes, exported.headers);
+        }
+        if (formatParam !== undefined) throw invalid('format is only accepted on view export');
+        if (segs.length === 6 && sub === 'charts' && method === 'GET') {
+          if (cursor !== undefined || jumpParam !== undefined) throw invalid('charts accept only an optional recordId parameter');
+          const recId = recordIdParam !== undefined ? intId(recordIdParam, 'recordId') : undefined;
+          return out(await this.s.ops.chartData(rc, viewId, intId(subId, 'objectId'), recId));
+        }
         if (segs.length === 5 && sub === 'related' && method === 'POST') {
           if (cursor !== undefined || jumpParam !== undefined || recordIdParam !== undefined) throw invalid('POST /views/{viewId}/related takes no query parameters');
           const relBody = await readJson(req, this.s.config.client.maxBodyBytes);

@@ -1,7 +1,8 @@
 // Summary fields over the complete authorized found set (CP2, CLIENT-PLAN §5). Never over a visible page.
 // Admitted: total, count, minimum, maximum and average of a number field, non-running. Average is returned only when
 // the exact quotient terminates (FileMaker's rounding of non-terminating averages is not established); otherwise it
-// is refused. Running totals, restarts, fraction of total, standard deviations and list are refused.
+// is refused. `summarize` refuses running totals and restarts (see summarizeRunning / summarizeGroup below, U3A);
+// standard deviations and list are refused everywhere.
 //
 // C1b B2 declared behaviour (modelled; FileMaker parity NOT ASSESSED, no native summary observation exists):
 // - Root summaries only: a summary field is computed over the layout occurrence's complete sorted found set, never a
@@ -40,8 +41,21 @@ function divideExact(sum: string, count: number): string | undefined {
   return canonicalDecimal((neg ? '-' : '') + t);
 }
 
+/** A summary field definition (vendor schema `summary`): the summarized field, type, running and restart options. */
+export interface SummaryDefinition {
+  type: string;
+  fieldId: number;
+  running?: boolean;
+  restartFieldId?: number;
+}
+
 export function summarize(resolver: Resolver, tableId: number, summary: { type: string; fieldId: number; running: boolean; restartFieldId?: number }, found: NativeRecord[]): CalcValue {
   if (summary.running || summary.restartFieldId) throw new CalcRefusal('summary-running-or-restart');
+  return aggregate(resolver, tableId, summary, found);
+}
+
+/** The shared non-running aggregate of `summarize`, `summarizeRunning` and `summarizeGroup` over one record slice. */
+function aggregate(resolver: Resolver, tableId: number, summary: SummaryDefinition, found: readonly NativeRecord[]): CalcValue {
   const f = resolver.field(tableId, summary.fieldId);
   if (!f) throw new CalcRefusal('summary-field-missing');
   if (f.kind !== 'normal' && !(f.kind === 'calculation' && f.stored)) throw new CalcRefusal('summary-of-unstored-value');
@@ -65,4 +79,88 @@ export function summarize(resolver: Resolver, tableId: number, summary: { type: 
     }
   }
   throw new CalcRefusal(`summary-${summary.type}-not-supported`);
+}
+
+// ---- U3A: running summaries and group (sub-summary / grand summary) slices ----
+// Modelled from FileMaker's documented options, FileMaker parity NOT ASSESSED (no native summary observation exists):
+// - "Running total" (running: true): the value at a record is the aggregate of the sorted found set from its start (or
+//   from the restart point) through that record inclusive. Total, count, average, minimum and maximum share
+//   `aggregate` above, so every refusal of `summarize` (stored text, repeating/global/unstored source, nonterminating
+//   averages) applies unchanged to each running prefix.
+// - "Restart summary for each sorted group" (restartFieldId): the prefix starts at the first record of the contiguous
+//   run of records, walking back from `recordIndex`, whose restart-field values equal those of found[recordIndex]. The
+//   caller passes the found set sorted by that field; contiguity is all this function uses.
+// - Fraction of total in a group: exact sum(group) / sum(grand found set); a nonterminating quotient or a zero grand
+//   total is refused. Standard deviations and list stay refused (no evidenced precision for summary fields).
+
+/** Exact decimal quotient a / b, or undefined when it does not terminate. */
+function divideDecimalExact(a: string, b: string): string | undefined {
+  const split = (x: string) => {
+    const neg = x.startsWith('-');
+    const [i, f = ''] = x.replace('-', '').split('.');
+    return { n: (neg ? -1n : 1n) * BigInt(i + f), s: f.length };
+  };
+  const x = split(a), y = split(b);
+  if (y.n === 0n) return undefined;
+  let n = x.n * 10n ** BigInt(y.s);
+  let d = y.n * 10n ** BigInt(x.s);
+  const neg = (n < 0n) !== (d < 0n) && n !== 0n;
+  if (n < 0n) n = -n;
+  if (d < 0n) d = -d;
+  const g = (p: bigint, q: bigint): bigint => (q === 0n ? p : g(q, p % q));
+  const k = g(n, d);
+  if (k > 1n) { n /= k; d /= k; }
+  let rest = d;
+  while (rest % 2n === 0n) rest /= 2n;
+  while (rest % 5n === 0n) rest /= 5n;
+  if (rest !== 1n) return undefined;
+  let scale = 0;
+  while (n % d !== 0n) { n *= 10n; scale++; if (scale > 400) return undefined; }
+  let t = (n / d).toString().padStart(scale + 1, '0');
+  if (scale) t = `${t.slice(0, -scale)}.${t.slice(-scale)}`;
+  return canonicalDecimal((neg ? '-' : '') + t);
+}
+
+/** Values of one field on one record, compared as a whole (all repetitions) for restart grouping. */
+function groupKey(resolver: Resolver, tableId: number, fieldId: number, rec: NativeRecord): string {
+  return JSON.stringify(resolver.values(tableId, fieldId, rec));
+}
+
+/**
+ * Running summary value at found[recordIndex]: the aggregate of found[start..recordIndex] inclusive, where `start` is
+ * 0, or with `def.restartFieldId` the first record of the contiguous group sharing found[recordIndex]'s restart value.
+ * A non-running definition is the plain (whole found set) summary, as FileMaker shows it on every record.
+ */
+export function summarizeRunning(resolver: Resolver, tableId: number, def: SummaryDefinition, found: readonly NativeRecord[], recordIndex: number): CalcValue {
+  if (!Number.isInteger(recordIndex) || recordIndex < 0 || recordIndex >= found.length) throw new CalcRefusal('summary-record-index-out-of-range');
+  if (!def.running && !def.restartFieldId) return aggregate(resolver, tableId, def, found);
+  // FileMaker only offers "restart" together with "running total".
+  if (!def.running) throw new CalcRefusal('summary-restart-without-running');
+  if (def.type === 'fractionOfTotal') throw new CalcRefusal('summary-running-fraction-not-supported');
+  let start = 0;
+  if (def.restartFieldId !== undefined) {
+    const rf = resolver.field(tableId, def.restartFieldId);
+    if (!rf) throw new CalcRefusal('summary-restart-field-missing');
+    const key = groupKey(resolver, tableId, rf.id, found[recordIndex]);
+    start = recordIndex;
+    while (start > 0 && groupKey(resolver, tableId, rf.id, found[start - 1]) === key) start--;
+  }
+  return aggregate(resolver, tableId, def, found.slice(start, recordIndex + 1));
+}
+
+/**
+ * A summary aggregate over one group slice (a sub-summary's sorted group, or the whole found set for a grand
+ * summary). `fractionOfTotal` is sum(group) / sum(grandTotalFound ?? groupRecords). Running definitions are refused
+ * here: a running value belongs to a record (summarizeRunning at the group's last record).
+ */
+export function summarizeGroup(resolver: Resolver, tableId: number, def: SummaryDefinition, groupRecords: readonly NativeRecord[], grandTotalFound?: readonly NativeRecord[]): CalcValue {
+  if (def.running) throw new CalcRefusal('summary-running-in-group');
+  if (def.type !== 'fractionOfTotal') return aggregate(resolver, tableId, def, groupRecords);
+  const total = (rs: readonly NativeRecord[]) => aggregate(resolver, tableId, { ...def, type: 'total' }, rs);
+  const part = total(groupRecords), whole = total(grandTotalFound ?? groupRecords);
+  if (part.t !== 'number' || whole.t !== 'number') throw new CalcRefusal('summary-fraction-not-numeric');
+  if (compareDecimal(whole.v, '0') === 0) throw new CalcRefusal('summary-fraction-of-zero-total');
+  const q = divideDecimalExact(part.v, whole.v);
+  if (q === undefined) throw new CalcRefusal('summary-fraction-not-terminating');
+  return { t: 'number', v: q };
 }

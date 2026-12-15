@@ -2,7 +2,7 @@
 import * as api from './api.ts';
 import { ApiError, type FindRequest, type SortKey } from './api.ts';
 import { clear, h } from './dom.ts';
-import { findPanel, type FieldChoice } from './find.ts';
+import { findPanel, type FieldChoice, type MultiFindSpec } from './find.ts';
 import { capabilityGaps, fieldLabel, reasonText, renderLayout, walk, type RenderEnv } from './layout.ts';
 import { show } from './format.ts';
 import { sortPanel } from './sort.ts';
@@ -43,6 +43,7 @@ const ui = {
   setInfo: $('set-info'),
   findBtn: $<HTMLButtonElement>('find-btn'),
   sortBtn: $<HTMLButtonElement>('sort-btn'),
+  exportBtn: $<HTMLButtonElement>('export-btn'),
   newRecBtn: $<HTMLButtonElement>('new-rec-btn'),
   dupRecBtn: $<HTMLButtonElement>('dup-rec-btn'),
   saveRecBtn: $<HTMLButtonElement>('save-rec-btn'),
@@ -1011,6 +1012,7 @@ function env(): RenderEnv | undefined {
       api.containerFieldUrl(file.id, ref.tableId, ref.recordId, ref.fieldId, ref.repetition, file.generation, true),
     uploadContainer,
     clearContainer,
+    loadChart: (obj: any, recordId?: number) => void fetchChartData(file, view, obj, recordId),
   };
 }
 
@@ -1142,6 +1144,7 @@ async function openLayout(layoutId: number, opts?: { initialViewAs?: ViewAsMode;
     view.offset = page.offset ?? 0;
     view.foundCount = page.foundCount ?? page.records.length;
     view.totalCount = page.totalCount;
+    view.grandSummaries = page.grandSummaries;
     view.index = 0;
     view.loading = false;
     render();
@@ -1164,7 +1167,7 @@ async function openLayout(layoutId: number, opts?: { initialViewAs?: ViewAsMode;
 }
 
 /** Open (or revise) the server view with a find and sort; the first page replaces what is shown. */
-async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[], opts?: { quickFind?: string | null; showAll?: boolean }): Promise<void> {
+async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[], opts?: { quickFind?: string | null; showAll?: boolean; sortOnly?: boolean }): Promise<void> {
   const fileId = state.fileId!;
   const { ticket, signal } = state.latest.begin('view');
   view.loading = true;
@@ -1175,13 +1178,13 @@ async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[
     const nextQuickFind = opts?.showAll ? undefined : (opts && 'quickFind' in opts ? (opts.quickFind || undefined) : view.quickFind);
     const req = { layoutId: view.layoutId, find: opts?.showAll ? null : find, ...(nextQuickFind ? { quickFind: nextQuickFind } : {}), sort, pageSize: pageSizeFor(view.model) };
     if (view.viewId) {
+      const patch = opts?.showAll
+        ? { showAll: true, sort }
+        : opts?.sortOnly
+          ? { sort }
+          : { find, ...(opts && 'quickFind' in opts ? { quickFind: opts.quickFind } : {}), sort };
       try {
-        page = await api.updateView(
-          fileId,
-          view.viewId,
-          opts?.showAll ? { showAll: true, sort } : { find, ...(opts && 'quickFind' in opts ? { quickFind: opts.quickFind } : {}), sort },
-          signal,
-        );
+        page = await api.updateView(fileId, view.viewId, patch, signal);
       } catch (e) {
         // An expired view is reopened; any other refusal stands.
         if (!(e instanceof ApiError) || !(e.status === 404 || (e.status === 410 && e.code !== 'stale-generation'))) throw e;
@@ -1191,18 +1194,22 @@ async function runView(view: ViewState, find: FindRequest | null, sort: SortKey[
     if (!state.latest.current('view', ticket) || state.view !== view) return;
     view.viewId = page.viewId ?? view.viewId;
     view.revision = page.revision;
-    view.find = opts?.showAll ? null : find;
-    view.quickFind = page.quickFind ?? nextQuickFind;
-    if (opts?.showAll) view.restricted = false;
+    if (!opts?.sortOnly) {
+      view.find = opts?.showAll ? null : find;
+      view.quickFind = page.quickFind ?? nextQuickFind;
+      if (opts?.showAll) view.restricted = false;
+    }
     view.sort = sort;
     view.offset = page.offset ?? 0;
     view.records = page.records;
     view.next = page.next;
     view.foundCount = page.foundCount ?? page.records.length;
     view.totalCount = page.totalCount;
+    view.grandSummaries = page.grandSummaries;
     view.index = 0;
     view.unavailable = undefined;
     view.portals.clear();
+    view.charts.clear();
     clearDraft(view);
   } catch (e) {
     if (!state.latest.current('view', ticket) || state.view !== view) return;
@@ -1290,10 +1297,12 @@ async function jumpToRecord(target: 'last' | number): Promise<void> {
     view.next = page.next;
     if (page.foundCount !== undefined) view.foundCount = page.foundCount;
     if (page.totalCount !== undefined) view.totalCount = page.totalCount;
+    view.grandSummaries = page.grandSummaries;
     view.index = target === 'last'
       ? Math.max(0, page.records.length - 1)
       : Math.max(0, Math.min(page.records.length - 1, target - 1 - offset));
     view.portals.clear();
+    view.charts.clear();
     render();
     const recId = view.records[view.index]?.recordId;
     if (recId !== undefined && (view.model.layoutTriggers ?? []).some((t: any) => t.event === 'OnRecordLoad')) {
@@ -1441,15 +1450,77 @@ ui.next.addEventListener('click', async () => {
   if (view.next && (await loadMore()) && state.view === view) select(view.index + 1);
 });
 
-// ---------- find / sort panels ----------
+// ---------- charts & multi-find / omit / export ----------
 
-let openPanel: 'find' | 'sort' | 'new' | 'delete' | undefined;
+async function fetchChartData(file: FileState, view: ViewState, obj: any, recordId?: number): Promise<void> {
+  if (!view.viewId) return;
+  const rev = view.revision ?? '0';
+  const key = obj.chart?.dataSource === 'found-set' ? `${rev}:${obj.id}` : `${rev}:${obj.id}:${recordId ?? 0}`;
+  if (view.charts.has(key)) return;
+  view.charts.set(key, { status: 'loading' });
+  try {
+    const data = await api.chartData(file.id, view.viewId, obj.id, recordId);
+    if (state.view !== view || state.fileId !== file.id || (view.revision ?? '0') !== rev) return;
+    view.charts.set(key, { status: 'ready', data });
+    render();
+  } catch (e) {
+    if (handle(e, file.id)) return;
+    if (state.view !== view || state.fileId !== file.id || (view.revision ?? '0') !== rev) return;
+    view.charts.set(key, { status: 'unavailable', reason: e instanceof ApiError ? e.message : 'Chart unavailable' });
+    render();
+  }
+}
+
+async function runViewChange(
+  view: ViewState,
+  change: { multiFind?: MultiFindSpec; omitRecordId?: number; showOmitted?: boolean },
+  opts?: { markRestricted?: boolean },
+): Promise<void> {
+  const fileId = state.fileId!;
+  if (!view.viewId) return;
+  const { ticket, signal } = state.latest.begin('view');
+  view.loading = true;
+  syncControls();
+  renderStatus();
+  try {
+    const page = await api.updateView(fileId, view.viewId, change, signal);
+    if (!state.latest.current('view', ticket) || state.view !== view) return;
+    view.viewId = page.viewId ?? view.viewId;
+    view.revision = page.revision;
+    if (opts?.markRestricted) view.restricted = true;
+    view.offset = page.offset ?? 0;
+    view.records = page.records;
+    view.next = page.next;
+    view.foundCount = page.foundCount ?? page.records.length;
+    view.totalCount = page.totalCount;
+    view.grandSummaries = page.grandSummaries;
+    view.index = 0;
+    view.unavailable = undefined;
+    view.portals.clear();
+    view.charts.clear();
+    clearDraft(view);
+  } catch (e) {
+    if (!state.latest.current('view', ticket) || state.view !== view) return;
+    if (handle(e, fileId)) return;
+    notice(e instanceof ApiError ? e.message : 'The request failed');
+  } finally {
+    if (state.view === view && state.latest.current('view', ticket)) {
+      view.loading = false;
+      render();
+    }
+  }
+}
+
+// ---------- find / sort / export panels ----------
+
+let openPanel: 'find' | 'sort' | 'new' | 'delete' | 'export' | undefined;
 function closePanel(): void {
   openPanel = undefined;
   clear(ui.panel);
   ui.panel.hidden = true;
   ui.findBtn.setAttribute('aria-expanded', 'false');
   ui.sortBtn.setAttribute('aria-expanded', 'false');
+  ui.exportBtn.setAttribute('aria-expanded', 'false');
   ui.newRecBtn.setAttribute('aria-expanded', 'false');
   ui.delRecBtn.setAttribute('aria-expanded', 'false');
 }
@@ -1465,7 +1536,7 @@ function togglePanel(kind: 'find' | 'sort'): void {
   closePanel();
   openPanel = kind;
   const fields = fieldChoices(view, file);
-  const done = (f: FindRequest | null, s: SortKey[]) => {
+  const done = (f: FindRequest | null, s: SortKey[], opts?: { showAll?: boolean; sortOnly?: boolean }) => {
     if (hasDraft(view)) {
       notice('Save or revert your edits before changing find or sort');
       return;
@@ -1473,11 +1544,42 @@ function togglePanel(kind: 'find' | 'sort'): void {
     const back = kind === 'find' ? ui.findBtn : ui.sortBtn;
     closePanel();
     back.focus();
-    void runView(view, f, s);
+    void runView(view, f, s, opts);
   };
   const el = kind === 'find'
-    ? findPanel(fields, view.find, (f) => done(f, view.sort), () => { closePanel(); ui.findBtn.focus(); })
-    : sortPanel(fields, view.sort, (s) => done(view.find, s), () => { closePanel(); ui.sortBtn.focus(); });
+    ? findPanel(fields, view.find, (f) => done(f, view.sort, f === null ? { showAll: true } : undefined), () => { closePanel(); ui.findBtn.focus(); }, {
+        onMultiFind: (spec) => {
+          if (hasDraft(view)) {
+            notice('Save or revert your edits before changing find');
+            return;
+          }
+          closePanel();
+          ui.findBtn.focus();
+          void runViewChange(view, { multiFind: spec }, { markRestricted: true });
+        },
+        onOmitRecord: () => {
+          const rec = view.records[view.index];
+          if (!rec) return;
+          if (hasDraft(view)) {
+            notice('Save or revert your edits before omitting a record');
+            return;
+          }
+          closePanel();
+          ui.findBtn.focus();
+          void runViewChange(view, { omitRecordId: rec.recordId }, { markRestricted: true });
+        },
+        onShowOmitted: () => {
+          if (hasDraft(view)) {
+            notice('Save or revert your edits before showing omitted records');
+            return;
+          }
+          closePanel();
+          ui.findBtn.focus();
+          void runViewChange(view, { showOmitted: true }, { markRestricted: true });
+        },
+        hasCurrentRecord: !!view.records[view.index],
+      })
+    : sortPanel(fields, view.sort, (s) => done(view.find, s, { sortOnly: true }), () => { closePanel(); ui.sortBtn.focus(); });
   ui.panel.append(el);
   ui.panel.hidden = false;
   (kind === 'find' ? ui.findBtn : ui.sortBtn).setAttribute('aria-expanded', 'true');
@@ -1485,6 +1587,38 @@ function togglePanel(kind: 'find' | 'sort'): void {
 }
 ui.findBtn.addEventListener('click', () => togglePanel('find'));
 ui.sortBtn.addEventListener('click', () => togglePanel('sort'));
+
+ui.exportBtn.addEventListener('click', () => {
+  const file = state.fileId ? state.files.get(state.fileId) : undefined;
+  const view = state.view;
+  if (!file || !view?.viewId || view.unavailable) return;
+  if (openPanel === 'export') return closePanel();
+  closePanel();
+  openPanel = 'export';
+  const count = view.foundCount;
+  const csvLink = h('a', {
+    class: 'primary fm-export-link',
+    href: api.exportViewUrl(file.id, view.viewId, 'csv'),
+    download: '',
+    text: 'Download CSV (.csv)',
+  });
+  const tsvLink = h('a', {
+    class: 'fm-export-link',
+    href: api.exportViewUrl(file.id, view.viewId, 'tsv'),
+    download: '',
+    text: 'Download Excel TSV (.tsv)',
+  });
+  const cancelBtn = h('button', { type: 'button', text: 'Close' }) as HTMLButtonElement;
+  cancelBtn.addEventListener('click', () => { closePanel(); ui.exportBtn.focus(); });
+  const box = h('div', { class: 'panel export-panel', role: 'region', 'aria-label': 'Export records' },
+    h('h2', { text: 'Export records' }),
+    h('p', { class: 'note', text: `${count} record${count === 1 ? '' : 's'} in current found set.` }),
+    h('div', { class: 'panel-actions' }, csvLink, tsvLink, cancelBtn));
+  ui.panel.append(box);
+  ui.panel.hidden = false;
+  ui.exportBtn.setAttribute('aria-expanded', 'true');
+  csvLink.focus();
+});
 
 // ---------- C1c record create / edit / delete ----------
 
@@ -1950,7 +2084,7 @@ function renderStatus(): void {
   const nodes: Node[] = [];
   if (view.loading) nodes.push(h('p', { class: 'note', text: 'Loading…' }));
   if (view.unavailable) nodes.push(h('p', { class: 'warn', role: 'alert', text: `Records unavailable: ${view.unavailable}` }));
-  else if (!view.loading && (view.find || view.quickFind) && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
+  else if (!view.loading && (view.find || view.quickFind || view.restricted) && view.foundCount === 0) nodes.push(h('p', { class: 'warn', role: 'status', text: 'No records match this find.' }));
   for (const t of view.model.layoutTriggers ?? []) {
     if (t.event === 'OnLayoutEnter' || t.event === 'OnRecordLoad') continue;
     nodes.push(h('p', { class: 'warn', text: `${t.event} script not run: the found set and record may differ from FileMaker.` }));
@@ -1981,6 +2115,8 @@ function syncControls(): void {
   ui.next.disabled = !usable || (view!.index + 1 >= view!.records.length && !view!.next);
   ui.findBtn.disabled = !view || !!view.unavailable;
   ui.sortBtn.disabled = ui.findBtn.disabled;
+  ui.exportBtn.hidden = !usable;
+  ui.exportBtn.disabled = !usable || n === 0 || view!.loading || writeBusy;
   const rec = usable ? view!.records[view!.index] : undefined;
   const canWrite = !!file?.writable && !!view && !view.unavailable && view.model.tableId !== undefined;
   const draftRec = hasDraft(view) ? view!.records.find((r) => r.recordId === view!.draftRecordId) : undefined;
@@ -2004,7 +2140,7 @@ function syncControls(): void {
     info.push(view!.sort.length ? 'sorted' : 'unsorted');
   }
   ui.setInfo.textContent = info.join(' · ');
-  ui.findBtn.classList.toggle('active', !!view?.find);
+  ui.findBtn.classList.toggle('active', !!(view?.find || view?.restricted));
   ui.sortBtn.classList.toggle('active', !!view?.sort.length);
   quickNav.update({
     viewAs: view?.viewAs ?? view?.model?.view ?? 'form',

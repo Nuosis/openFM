@@ -390,3 +390,27 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .fm-repeating-v { flex-direction: column; }
 .fm-repeating-h { flex-direction: row; }
 .fm-repetition { flex: 1 1 0; min-width: 0; min-height: 0; }
+.fm-chart-wrap { width: 100%; height: 100%; overflow: hidden; background: #fff; border: 1px solid rgba(15, 23, 42, .12); border-radius: 4px; }
+.fm-chart-loading { display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--muted); }
+.fm-grand-summary { background: #e8edf5; border-top: 1px solid #c5cedb; border-bottom: 1px solid #c5cedb; }
+.request { border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+.request-head { margin-bottom: 6px; }
+.omit-label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.fm-has-hover[data-fm-hover~="bg"]:hover { background-color: var(--fm-hover-bg) !important; }
+.fm-has-hover[data-fm-hover~="bg-image"]:hover { background-image: var(--fm-hover-bg-image) !important; }
+.fm-has-hover[data-fm-hover~="color"]:hover { color: var(--fm-hover-color) !important; }
+.fm-has-hover[data-fm-hover~="border"]:hover { border-color: var(--fm-hover-border) !important; }
+.fm-has-hover[data-fm-hover~="shadow"]:hover { box-shadow: var(--fm-hover-shadow) !important; }
+.fm-has-hover[data-fm-hover~="icon"]:hover .fm-icon { background-color: var(--fm-hover-icon-color) !important; }
+.fm-has-focus[data-fm-focus~="bg"]:is(:focus-visible, :focus-within) { background-color: var(--fm-focus-bg) !important; }
+.fm-has-focus[data-fm-focus~="bg-image"]:is(:focus-visible, :focus-within) { background-image: var(--fm-focus-bg-image) !important; }
+.fm-has-focus[data-fm-focus~="color"]:is(:focus-visible, :focus-within) { color: var(--fm-focus-color) !important; }
+.fm-has-focus[data-fm-focus~="border"]:is(:focus-visible, :focus-within) { border-color: var(--fm-focus-border) !important; }
+.fm-has-focus[data-fm-focus~="shadow"]:is(:focus-visible, :focus-within) { box-shadow: var(--fm-focus-shadow) !important; }
+.fm-has-focus[data-fm-focus~="icon"]:is(:focus-visible, :focus-within) .fm-icon { background-color: var(--fm-focus-icon-color) !important; }
+.fm-has-pressed[data-fm-pressed~="bg"]:active { background-color: var(--fm-pressed-bg) !important; }
+.fm-has-pressed[data-fm-pressed~="bg-image"]:active { background-image: var(--fm-pressed-bg-image) !important; }
+.fm-has-pressed[data-fm-pressed~="color"]:active { color: var(--fm-pressed-color) !important; }
+.fm-has-pressed[data-fm-pressed~="border"]:active { border-color: var(--fm-pressed-border) !important; }
+.fm-has-pressed[data-fm-pressed~="shadow"]:active { box-shadow: var(--fm-pressed-shadow) !important; }
+.fm-has-pressed[data-fm-pressed~="icon"]:active .fm-icon { background-color: var(--fm-pressed-icon-color) !important; }

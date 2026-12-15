@@ -23,6 +23,7 @@ import {
 } from './presentation-types.ts';
 import type { ResolvedStyle, ThemePresentation } from './presentation-types.ts';
 import { defaultElement, partElement, resolve, scanThemeSheet, themeLayers, themePresentation, type GapEntry, type LayerInput, type ThemeGaps } from './styles.ts';
+import { decodeChartSpec, type ChartSpec } from './charts.ts';
 import type { Cancellation, Catalog, CatalogField } from './types.ts';
 import { isMergeSymbolToken } from '../read/merge-symbols.ts';
 
@@ -402,6 +403,7 @@ export class Presentation {
     let converted = 0;
     const formulas = new Map<number, ObjectFormulas>();
     const conditions = new Map<number, { rules: ConditionRule[]; complete: boolean; stored: number }>();
+    const charts = new Map<number, ChartSpec>();
     const portals: PortalDescriptor[] = [];
     const valueListIds = new Set<number>();
     const rawObjects = this.layoutNodes?.child(d.id)?.child(5);
@@ -523,6 +525,14 @@ export class Presentation {
       if (o.kind === 'graphic' && o.imageId !== undefined) {
         out.graphicImageId = o.imageId;
       }
+      if (o.kind === 'chart') {
+        const spec = decodeChartSpec(rawObjects?.child(o.id), this.schema, summary.occurrenceId);
+        if (spec) {
+          charts.set(o.id, spec);
+          out.chart = { objectId: o.id, chartType: spec.chartType, dataSource: spec.dataSource };
+          capability = SUPPORTED;
+        }
+      }
       if (o.field) {
         out.binding = binding(o.field, o.field.repetitions, context);
         out.display = o.field.display;
@@ -602,7 +612,7 @@ export class Presentation {
         ...(p.style?.name ? { style: p.style.name } : {}),
         ...(p.breakField ? { breakField: { occurrenceId: p.breakField.tableOccurrenceId, fieldId: p.breakField.fieldId } } : {}),
         ...(isSub ? { summaryPlacement: p.kind === 'sub-summary-leading' ? 'leading' as const : 'trailing' as const } : {}),
-        capability: isGrand ? unsupported('summary-part')
+        capability: isGrand ? SUPPORTED
           : isSub ? (p.breakField ? SUPPORTED : unsupported('sub-summary-break-field-undecoded'))
           : p.kind === 'unknown' ? unsupported('unknown-part') : SUPPORTED,
       };
@@ -619,6 +629,6 @@ export class Presentation {
       resolvedStyle: styleOf(d.style, d.style?.element ?? 20, undefined, lgaps.layout),
       capability: summary.capability,
     };
-    return { render, formulas, conditions };
+    return { render, formulas, conditions, ...(charts.size ? { charts } : {}) };
   }
 }

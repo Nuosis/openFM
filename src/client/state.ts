@@ -104,6 +104,8 @@ export interface ViewState {
   tabs: Map<number, number>;
   lists: Map<number, ListState>;
   portals: Map<string, PortalState>;
+  charts: Map<string, { status: 'loading' | 'ready' | 'unavailable'; data?: any; reason?: string }>;
+  grandSummaries?: Record<string, any>;
   /** Record id that owns `draft`; a draft can never be saved to a different record. */
   draftRecordId?: number;
   /** Pending unsaved field edits for `draftRecordId` ("fieldId" or "fieldId[rep]" -> edited string or null to clear). */
@@ -130,7 +132,7 @@ export const state = {
 export const labelKey = (occurrenceId: number, fieldId: number) => `${occurrenceId}:${fieldId}`;
 
 export function newView(layoutId: number, model: any): ViewState {
-  return { layoutId, model, loading: true, foundCount: 0, offset: 0, records: [], index: 0, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), draft: new Map() };
+  return { layoutId, model, loading: true, foundCount: 0, offset: 0, records: [], index: 0, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), charts: new Map(), draft: new Map() };
 }
 
 /** Location hash: #/<fileId>/<layoutId>[/inspect/<kind>/<id>[/<tableId>]]. Only ids, never data. */

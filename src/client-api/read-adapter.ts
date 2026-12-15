@@ -54,6 +54,8 @@ export interface ReadService {
   readPortal(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number, cursor: string | undefined): unknown;
   readValueList(ctx: ReadRequestContext, viewId: string, listId: number, cursor: string | undefined, recordId?: number): unknown;
   authorizePortalCreate?(ctx: ReadRequestContext, viewId: string, recordId: number, objectId: number): { tableId: number; foreignKeys: Record<string, string | number | null> };
+  exportRecords?(ctx: ReadRequestContext, viewId: string, format: 'csv' | 'tsv'): { bytes: Buffer; headers: Record<string, string> };
+  readChartData?(ctx: ReadRequestContext, viewId: string, objectId: number, recordId?: number): unknown;
   discardScope?(scope: string): void;
 }
 
@@ -262,6 +264,16 @@ export class ReadOperations {
     const svc = this.need('views');
     if (!svc.authorizePortalCreate) throw unsupported('portal', 'Portal row creation is not available');
     return svc.authorizePortalCreate(ctx, viewId, recordId, objectId);
+  }
+  async exportRecords(ctx: ReadRequestContext, viewId: string, format: 'csv' | 'tsv') {
+    const svc = this.need('views');
+    if (!svc.exportRecords) throw unsupported('export', 'Export records is not available');
+    return svc.exportRecords(ctx, viewId, format);
+  }
+  async chartData(ctx: ReadRequestContext, viewId: string, objectId: number, recordId?: number) {
+    const svc = this.need('views');
+    if (!svc.readChartData) throw unsupported('chart', 'Chart data is not available');
+    return svc.readChartData(ctx, viewId, objectId, recordId);
   }
 
   /**

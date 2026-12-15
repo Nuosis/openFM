@@ -19,7 +19,10 @@ import { isFieldReadable, makeRecordViewFilter, tablePolicyOf } from '../auth/re
 import { listLayouts, presentationAccess, renderModel, valueListFor, type PresentationAccess } from '../auth/presentation-policy.ts';
 import { CalcRefusal, evaluateField, evaluateText, truthy } from '../calc/evaluate.ts';
 import { prepare } from '../calc/capabilities.ts';
-import { summarize } from '../calc/summary.ts';
+import { summarize, summarizeGroup, summarizeRunning } from '../calc/summary.ts';
+import { evaluateChartData } from '../native/charts.ts';
+import { exportResponseHeaders, formatExportTable, MAX_EXPORT_COLS, MAX_EXPORT_ROWS, type ExportColumn, type ExportFormat } from './export-records.ts';
+import { applyMultiFind, multiFindCriteria, omitRecordIds, parseMultiFind, showOmittedOnly } from './multi-find.ts';
 import { display, displayTemporal } from '../calc/format.ts';
 import type { CalcContext } from '../calc/context.ts';
 import { LIMITS } from '../calc/context.ts';
@@ -112,7 +115,7 @@ interface Env {
 }
 
 const VIEW_KEYS = new Set(['layoutId', 'find', 'quickFind', 'sort', 'pageSize']);
-const CHANGE_KEYS = new Set(['find', 'quickFind', 'showAll', 'sort', 'currentRecordId', 'pageSize']);
+const CHANGE_KEYS = new Set(['find', 'multiFind', 'omitRecordId', 'showOmitted', 'quickFind', 'showAll', 'sort', 'currentRecordId', 'pageSize']);
 
 function admit(ctx: ReadRequestContext): PresentationAccess {
   const r = presentationAccess(ctx.snapshot, ctx.principal);
@@ -313,13 +316,29 @@ function fieldCell(env: Env, obj: RenderObject, contextOcc: number, rec: NativeR
   return guard(() => {
     if (f.kind === 'summary') {
       if (b.occurrenceId !== env.model.occurrenceId || !env.found) return { status: 'unsupported', reason: 'summary-outside-found-set-context' };
+      const def = env.ctx.snapshot.fieldDefinitions().get(table)?.get(f.id)?.summary;
+      if (!def) return { status: 'unsupported', reason: 'summary-definition-missing' };
+      const inGrand = env.model.parts.some(
+        (p) => (p.kind === 'leading-grand-summary' || p.kind === 'trailing-grand-summary') && obj.bounds.top >= p.top && obj.bounds.top < p.top + p.height,
+      );
+      if (inGrand) {
+        return cellOf(
+          summarizeGroup(env.resolver, table, { type: def.type, fieldId: def.fieldId, running: false }, env.found, env.found),
+          obj,
+          undefined,
+          env.ctx.snapshot.catalog().dateOrder,
+        );
+      }
+      if (def.running || def.restartFieldId) {
+        const idx = (env.positions?.get(rec.id) ?? 1) - 1;
+        return cellOf(summarizeRunning(env.resolver, table, def, env.found, idx), obj, undefined, env.ctx.snapshot.catalog().dateOrder);
+      }
       // The typed aggregate (or its refusal) is cached per field; each control applies its own format (CP2-7).
       const key = `${table}:${f.id}`;
       let s = env.summaries.get(key);
       if (!s) {
-        const def = env.ctx.snapshot.fieldDefinitions().get(table)?.get(f.id)?.summary;
         try {
-          s = def ? { value: summarize(env.resolver, table, def, env.found!) } : { refusal: { status: 'unsupported', reason: 'summary-definition-missing' } };
+          s = { value: summarize(env.resolver, table, def, env.found!) };
         } catch (e) {
           s = { refusal: guard(() => { throw e; }) };
         }
@@ -648,13 +667,42 @@ export class ReadService {
     env.found = view.foundIds.map((id) => env.resolver.record(table, id, env.ctx.cancellation)!);
     bindView(env, view);
     const records = ids.map((id) => recordOut(env, env.model.objects, env.model.occurrenceId!, env.resolver.record(table, id, env.ctx.cancellation)!));
+    // Grand Summary cells for summary fields located in leading/trailing grand summary parts.
+    const grandParts = env.model.parts.filter((p) => p.kind === 'leading-grand-summary' || p.kind === 'trailing-grand-summary');
+    let grandSummaries: Record<string, Cell> | undefined;
+    if (grandParts.length && records.length > 0) {
+      // Reuse the already-disclosed RecordOut cells (same visibility, ancestor-hide, concealment, and capability boundary).
+      const curOut = (view.currentRecordId !== null ? records.find((r) => r.recordId === view.currentRecordId) : undefined) ?? records[0];
+      const hiddenSet = new Set(curOut.hidden);
+      const gs: Record<string, Cell> = {};
+      const walkGs = (objs: readonly RenderObject[]) => {
+        for (const o of objs) {
+          if (
+            o.binding &&
+            o.binding.occurrenceId === env.model.occurrenceId &&
+            !hiddenSet.has(o.id) &&
+            grandParts.some((p) => o.bounds.top >= p.top && o.bounds.top < p.top + p.height)
+          ) {
+            const f = env.resolver.field(table, o.binding.fieldId);
+            const cell = curOut.cells[String(o.id)];
+            if (f?.kind === 'summary' && cell !== undefined) {
+              gs[String(o.id)] = cell;
+            }
+          }
+          if (o.children?.length && !o.portal) walkGs(o.children);
+        }
+      };
+      walkGs(env.model.objects);
+      if (Object.keys(gs).length) grandSummaries = gs;
+    }
     const next = offset + view.pageSize < view.foundIds.length ? this.store.cursor(view, 'records', offset + view.pageSize) : undefined;
     const prev = offset > 0 ? this.store.cursor(view, 'records', Math.max(0, offset - view.pageSize)) : undefined;
     return {
       viewId: view.id, revision: view.revision, layoutId: view.layoutId, generation: view.generation, ephemeral: true,
       foundCount: view.foundIds.length, totalCount: view.totalCount, pageSize: view.pageSize, offset,
       currentRecordId: view.currentRecordId, currentIndex: view.currentRecordId === null ? null : view.foundIds.indexOf(view.currentRecordId),
-      find: view.find ?? null, sort: view.sort, records,
+      find: view.find ?? null, ...(view.quickFind ? { quickFind: view.quickFind } : {}), sort: view.sort, records,
+      ...(grandSummaries ? { grandSummaries } : {}),
       ...(next ? { nextCursor: next } : {}), ...(prev ? { previousCursor: prev } : {}),
     };
   }
@@ -784,6 +832,11 @@ export class ReadService {
     if ('currentRecordId' in c && (typeof c.currentRecordId !== 'number' || !Number.isSafeInteger(c.currentRecordId))) throw invalid('currentRecordId must be a record id');
     if ('quickFind' in c && c.quickFind !== null && typeof c.quickFind !== 'string') throw invalid('quickFind must be a string or null');
     if ('showAll' in c && typeof c.showAll !== 'boolean') throw invalid('showAll must be a boolean');
+    if ('showOmitted' in c && typeof c.showOmitted !== 'boolean') throw invalid('showOmitted must be a boolean');
+    if ('omitRecordId' in c && (typeof c.omitRecordId !== 'number' || !Number.isSafeInteger(c.omitRecordId) || c.omitRecordId <= 0)) {
+      throw invalid('omitRecordId must be a positive record id');
+    }
+    const multiFind = 'multiFind' in c ? parseMultiFind(c.multiFind) : undefined;
     const m = model(ctx, access, base.layoutId);
     const env = envFor(ctx, access, m);
     // Everything below works on a candidate; `base` (the published revision) is never modified.
@@ -795,8 +848,11 @@ export class ReadService {
       ? undefined
       : ('quickFind' in c ? (typeof c.quickFind === 'string' && c.quickFind.trim() ? c.quickFind.trim() : undefined) : next.quickFind);
     const sort = 'sort' in c ? parseSort(c.sort) : next.sort;
-    const recompute = c.showAll === true || 'find' in c || 'quickFind' in c || 'sort' in c;
-    if (ctx.snapshot.isTableOversized?.(m.tableId!)) {
+    const isOversized = ctx.snapshot.isTableOversized?.(m.tableId!) === true;
+    if (isOversized && (multiFind || 'omitRecordId' in c || c.showOmitted === true)) {
+      throw unsupported('multi-find-oversized', 'Multi-request find, omit, and show omitted are not supported on oversized remote tables');
+    }
+    if (isOversized) {
       if (find) next.find = find; else delete next.find;
       if (quickFind) next.quickFind = quickFind; else delete next.quickFind;
       next.sort = sort;
@@ -807,7 +863,71 @@ export class ReadService {
         return this.pending(page as ReturnType<ReadService['page']>, () => this.store.commitRevision(next));
       });
     }
-    if (recompute) {
+    if (multiFind) {
+      const table = m.tableId!;
+      authorizeReach(env, m.occurrenceId!, m.occurrenceId!);
+      for (const crit of multiFindCriteria(multiFind)) {
+        checkQueryField(env, crit.occurrenceId, crit.fieldId, 'find');
+        validateCriterion(crit, env.resolver.field(env.resolver.tableOf(crit.occurrenceId), crit.fieldId)!.type);
+      }
+      for (const k of sort) checkQueryField(env, k.occurrenceId, k.fieldId, 'sort');
+      const canView = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+      const allVisible = env.resolver.records(table, ctx.cancellation).filter((r) => !canView || canView(table, r));
+      const access = { reach: (r: NativeRecord, o: number, f: number) => reachValues(env, r, o, f) };
+      const matched = applyMultiFind({
+        allRecords: allVisible,
+        currentFoundIds: base.foundIds,
+        spec: multiFind,
+        matchCriterion: (rec, crit) => matches({ and: [crit] }, rec, access),
+        cancel: ctx.cancellation,
+      });
+      const sorted = sort.length
+        ? sortRecords(matched, sort, (r, k) => { const rv = reachValues(env, r, k.occurrenceId, k.fieldId); return { table: rv.table, value: rv.values[0]?.[0] ?? { t: 'null' } }; }, ctx.cancellation)
+        : matched;
+      delete next.find;
+      delete next.quickFind;
+      next.multiFind = multiFind;
+      next.sort = sort;
+      next.foundIds = sorted.map((r) => r.id);
+      next.restrictRecordIds = next.foundIds;
+      next.restrictKind = 'membership';
+      next.totalCount = allVisible.length;
+      next.currentRecordId = next.foundIds[0] ?? null;
+    } else if ('omitRecordId' in c) {
+      const oid = c.omitRecordId as number;
+      const prevIdx = base.foundIds.indexOf(oid);
+      const remaining = omitRecordIds(base.foundIds, new Set([oid]));
+      next.foundIds = remaining;
+      next.restrictRecordIds = remaining;
+      next.restrictKind = 'membership';
+      next.currentRecordId = remaining[Math.min(Math.max(0, prevIdx), remaining.length - 1)] ?? null;
+    } else if (c.showOmitted === true) {
+      const table = m.tableId!;
+      authorizeReach(env, m.occurrenceId!, m.occurrenceId!);
+      const canView = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+      let allVisible = env.resolver.records(table, ctx.cancellation).filter((r) => !canView || canView(table, r));
+      if (sort.length) {
+        for (const k of sort) checkQueryField(env, k.occurrenceId, k.fieldId, 'sort');
+        allVisible = sortRecords(allVisible, sort, (r, k) => { const rv = reachValues(env, r, k.occurrenceId, k.fieldId); return { table: rv.table, value: rv.values[0]?.[0] ?? { t: 'null' } }; }, ctx.cancellation);
+      }
+      const omitted = showOmittedOnly(allVisible.map((r) => r.id), base.foundIds);
+      delete next.find;
+      delete next.quickFind;
+      delete next.multiFind;
+      next.sort = sort;
+      next.foundIds = omitted;
+      next.restrictRecordIds = omitted;
+      next.restrictKind = 'membership';
+      next.totalCount = allVisible.length;
+      next.currentRecordId = omitted[0] ?? null;
+    } else if (c.showAll === true || 'find' in c || 'quickFind' in c || 'sort' in c) {
+      // A replacement find or Quick Find drops any prior U3 membership restriction (multiFind / omit / showOmitted);
+      // sort-only updates preserve it, and GTRR ('related') restrictions remain until Show All.
+      if (('find' in c || 'quickFind' in c) && next.restrictKind === 'membership') {
+        delete next.restrictRecordIds;
+        delete next.restrictKind;
+        delete next.multiFind;
+      }
       const effectiveFind = combineFind(env, m, find, quickFind);
       const { found, total } = computeFound(env, effectiveFind, sort, next.restrictRecordIds);
       if (find) next.find = find; else delete next.find;
@@ -885,7 +1005,7 @@ export class ReadService {
     const { found, total } = computeFound(env, undefined, [], restrictRecordIds);
     const view = this.store.stageNew({
       scope: ctx.scope, database: ctx.snapshot.database, accountId: ctx.principal.accountId, generation: ctx.snapshot.generation.seq,
-      layoutId: m.layoutId, sort: [], pageSize, restrictRecordIds, foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
+      layoutId: m.layoutId, sort: [], pageSize, restrictRecordIds, restrictKind: 'related', foundIds: found.map((r) => r.id), currentRecordId: found[0]?.id ?? null, totalCount: total,
     });
     return this.pending(this.page(env, view, 0), () => this.store.commitNew(view));
   }
@@ -1057,6 +1177,156 @@ export class ReadService {
     const info = portalCreateInfo(ctx.snapshot, m.occurrenceId, portal.occurrenceId, parent);
     if (!info.allowed) throw denied(`Portal row creation is not allowed (${info.reason})`);
     return { tableId: info.tableId, foreignKeys: info.foreignKeys };
+  }
+
+  /**
+   * Permission-checked CSV or TSV export of the view's current found set across visible readable layout fields.
+   */
+  exportRecords(ctx: ReadRequestContext, viewId: string, format: ExportFormat): { bytes: Buffer; headers: Record<string, string> } {
+    if (format !== 'csv' && format !== 'tsv') throw invalid('format must be csv or tsv');
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const m = model(ctx, access, view.layoutId);
+    if (m.tableId === undefined || m.occurrenceId === undefined) throw unsupported('export', 'This layout has no base table to export');
+    if (ctx.snapshot.isTableOversized?.(m.tableId)) throw unsupported('export-oversized', 'Exporting oversized remote tables is not supported yet');
+    if (view.foundIds.length > MAX_EXPORT_ROWS) {
+      throw new ReadError(429, 'resource-limit', `Export is limited to ${MAX_EXPORT_ROWS} rows`);
+    }
+    const env = envFor(ctx, access, m);
+    authorizeReach(env, m.occurrenceId, m.occurrenceId);
+    const table = m.tableId;
+    const canView = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    env.found = view.foundIds
+      .map((id) => env.resolver.record(table, id, ctx.cancellation)!)
+      .filter((r) => !!r && (!canView || canView(table, r)));
+    bindView(env, view);
+
+    // Collect readable non-concealed field objects in tab / layout order, keeping their ancestor chains for fail-closed hide checks.
+    const order = new Map<number, number>((m.tabOrder ?? []).map((id, i) => [id, i]));
+    const fieldEntries: { obj: RenderObject; chain: RenderObject[] }[] = [];
+    const seen = new Set<string>();
+    const walkCols = (objs: readonly RenderObject[], ancestors: RenderObject[]) => {
+      for (const o of objs) {
+        if ((o.hide.kind === 'constant' && o.hide.hidden) || o.hide.kind === 'undecoded') continue;
+        const chain = [...ancestors, o];
+        if (o.kind === 'field' && o.binding && o.binding.capability.status === 'supported' && !o.concealed) {
+          const b = o.binding;
+          const tId = env.resolver.occurrenceTable.get(b.occurrenceId);
+          const f = tId !== undefined ? env.resolver.field(tId, b.fieldId) : undefined;
+          const k = `${b.occurrenceId}:${b.fieldId}:${b.repetition}`;
+          let reachable = true;
+          if (tId !== undefined && f && !f.global && b.occurrenceId !== m.occurrenceId) {
+            try { authorizeReach(env, m.occurrenceId, b.occurrenceId); } catch { reachable = false; }
+          }
+          if (
+            reachable &&
+            tId !== undefined && f && f.type !== 'container' &&
+            authorize(ctx.principal, 'read', { database: ctx.snapshot.database, tableId: tId }, ctx.snapshot).effect === 'allow' &&
+            isFieldReadable(tablePolicyOf(ctx.principal.profile, tId), b.fieldId) &&
+            !seen.has(k)
+          ) {
+            seen.add(k);
+            fieldEntries.push({ obj: o, chain });
+          }
+        }
+        if (o.children?.length && !o.portal) walkCols(o.children, chain);
+      }
+    };
+    walkCols(m.objects, []);
+    fieldEntries.sort((a, b) => (order.get(a.obj.id) ?? 1e9) - (order.get(b.obj.id) ?? 1e9) || a.obj.bounds.left - b.obj.bounds.left || a.obj.bounds.top - b.obj.bounds.top);
+    const capped = fieldEntries.slice(0, MAX_EXPORT_COLS);
+    if (!capped.length) throw invalid('No exportable fields on this layout');
+
+    const occNames = new Map(ctx.snapshot.catalog().occurrences.map((o) => [o.id, o.name]));
+    const columns: ExportColumn[] = capped.map(({ obj: o }) => {
+      const b = o.binding!;
+      const tId = env.resolver.tableOf(b.occurrenceId);
+      const fname = env.resolver.field(tId, b.fieldId)?.name ?? `Field ${b.fieldId}`;
+      const label = b.occurrenceId === m.occurrenceId ? fname : `${occNames.get(b.occurrenceId) ?? b.occurrenceId}::${fname}`;
+      return { id: String(o.id), label };
+    });
+
+    const formulas = ctx.snapshot.presentation(ctx.cancellation).design(m.layoutId, ctx.cancellation)?.formulas;
+    const rows: Record<string, string | null>[] = [];
+    for (const rec of env.found) {
+      ctx.cancellation.check();
+      const row: Record<string, string | null> = Object.create(null);
+      for (const { obj: o, chain } of capped) {
+        if (chain.some((x) => hideState(env, x, m.occurrenceId, rec, formulas?.get(x.id)?.hide) !== 'visible')) {
+          row[String(o.id)] = '';
+          continue;
+        }
+        const cell = fieldCell(env, o, m.occurrenceId, rec);
+        row[String(o.id)] = cell.status === 'value' ? (cell.display ?? (typeof cell.value === 'string' ? cell.value : '')) : '';
+      }
+      rows.push(row);
+    }
+    const bytes = formatExportTable({ format, columns, rows });
+    return { bytes, headers: exportResponseHeaders(m.name || 'export', format, bytes.length) };
+  }
+
+  /**
+   * Evaluate a decoded FileMaker chart object on the view's current found set and record, enforcing full field/table/record permissions.
+   */
+  readChartData(ctx: ReadRequestContext, viewId: string, objectId: number, recordId?: number) {
+    const access = admit(ctx);
+    const view = this.store.get(viewId, ctx.scope, ctx.snapshot.generation.seq);
+    const m = model(ctx, access, view.layoutId);
+    if (m.tableId === undefined || m.occurrenceId === undefined) throw unsupported('chart', 'Chart layout has no base table');
+    const design = ctx.snapshot.presentation(ctx.cancellation).design(m.layoutId, ctx.cancellation);
+    const spec = design?.charts?.get(objectId);
+    const chain = findChain(m.objects, objectId);
+    const obj = chain?.at(-1);
+    if (!obj || obj.kind !== 'chart') throw notFound('No such chart on this layout');
+    if (!spec) throw unsupported('chart', 'This chart cannot be decoded');
+    const env = envFor(ctx, access, m);
+    authorizeReach(env, m.occurrenceId, m.occurrenceId);
+    const isTableAllowed = (tid: number) => authorize(ctx.principal, 'read', { database: ctx.snapshot.database, tableId: tid }, ctx.snapshot).effect === 'allow';
+    const isFieldAllowed = (tid: number, fid: number) => isFieldReadable(tablePolicyOf(ctx.principal.profile, tid), fid);
+    const isRecordAllowed = makeRecordViewFilter(ctx.snapshot, ctx.principal, ctx.cancellation);
+    const table = m.tableId;
+    const foundRecords = ctx.snapshot.isTableOversized?.(table)
+      ? []
+      : view.foundIds
+          .map((id) => env.resolver.record(table, id, ctx.cancellation)!)
+          .filter((r) => !!r && (!isRecordAllowed || isRecordAllowed(table, r)));
+    const targetRecId = recordId ?? view.currentRecordId ?? view.foundIds[0];
+    let currentRecord: NativeRecord | undefined;
+    if (targetRecId !== undefined && !ctx.snapshot.isTableOversized?.(table)) {
+      if (!view.foundIds.includes(targetRecId)) throw notFound('That record is not in this view');
+      const cand = env.resolver.record(table, targetRecId, ctx.cancellation);
+      if (cand && (!isRecordAllowed || isRecordAllowed(table, cand))) currentRecord = cand;
+    }
+    const isChainHidden = chain!.some((o) => {
+      if (o.hide.kind === 'none') return false;
+      if (o.hide.kind === 'constant') return o.hide.hidden;
+      if (o.hide.kind === 'undecoded') return true;
+      if (!currentRecord) return true; // formula hide fails closed when no authorized evaluation record exists
+      return hideState(env, o, m.occurrenceId!, currentRecord, design?.formulas.get(o.id)?.hide) !== 'visible';
+    });
+    if (isChainHidden) {
+      throw denied('Chart is hidden for this record');
+    }
+    const evaluated = evaluateChartData({
+      spec,
+      resolver: env.resolver,
+      occurrenceId: m.occurrenceId,
+      records: foundRecords,
+      currentRecord,
+      host: env.host,
+      evaluationTime: env.evaluationTime,
+      cancel: ctx.cancellation,
+      budget: env.budget,
+      steps: env.steps,
+      isTableAllowed,
+      isFieldAllowed,
+      isRecordAllowed,
+    });
+    if (!evaluated.ok) {
+      if (evaluated.status === 403) throw denied(evaluated.reason);
+      throw unsupported('chart', evaluated.reason);
+    }
+    return evaluated.data;
   }
 
   discardScope(scope: string): void {

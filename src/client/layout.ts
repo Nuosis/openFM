@@ -6,10 +6,11 @@ import type { RecordData } from './api.ts';
 import { h, place } from './dom.ts';
 import { rawText, show, type NumberFormat } from './format.ts';
 import { drawPortal, portalRowOf } from './portal.ts';
+import { renderChartSvg } from './chart-view.ts';
 import { renderContainerControl } from './container-control.ts';
 import { renderCalendarControl, renderRepeatingFieldControl } from './record-controls.ts';
 import { labelKey, type FileState, type ViewState } from './state.ts';
-import { applyActiveResolved, applyBox, applyFill, applyResolved, applyText, iconStyle, stylePart, withOverlay } from './theme.ts';
+import { applyActiveResolved, applyAnchors, applyBox, applyFill, applyInteractiveStates, applyResolved, applyText, iconStyle, stylePart, withOverlay } from './theme.ts';
 
 export type ChoiceDisplay = 'checkbox' | 'radio' | 'dropdown' | 'popup';
 
@@ -65,6 +66,8 @@ export interface RenderEnv {
   uploadContainer?: (tableId: number, recordId: number, fieldId: number, repetition: number, file: File) => void;
   /** Clear a container cell. */
   clearContainer?: (tableId: number, recordId: number, fieldId: number, repetition: number) => void;
+  /** Load evaluated chart data from the server for a supported chart object. */
+  loadChart?: (obj: any, recordId?: number) => void;
 }
 
 const REASONS: Record<string, string> = {
@@ -596,9 +599,10 @@ function drawField(obj: any, rec: RecordData | undefined, env: RenderEnv, dx: nu
   return wrap;
 }
 
-/** Native style of the object on its control (box and text). */
+/** Native style of the object on its control (box, text, and interactive states). */
 function styled(el: HTMLElement, obj: any): HTMLElement {
   applyResolved(el, obj.resolvedStyle);
+  applyInteractiveStates(el, obj.resolvedStyle);
   return el;
 }
 
@@ -687,26 +691,27 @@ function formattingMark(obj: any, failure: { status: string; reason?: string }, 
 }
 
 // ---- responsive anchoring ----
-// Objects anchored right keep their distance to the canvas's right edge; anchored left and right they stretch. The
-// canvas grows past the layout width only when some object is anchored right (see renderLayout).
-const layoutWidths = new WeakMap<HTMLElement, number>();
+// Objects anchored right/bottom keep their distance to the canvas edges (stretching when anchored on both sides).
+const layoutDims = new WeakMap<HTMLElement, { width: number; height: number }>();
 
 function anchor(host: HTMLElement, from: number, obj: any): void {
-  const lw = layoutWidths.get(host);
+  const dims = layoutDims.get(host);
   const a = obj.anchors;
-  if (lw === undefined || !a?.right) return;
-  const right = `${Math.max(0, lw - obj.bounds.right)}px`;
+  if (!dims || (!a?.right && !a?.bottom)) return;
+  const effObj = dims.height > 0 ? obj : { ...obj, anchors: { ...a, bottom: false } };
   for (let i = from; i < host.childElementCount; i++) {
     const el = host.children[i] as HTMLElement;
     if (el.dataset.objectId !== String(obj.id)) continue;
-    el.style.right = right;
-    if (a.left) el.style.width = 'auto';
-    else el.style.left = 'auto';
+    applyAnchors(el, effObj, dims.width, dims.height);
   }
 }
 
 function hasRightAnchor(objects: any[] | undefined): boolean {
   return (objects ?? []).some((o) => o.anchors?.right);
+}
+
+function hasBottomAnchor(objects: any[] | undefined): boolean {
+  return (objects ?? []).some((o) => o.anchors?.bottom);
 }
 
 // ---- buttons, button bars, popovers, slide controls, web viewers ----
@@ -776,6 +781,7 @@ function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, en
   });
   if (active) applyActiveResolved(el, obj.resolvedStyle);
   else applyResolved(el, obj.resolvedStyle);
+  applyInteractiveStates(el, obj.resolvedStyle);
   if (dividerStyle?.border?.right) {
     const r = dividerStyle.border.right;
     if (typeof r.width === 'number') el.style.borderRightWidth = `${r.width}px`;
@@ -820,6 +826,7 @@ function drawPopoverButton(host: HTMLElement, obj: any, rec: RecordData | undefi
     onclick: (e: Event) => { e.stopPropagation(); toggle(); },
   });
   applyResolved(btn, obj.resolvedStyle);
+  applyInteractiveStates(btn, obj.resolvedStyle);
   host.append(place(btn, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
   if (open && popover && (obj.children ?? []).includes(popover)) drawPopover(host, popover, rec, env, dx, dy, obj.id);
 }
@@ -929,6 +936,41 @@ function drawWebViewer(host: HTMLElement, obj: any, rec: RecordData | undefined,
   host.append(place(card, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
 }
 
+/** Server-evaluated SVG chart (formulas stay on the server; client receives EvaluatedChartData only). */
+function chartKey(obj: any, rec: RecordData | undefined, env: RenderEnv): string {
+  const rev = env.view.revision ?? '0';
+  return obj.chart?.dataSource === 'found-set' ? `${rev}:${obj.id}` : `${rev}:${obj.id}:${rec?.recordId ?? 0}`;
+}
+
+function drawChart(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
+  const width = obj.bounds.right - obj.bounds.left;
+  const height = obj.bounds.bottom - obj.bounds.top;
+  const key = chartKey(obj, rec, env);
+  const entry = env.view.charts.get(key);
+  if (!entry) {
+    if (env.view.viewId) env.loadChart?.(obj, rec?.recordId);
+    const loading = h('div', { class: 'fm-obj fm-chart-wrap fm-chart-loading', 'data-object-id': obj.id, text: 'Loading chart…' });
+    applyBox(loading, stylePart(obj.resolvedStyle, 'self'));
+    host.append(place(loading, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
+    return;
+  }
+  if (entry.status === 'loading') {
+    const loading = h('div', { class: 'fm-obj fm-chart-wrap fm-chart-loading', 'data-object-id': obj.id, text: 'Loading chart…' });
+    applyBox(loading, stylePart(obj.resolvedStyle, 'self'));
+    host.append(place(loading, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
+    return;
+  }
+  if (entry.status === 'unavailable' || !entry.data) {
+    host.append(unavailable(obj, entry.reason ?? 'chart', env, dx, dy));
+    return;
+  }
+  const wrap = renderChartSvg(entry.data, width, height);
+  wrap.classList.add('fm-obj');
+  wrap.dataset.objectId = String(obj.id);
+  applyBox(wrap, stylePart(obj.resolvedStyle, 'self'));
+  host.append(place(wrap, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
+}
+
 function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
   if (obj.capability?.status !== 'supported') return void host.append(unavailable(obj, obj.capability?.reason, env, dx, dy));
   const width = obj.bounds.right - obj.bounds.left;
@@ -995,6 +1037,9 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
     case 'web-viewer':
       drawWebViewer(host, obj, rec, env, dx, dy);
       return;
+    case 'chart':
+      drawChart(host, obj, rec, env, dx, dy);
+      return;
     default:
       host.append(unavailable(obj, obj.kind, env, dx, dy));
   }
@@ -1026,6 +1071,18 @@ function partBand(p: any, top: number, width: number, stretch = false): HTMLElem
 }
 
 const isSubSummary = (p: any) => p.kind === 'sub-summary-leading' || p.kind === 'sub-summary-trailing';
+const isGrandSummary = (p: any) => p.kind === 'leading-grand-summary' || p.kind === 'trailing-grand-summary';
+
+function withGrandSummaries(rec: RecordData | undefined, env: RenderEnv): RecordData | undefined {
+  const gs = env.view.grandSummaries;
+  if (!gs || !Object.keys(gs).length) return rec;
+  if (!rec) return { recordId: 0, cells: { ...gs }, hidden: new Set(), presentation: new Map() };
+  const merged = { ...rec.cells };
+  for (const [k, v] of Object.entries(gs)) {
+    if (!rec.hidden.has(Number(k)) && !(k in merged)) merged[k] = v;
+  }
+  return { ...rec, cells: merged };
+}
 
 /** Group key of a record for a sub-summary's break field (cell `break:<occ>:<field>`, else a bound object's cell). */
 function breakKey(rec: RecordData | undefined, part: any, env: RenderEnv): string | undefined {
@@ -1061,12 +1118,13 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   if (themeName) canvas.dataset.themeName = themeName;
   canvas.style.width = `${width}px`;
   // Right-anchored objects follow the window: the canvas fills the available width, never narrower than the layout.
-  const stretch = activeView !== 'table' && hasRightAnchor(walk(model.objects));
+  const allObjects = walk(model.objects);
+  const stretch = activeView !== 'table' && hasRightAnchor(allObjects);
+  const stretchBottom = activeView === 'form' && hasBottomAnchor(allObjects);
   if (stretch) {
     canvas.style.width = '100%';
     canvas.style.minWidth = `${width}px`;
     canvas.dataset.anchored = 'true';
-    layoutWidths.set(canvas, width);
   }
   applyBox(canvas, stylePart(model.resolvedStyle, 'self'));
   const rec = env.view.records[env.view.index];
@@ -1074,10 +1132,20 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   if (activeView === 'form' || !body) {
     const height = parts.reduce((m, p) => Math.max(m, p.top + p.height), 0);
     canvas.style.height = `${height}px`;
-    for (const p of parts) canvas.append(partBand(p, p.top, width, stretch));
-    drawObjects(canvas, model.objects ?? [], rec, env);
+    if (stretchBottom) {
+      canvas.style.minHeight = `${height}px`;
+      canvas.dataset.anchored = 'true';
+    }
+    if (stretch || stretchBottom) layoutDims.set(canvas, { width, height });
+    for (const p of parts) {
+      const bandEl = partBand(p, p.top, width, stretch);
+      if (isGrandSummary(p)) bandEl.classList.add('fm-grand-summary');
+      canvas.append(bandEl);
+    }
+    drawObjects(canvas, model.objects ?? [], withGrandSummaries(rec, env), env);
     return canvas;
   }
+  if (stretch) layoutDims.set(canvas, { width, height: 0 });
   const byPart = new Map<any, any[]>();
   for (const o of model.objects ?? []) {
     const p = partOf(parts, o);
@@ -1099,8 +1167,10 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     y += p.height;
   };
   for (const p of before) {
-    canvas.append(partBand(p, y, width, stretch));
-    drawObjects(canvas, byPart.get(p) ?? [], rec, env, 0, p.top - y);
+    const bandEl = partBand(p, y, width, stretch);
+    if (isGrandSummary(p)) bandEl.classList.add('fm-grand-summary');
+    canvas.append(bandEl);
+    drawObjects(canvas, byPart.get(p) ?? [], isGrandSummary(p) ? withGrandSummaries(rec, env) : rec, env, 0, p.top - y);
     y += p.height;
   }
   if (activeView === 'table') {
@@ -1140,8 +1210,10 @@ export function renderLayout(env: RenderEnv): HTMLElement {
     }
   }
   for (const p of after) {
-    canvas.append(partBand(p, y, width, stretch));
-    drawObjects(canvas, byPart.get(p) ?? [], rec, env, 0, p.top - y);
+    const bandEl = partBand(p, y, width, stretch);
+    if (isGrandSummary(p)) bandEl.classList.add('fm-grand-summary');
+    canvas.append(bandEl);
+    drawObjects(canvas, byPart.get(p) ?? [], isGrandSummary(p) ? withGrandSummaries(rec, env) : rec, env, 0, p.top - y);
     y += p.height;
   }
   canvas.style.height = `${y}px`;

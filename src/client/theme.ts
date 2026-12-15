@@ -68,6 +68,27 @@ export function gradient(g: any): string | undefined {
   return `linear-gradient(${angle}deg, ${stops.join(', ')})`;
 }
 
+/**
+ * Validated typed box shadows as CSS (wire contract: src/native/styles.ts boxShadow / SHADOW_LIMITS): 1-4 shadows,
+ * offsets -64..64, blur 0..128, optional spread -64..64, valid color, boolean inset. `null` -> 'none'. Anything else
+ * (including any string) -> undefined.
+ */
+export function shadowCss(list: any): string | undefined {
+  if (list === null) return 'none';
+  if (!Array.isArray(list) || list.length < 1 || list.length > 4) return undefined;
+  const out: string[] = [];
+  for (const x of list) {
+    if (!x || typeof x !== 'object') return undefined;
+    const ox = num(x.offsetX, -64, 64), oy = num(x.offsetY, -64, 64), b = num(x.blur, 0, 128);
+    const sp = x.spread === undefined ? 0 : num(x.spread, -64, 64);
+    const c = color(x.color);
+    if (ox === undefined || oy === undefined || b === undefined || sp === undefined || !c) return undefined;
+    if (x.inset !== undefined && typeof x.inset !== 'boolean') return undefined;
+    out.push(`${x.inset ? 'inset ' : ''}${ox}px ${oy}px ${b}px ${sp}px ${c}`);
+  }
+  return out.join(', ');
+}
+
 function set(el: HTMLElement, prop: string, value: string | undefined): void {
   if (value !== undefined) el.style.setProperty(prop, value);
 }
@@ -83,6 +104,7 @@ export function applyBox(el: HTMLElement, s: any): void {
   set(el, 'background-color', color(s.backgroundColor));
   if (s.backgroundGradient === null) set(el, 'background-image', 'none');
   else set(el, 'background-image', gradient(s.backgroundGradient));
+  if (s.boxShadow !== undefined) set(el, 'box-shadow', shadowCss(s.boxShadow));
   for (const [k, css] of SIDES) {
     const side = s.border?.[k];
     if (!side || typeof side !== 'object') continue;
@@ -164,11 +186,25 @@ export function stylePart(resolved: any, part: string): any {
   return p && typeof p === 'object' ? p : undefined;
 }
 
+/**
+ * The 'inner_border' part's shadows (U3A), drawn on the same element after the 'self' shadows: FileMaker's inner border
+ * box is the area inside the border, where CSS draws inset shadows. Drop shadows of the inner border are drawn from
+ * the outer edge instead (approximation). Only validated typed lists reach the CSSOM.
+ */
+function applyInnerShadow(el: HTMLElement, self: any, resolved: any): void {
+  const inner = stylePart(resolved, 'inner_border');
+  if (!inner || !Array.isArray(inner.boxShadow)) return;
+  const b = shadowCss(inner.boxShadow);
+  if (!b) return;
+  const a = Array.isArray(self?.boxShadow) ? shadowCss(self.boxShadow) : undefined;
+  set(el, 'box-shadow', a ? `${a}, ${b}` : b);
+}
+
 /** Apply a resolved style's 'self' part (box and text) and its 'text' part (text) to one element. */
 export function applyResolved(el: HTMLElement, resolved: any, box = true): void {
   const self = stylePart(resolved, 'self');
   const text = stylePart(resolved, 'text');
-  if (box) applyBox(el, self);
+  if (box) { applyBox(el, self); applyInnerShadow(el, self, resolved); }
   applyText(el, self);
   applyText(el, text);
   if (box) applyInsets(el, { padding: self?.padding, paddingLength: self?.paddingLength, textInset: text?.textInset ?? self?.textInset });
@@ -207,6 +243,7 @@ export function applyActiveResolved(el: HTMLElement, resolved: any): void {
     for (const k of TEXT_KEYS) if (k in act) delete text[k];
   }
   applyBox(el, self);
+  applyInnerShadow(el, self, resolved);
   applyText(el, self);
   applyText(el, text);
   applyInsets(el, { padding: self?.padding, paddingLength: self?.paddingLength, textInset: text?.textInset ?? self?.textInset });
@@ -286,4 +323,87 @@ export function withOverlay(resolved: any, overlay: unknown): any {
     parts.text = t;
   }
   return { ...(resolved ?? {}), parts };
+}
+
+// ---- interactive states (U3A) ----
+// Hover / pressed / focus rules arrive as synthetic parts self_hover, self_pressed, self_focus (and icon_*), typed like
+// every other part. They become CSS custom properties on the element plus a class and a data attribute naming which
+// properties the state sets, so app.css's :hover / :active / :focus-within rules switch them with no per-element
+// listeners. Only properties the state part itself declares are set; everything else keeps its normal rendering.
+// app.css rules (coordinator; `!important` because applyBox/applyText write inline styles):
+//   .fm-has-hover[data-fm-hover~="bg"]:hover { background-color: var(--fm-hover-bg) !important; }
+//   .fm-has-hover[data-fm-hover~="bg-image"]:hover { background-image: var(--fm-hover-bg-image) !important; }
+//   .fm-has-hover[data-fm-hover~="color"]:hover { color: var(--fm-hover-color) !important; }
+//   .fm-has-hover[data-fm-hover~="border"]:hover { border-color: var(--fm-hover-border) !important; }
+//   .fm-has-hover[data-fm-hover~="shadow"]:hover { box-shadow: var(--fm-hover-shadow) !important; }
+//   .fm-has-hover[data-fm-hover~="icon"]:hover .fm-icon { background-color: var(--fm-hover-icon-color) !important; }
+// and the same six for pressed (`.fm-has-pressed[data-fm-pressed~=...]:active`, --fm-pressed-*) and focus
+// (`.fm-has-focus[data-fm-focus~=...]:is(:focus-visible, :focus-within)`, --fm-focus-*). Order in app.css: hover,
+// focus, pressed (pressed wins while the pointer is down).
+
+const STATES = [['hover', 'self_hover', 'icon_hover'], ['pressed', 'self_pressed', 'icon_pressed'], ['focus', 'self_focus', 'icon_focus']] as const;
+
+/** Sets the state custom properties and classes of one element from its resolved style (see the app.css rules above). */
+export function applyInteractiveStates(el: HTMLElement, resolvedStyle: any): void {
+  const self = stylePart(resolvedStyle, 'self');
+  for (const [state, selfKey, iconKey] of STATES) {
+    const p = stylePart(resolvedStyle, selfKey);
+    const ip = stylePart(resolvedStyle, iconKey);
+    const keys: string[] = [];
+    const put = (key: string, value: string | undefined) => {
+      if (value === undefined) return;
+      el.style.setProperty(`--fm-${state}-${key}`, value);
+      keys.push(key);
+    };
+    if (p) {
+      put('bg', color(p.backgroundColor));
+      if (p.backgroundGradient === null) put('bg-image', 'none');
+      else put('bg-image', gradient(p.backgroundGradient));
+      put('color', color(p.color));
+      if (p.border && typeof p.border === 'object' && SIDES.some(([k]) => color(p.border[k]?.color))) {
+        // border-color takes all four sides: sides the state leaves alone keep the normal side color (CSS initial
+        // `currentcolor` when the normal style has none).
+        put('border', SIDES.map(([k]) => color(p.border[k]?.color) ?? color(self?.border?.[k]?.color) ?? 'currentcolor').join(' '));
+      }
+      if (p.boxShadow !== undefined) put('shadow', shadowCss(p.boxShadow));
+    }
+    if (ip) put('icon-color', color(ip.iconColor));
+    const attr = keys.map((k) => (k === 'icon-color' ? 'icon' : k));
+    if (attr.length) {
+      el.classList.add(`fm-has-${state}`);
+      el.setAttribute(`data-fm-${state}`, attr.join(' '));
+    }
+  }
+}
+
+// ---- responsive anchoring (U3A) ----
+
+/**
+ * Anchors one absolutely positioned object inside a container of the layout's size, FileMaker-style: a right anchor
+ * keeps the object's distance to the right edge (with the left anchor too it stretches); a bottom anchor keeps its
+ * distance to the bottom edge (with the top anchor too it stretches). Left/top-only objects are left as placed.
+ * Objects anchored on neither side of an axis are left as placed too (FileMaker centres them; not modelled here).
+ * Bounds and layout sizes must be finite points within 0..32000; anything else leaves the element unchanged.
+ */
+export function applyAnchors(el: HTMLElement, obj: { bounds: { left: number; top: number; right: number; bottom: number }; anchors?: { left?: boolean; top?: boolean; right?: boolean; bottom?: boolean } }, layoutWidth: number, layoutHeight: number): void {
+  const a = obj?.anchors;
+  const b = obj?.bounds;
+  if (!a || !b) return;
+  const p = (x: unknown) => num(x, 0, 32000);
+  if (a.right === true) {
+    const lw = p(layoutWidth), l = p(b.left), r = p(b.right);
+    if (lw !== undefined && l !== undefined && r !== undefined && r >= l) {
+      el.style.right = `${Math.max(0, lw - r)}px`;
+      if (a.left !== false) { el.style.left = `${l}px`; el.style.width = 'auto'; }
+      else el.style.left = 'auto';
+    }
+  }
+  if (a.bottom === true) {
+    const lh = p(layoutHeight), t = p(b.top), bt = p(b.bottom);
+    if (lh !== undefined && t !== undefined && bt !== undefined && bt >= t) {
+      el.style.bottom = `${Math.max(0, lh - bt)}px`;
+      if (a.top !== false) { el.style.top = `${t}px`; el.style.height = 'auto'; }
+      else el.style.top = 'auto';
+    }
+  }
 }

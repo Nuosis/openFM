@@ -207,6 +207,8 @@ export function clearViewFilters(candidate: View): View {
   delete candidate.find;
   delete candidate.quickFind;
   delete candidate.restrictRecordIds;
+  delete candidate.restrictKind;
+  delete candidate.multiFind;
   return candidate;
 }
 
@@ -333,6 +335,10 @@ export interface View {
   quickFind?: string;
   /** GTRR / restricted found set: only these record ids may appear in foundIds. Show All clears it. */
   restrictRecordIds?: readonly number[];
+  /** Origin of `restrictRecordIds`: 'membership' (multi-find / omit / show-omitted) clears on replacement find; 'related' (GTRR) stays until Show All. */
+  restrictKind?: 'related' | 'membership';
+  /** Multi-request find / omit / constrain / extend metadata currently applied. */
+  multiFind?: import('./multi-find.ts').MultiFindSpec;
   sort: SortKey[];
   pageSize: number;
   foundIds: number[];
