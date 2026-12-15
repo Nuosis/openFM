@@ -7,7 +7,7 @@ import { h, place } from './dom.ts';
 import { rawText, show, type NumberFormat } from './format.ts';
 import { drawPortal, portalRowOf } from './portal.ts';
 import { labelKey, type FileState, type ViewState } from './state.ts';
-import { applyBox, applyFill, applyResolved, applyText, stylePart, withOverlay } from './theme.ts';
+import { applyActiveResolved, applyBox, applyFill, applyResolved, applyText, iconStyle, stylePart, withOverlay } from './theme.ts';
 
 export type ChoiceDisplay = 'checkbox' | 'radio' | 'dropdown' | 'popup';
 
@@ -47,6 +47,10 @@ export interface RenderEnv {
   editPortalRow?: (portal: any, parentRecordId: number, rowRecordId: number, fieldId: number, value: string, el: HTMLElement) => void;
   /** Delete a portal row (only offered when the portal allows deletion; the hook confirms with the user). */
   deletePortalRow?: (portal: any, parentRecordId: number, rowRecordId: number) => void;
+  /** Authenticated URL for an image library asset (button icons, embedded layout graphics). */
+  imageUrl?: (imageId: number) => string;
+  /** Authenticated URL for a container field image blob on a specific record. */
+  containerUrl?: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) => string;
 }
 
 const REASONS: Record<string, string> = {
@@ -298,6 +302,27 @@ function choiceControl(obj: any, target: EditTarget, list: { entries: any[] }, e
 
 /** One repetition of a field control. */
 function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?: RecordData): HTMLElement {
+  if (v && typeof v === 'object' && (v as any).status === 'value' && (v as any).type === 'container') {
+    const ref = (v as any).value;
+    const box = h('div', { class: 'fm-field fm-container', role: 'img', 'aria-label': label, tabindex: 0 });
+    if (ref?.kind === 'container' && env.containerUrl) {
+      const img = h('img', {
+        class: `fm-container-img${obj.containerFormat === 'crop' ? ' fm-container-crop' : ''}`,
+        src: env.containerUrl(ref),
+        alt: label,
+        loading: 'lazy',
+      });
+      img.addEventListener('error', () => {
+        img.remove();
+        box.classList.add('fm-container-empty');
+      });
+      box.append(img);
+    } else {
+      box.classList.add('fm-container-empty');
+    }
+    readOnlyKeys(box, env);
+    return box;
+  }
   const fmt: NumberFormat | undefined = obj.format?.number;
   const list = listEntries(env, obj.valueListId);
   const shown = show(v, fmt);
@@ -551,7 +576,36 @@ function buttonAction(obj: any, rec: RecordData | undefined, env: RenderEnv): { 
   return { reason: 'script-action-not-run' };
 }
 
-function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, extra: Record<string, string | undefined> = {}): void {
+function buildButtonContent(el: HTMLElement, label: string, obj: any, active: boolean, env: RenderEnv): void {
+  const ic = obj.icon;
+  const showIcon = ic && ic.display !== 'label' && typeof ic.imageId === 'number' && !!env.imageUrl;
+  const showText = !showIcon || ic.display !== 'icon';
+  if (!showIcon) {
+    el.textContent = label;
+    return;
+  }
+  const dir = ic.display === 'right' ? 'right' : ic.display === 'top' ? 'top' : ic.display === 'bottom' ? 'bottom' : ic.display === 'icon' ? 'only' : 'left';
+  el.classList.add(`fm-btn-icon-${dir}`);
+  const st = iconStyle(obj.resolvedStyle, active);
+  const url = env.imageUrl!(ic.imageId);
+  const px = typeof ic.size === 'number' && Number.isFinite(ic.size) && ic.size > 0 && ic.size <= 128 ? `${ic.size}px` : (st.size ?? '16px');
+  const iconEl = h('span', { class: 'fm-icon', 'aria-hidden': 'true' });
+  iconEl.style.width = px;
+  iconEl.style.height = px;
+  iconEl.style.backgroundColor = st.color ?? 'currentColor';
+  iconEl.style.setProperty('-webkit-mask-image', `url("${url}")`);
+  iconEl.style.setProperty('mask-image', `url("${url}")`);
+  const textEl = showText && label ? h('span', { class: 'fm-btn-label', text: label }) : null;
+  if (dir === 'right' || dir === 'bottom') {
+    if (textEl) el.append(textEl);
+    el.append(iconEl);
+  } else {
+    el.append(iconEl);
+    if (textEl) el.append(textEl);
+  }
+}
+
+function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number, extra: Record<string, string | undefined> = {}, active = false, dividerStyle?: any): void {
   const act = buttonAction(obj, rec, env);
   if (act.reason) return void host.append(unavailable(obj, act.reason, env, dx, dy));
   const label = obj.merges ? mergedText(obj, rec, env).text : (obj.text || obj.name || obj.action?.scriptName || '');
@@ -561,12 +615,19 @@ function drawButton(host: HTMLElement, obj: any, rec: RecordData | undefined, en
     ...(obj.action?.navigation ? { 'data-navigation': obj.action.navigation.kind } : {}),
     ...(obj.name ? { 'data-object-name': obj.name } : {}),
     ...(act.title ? { title: act.title } : {}),
-    ...(!label ? { 'aria-label': obj.name || obj.action?.step || 'Button' } : {}),
+    ...(!label || obj.icon?.display === 'icon' ? { 'aria-label': label || obj.name || obj.action?.step || 'Button' } : {}),
     ...extra,
-    text: label,
     onclick: (e: Event) => { e.stopPropagation(); act.run?.(); },
   });
-  applyResolved(el, obj.resolvedStyle);
+  if (active) applyActiveResolved(el, obj.resolvedStyle);
+  else applyResolved(el, obj.resolvedStyle);
+  if (dividerStyle?.border?.right) {
+    const r = dividerStyle.border.right;
+    if (typeof r.width === 'number') el.style.borderRightWidth = `${r.width}px`;
+    if (typeof r.style === 'string') el.style.borderRightStyle = r.style;
+    if (r.color && typeof r.color === 'object') el.style.borderRightColor = `rgba(${r.color.r}, ${r.color.g}, ${r.color.b}, ${r.color.alpha})`;
+  }
+  buildButtonContent(el, label, obj, active, env);
   host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
 }
 
@@ -574,12 +635,14 @@ function drawButtonBar(host: HTMLElement, obj: any, rec: RecordData | undefined,
   const bar = h('div', { class: 'fm-obj fm-buttonbar', role: 'group', 'data-object-id': obj.id, ...(obj.name ? { 'aria-label': obj.name } : {}) });
   applyBox(bar, stylePart(obj.resolvedStyle, 'self'));
   host.append(place(bar, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
-  for (const seg of obj.children ?? []) {
-    const p = presentationOf(seg, rec);
-    if (!p.visible) continue;
+  const divider = stylePart(obj.resolvedStyle, 'divider');
+  const visible = (obj.children ?? []).map((seg: any) => ({ seg, p: presentationOf(seg, rec) })).filter((x: any) => x.p.visible);
+  for (let i = 0; i < visible.length; i++) {
+    const { seg, p } = visible[i];
     if (p.obj.capability?.status !== 'supported') { host.append(unavailable(p.obj, p.obj.capability?.reason, env, dx, dy)); continue; }
     const active = seg.id === obj.activeSegmentId;
-    drawButton(host, p.obj, rec, env, dx, dy, { 'aria-pressed': active ? 'true' : 'false', class: `fm-obj fm-button fm-segment${active ? ' fm-segment-active' : ''}` });
+    const isLast = i === visible.length - 1;
+    drawButton(host, p.obj, rec, env, dx, dy, { 'aria-pressed': active ? 'true' : 'false', class: `fm-obj fm-button fm-segment${active ? ' fm-segment-active' : ''}` }, active, isLast ? undefined : divider);
   }
 }
 
@@ -730,9 +793,19 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
       host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
       return;
     }
-    case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': case 'graphic': {
+    case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': {
       const el = h('div', { class: `fm-obj fm-shape fm-${obj.kind}`, 'data-object-id': obj.id, 'aria-hidden': 'true' });
       applyBox(el, stylePart(obj.resolvedStyle, 'self'));
+      host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
+      return;
+    }
+    case 'graphic': {
+      const el = h('div', { class: 'fm-obj fm-shape fm-graphic', 'data-object-id': obj.id });
+      applyBox(el, stylePart(obj.resolvedStyle, 'self'));
+      if (obj.graphicImageId !== undefined && env.imageUrl) {
+        const img = h('img', { class: 'fm-graphic-img', src: env.imageUrl(obj.graphicImageId), alt: obj.name || '', loading: 'lazy' });
+        el.append(img);
+      }
       host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
       return;
     }

@@ -1,6 +1,8 @@
 // Build the browser client: strip TypeScript types from src/client/*.ts with Node's built-in stripper (no bundler,
 // no dependencies), rewrite relative '.ts' imports to '.js', and copy index.html and app.css. Output: build/client/
-// (ignored), plus build.json with the source commit and per-file sha256 for build identity.
+// (ignored), plus build.json with the source commit and per-file sha256 for build identity. sw.js is emitted last:
+// its cache key gets buildHash (12 hex chars of a sha256 over every other emitted file) and its SHELL list the exact
+// emitted file list, so the service worker cache is replaced on every change.
 // Usage: node ops/client/build.mjs [--out <dir>]
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -22,8 +24,10 @@ const emit = (name, body) => {
   writeFileSync(join(out, name), body);
   files[name] = createHash('sha256').update(body).digest('hex');
 };
+let swSource;
 for (const name of readdirSync(src).sort()) {
-  if (name.endsWith('.ts')) {
+  if (name === 'sw.js') swSource = readFileSync(join(src, name), 'utf8');
+  else if (name.endsWith('.ts')) {
     const text = readFileSync(join(src, name), 'utf8');
     const js = stripTypeScriptTypes(text, { mode: 'strip' }).replace(/(from\s+['"]\.\/[\w-]+)\.ts(['"])/g, '$1.js$2');
     emit(name.replace(/\.ts$/, '.js'), js);
@@ -33,6 +37,14 @@ for (const name of readdirSync(src).sort()) {
     emit(name, readFileSync(join(src, name)));
   }
 }
+const shellNames = Object.keys(files).sort();
+const buildHash = createHash('sha256').update(shellNames.map((n) => `${n}:${files[n]}`).join('\n')).digest('hex').slice(0, 12);
+if (swSource !== undefined) {
+  const shellList = /\[\/\* __OPENFM_SHELL_FILES__ \*\/[^\]]*\]/;
+  if (!swSource.includes('__OPENFM_BUILD_HASH__') || !shellList.test(swSource)) throw new Error('src/client/sw.js: build placeholders __OPENFM_BUILD_HASH__ / __OPENFM_SHELL_FILES__ missing');
+  const shell = ['./', ...shellNames.map((n) => `./${n}`)];
+  emit('sw.js', swSource.replaceAll('__OPENFM_BUILD_HASH__', buildHash).replace(shellList, () => JSON.stringify(shell, null, 2)));
+}
 let commit = 'unknown';
 let dirty = false;
 try {
@@ -41,6 +53,6 @@ try {
 } catch {
   // not a git checkout
 }
-const build = { commit, sourceDirty: dirty, builtAt: new Date().toISOString(), files };
+const build = { commit, sourceDirty: dirty, builtAt: new Date().toISOString(), buildHash, files };
 writeFileSync(join(out, 'build.json'), JSON.stringify(build, null, 1) + '\n');
-console.log(`client built: ${out} (${Object.keys(files).length} files, commit ${commit.slice(0, 7)}${dirty ? '+dirty' : ''})`);
+console.log(`client built: ${out} (${Object.keys(files).length} files, build ${buildHash}, commit ${commit.slice(0, 7)}${dirty ? '+dirty' : ''})`);

@@ -26,6 +26,8 @@ import { Pb } from './proto.ts';
 export const STYLE_PARTS: Record<number, string> = {
   1: 'self', 2: 'inner_border', 3: 'text', 4: 'icon', 6: 'repeat_border', 9: 'tab', 10: 'tab_inner_border',
   8: 'contents', 12: 'row', 13: 'row_alt', 18: 'panel', 19: 'panel_inner_border', 28: 'row_active',
+  // Button-bar segment dividers: theme "Light" element 78 (button_bar) part 29 holds only border-{side}-{color,style,width}.
+  29: 'divider',
 };
 
 /** Object state a rule applies in. */

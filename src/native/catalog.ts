@@ -11,7 +11,10 @@ function fieldOf(f: Field): CatalogField {
   const unstored = f.kind === 'calculation' && !!f.options?.unstored;
   const stored = (f.kind === 'normal' || (f.kind === 'calculation' && !unstored)) && !global;
   let read: CatalogField['read'] = { supported: true };
-  if (type === 'container') read = { supported: false, reason: 'container-field' };
+  // Container fields are readable as typed blob references (src/read/service.ts, src/native/media.ts); calculated
+  // containers stay refused because no service path serves their computed bytes. Writes are refused by type in
+  // src/client-api/write.ts and src/odata/write.ts.
+  if (type === 'container' && f.kind === 'calculation') read = { supported: false, reason: 'container-field' };
   else if (type === 'unknown') read = { supported: false, reason: 'unknown-field-type' };
   else if (f.kind === 'summary') read = { supported: false, reason: 'summary-field' };
   else if (unstored) read = { supported: false, reason: 'unstored-calculation' };

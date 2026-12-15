@@ -1,5 +1,6 @@
 // Remote ReadSnapshot backed by a live authenticated FmsWireClient and bounded FmsNodeStore.
 import {
+  Node,
   inferDateOrder,
   inferDatePadding,
   pathValue,
@@ -15,13 +16,15 @@ import {
 import { buildCatalog } from '../native/catalog.ts';
 import { readSavedGlobalsFromMap, type SavedGlobals } from '../native/globals.ts';
 import { Presentation } from '../native/layouts.ts';
+import { MediaCache, containerKey, imageKey, readSingleBlobFromNode, type MediaAsset } from '../native/media.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { scanRawRecords } from '../native/records.ts';
 import type { FieldDefinition, SecurityNodes } from '../native/snapshot.ts';
 import { NativeError, type Cancellation, type Catalog, type CatalogTable, type Generation, type NativeRecord } from '../native/types.ts';
 import { invalidateResolver } from '../read/relationships.ts';
 import type { FmsWireClient } from './client.ts';
-import { downloadCompleteSubtree, encodeHbamKey, encodePathInt, opsToChunks } from './hbam.ts';
+import { FmsWireError } from './errors.ts';
+import { downloadCompleteSubtree, encodeHbamKey, encodePathInt, mergeOpsIntoNode, opsToChunks } from './hbam.ts';
 import { FmsNodeStore } from './node-store.ts';
 import type { FmsWireLimitsConfig } from './types.ts';
 
@@ -42,6 +45,8 @@ export class FmsWireSnapshot implements ReadSnapshot {
   private dateStyleConfirmed = false;
   private readonly inFlightTables = new Map<number, Promise<boolean>>();
   private readonly materializationListeners = new Set<() => void>();
+  private readonly media = new MediaCache(128, 16 * 1024 * 1024);
+  private readonly inFlightMedia = new Map<string, Promise<MediaAsset | undefined>>();
   private readonly unsubDisconnect: () => void;
   private leases = 0;
   private retired = false;
@@ -478,6 +483,69 @@ export class FmsWireSnapshot implements ReadSnapshot {
     return this.retired || this.closed || !this.client.isConnected;
   }
 
+  /** Cached web-safe image of container blob [tableId, 31, 5, blobId] (undefined until fetchContainerBlob ran). */
+  readContainerBlob(tableId: number, blobId: number): MediaAsset | undefined {
+    this.assertOpen();
+    return this.media.get(containerKey(tableId, blobId)) ?? undefined;
+  }
+
+  /** Cached web-safe image of image-library entry [31, 5, imageId] (undefined until fetchImageAsset ran). */
+  readImageAsset(imageId: number): MediaAsset | undefined {
+    this.assertOpen();
+    return this.media.get(imageKey(imageId)) ?? undefined;
+  }
+
+  /** Download only [tableId, 31, 5, blobId] from FMS and extract its web-safe image. */
+  fetchContainerBlob(tableId: number, blobId: number): Promise<MediaAsset | undefined> {
+    return this.fetchMedia(containerKey(tableId, blobId), [tableId, 31, 5, blobId]);
+  }
+
+  /** Download only [31, 5, imageId] from FMS and extract its web-safe image. */
+  fetchImageAsset(imageId: number): Promise<MediaAsset | undefined> {
+    return this.fetchMedia(imageKey(imageId), [31, 5, imageId]);
+  }
+
+  private async fetchMedia(key: string, path: number[]): Promise<MediaAsset | undefined> {
+    this.assertOpen();
+    if (!path.every((n) => Number.isSafeInteger(n) && n > 0)) return undefined;
+    const hit = this.media.get(key);
+    if (hit !== undefined) return hit ?? undefined;
+    let pending = this.inFlightMedia.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const id = path[path.length - 1];
+        let dl: Awaited<ReturnType<typeof downloadCompleteSubtree>>;
+        try {
+          dl = await downloadCompleteSubtree(this.client, encodeHbamKey(path), Math.min(this.limits.maxSubtreeBytes, 12 * 1024 * 1024));
+        } catch (e) {
+          // An oversized blob is refused like any non-servable one; transport failures propagate uncached.
+          if (e instanceof FmsWireError && e.code === 'resource-limit') {
+            this.assertOpen();
+            this.media.set(key, null);
+            return undefined;
+          }
+          throw e;
+        }
+        this.assertOpen();
+        let asset: MediaAsset | undefined;
+        if (dl.status === 2 && dl.opsBuffers.length > 0) {
+          // Only this one blob's subtree: a temporary tree, never merged into the snapshot's node store.
+          const blob = new Node();
+          mergeOpsIntoNode(blob, [], dl.opsBuffers);
+          asset = readSingleBlobFromNode(id, blob);
+        }
+        this.media.set(key, asset ?? null);
+        return asset;
+      })().finally(() => {
+        this.inFlightMedia.delete(key);
+      });
+      this.inFlightMedia.set(key, pending);
+    }
+    const out = await pending;
+    this.assertOpen();
+    return out;
+  }
+
   /** Expose the materialized HBAM Node tree for tree-based catalog/design planning. */
   rootNode() {
     this.assertOpen();
@@ -493,6 +561,8 @@ export class FmsWireSnapshot implements ReadSnapshot {
     this.closed = true;
     this.unsubDisconnect();
     this.materializationListeners.clear();
+    this.media.clear();
+    this.inFlightMedia.clear();
     invalidateResolver(this);
     this.store.clear();
   }

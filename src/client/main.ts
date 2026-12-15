@@ -10,6 +10,7 @@ import { Inspector } from './inspect.ts';
 import { renderChoiceControl } from './record-controls.ts';
 import { renderScriptsWorkspace, type ScriptsWorkspaceHandle } from './scripts-view.ts';
 import { renderRelationshipGraph, type RelationshipGraphHandle } from './graph-view.ts';
+import { renderDatabaseWorkspace, type DatabaseSubTab, type DatabaseViewHandle } from './database-view.ts';
 import { clearDraft, hasDraft, labelKey, newView, readHash, state, writeHash, type FileState, type ViewState } from './state.ts';
 import { applyShellTheme, setShellTheme, shellTheme, styleGaps } from './theme.ts';
 
@@ -743,7 +744,10 @@ function syncModeTabs(): void {
   ui.stage.classList.toggle('stage-viewer', workMode !== 'layouts');
 }
 
-function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: number; scriptId?: number }): void {
+let lastDbTab: DatabaseSubTab = 'relationships';
+let activeDbHandle: DatabaseViewHandle | null = null;
+
+function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: number; scriptId?: number; dbTab?: DatabaseSubTab }): void {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   if (!file) return;
   if (mode === 'scripts' && !file.inspect) return;
@@ -753,6 +757,7 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
   }
   closePanel();
   destroyViewer();
+  activeDbHandle = null;
   workMode = mode;
   syncModeTabs();
   if (mode === 'layouts') {
@@ -772,18 +777,35 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
       dbId: file.id,
       initialScriptId: opts?.scriptId,
       onOpenLayout: (layoutId) => setWorkMode('layouts', { layoutId }),
-      onOpenOccurrence: (occurrenceId) => setWorkMode('graph', { occurrenceId }),
+      onOpenOccurrence: (occurrenceId) => setWorkMode('graph', { occurrenceId, dbTab: 'relationships' }),
     });
     activeViewer = handle;
     activeScriptsHandle = handle;
     return;
   }
-  const handle = renderRelationshipGraph(ui.stage, { dbId: file.id });
+  const initialTab: DatabaseSubTab = opts?.dbTab ?? (opts?.occurrenceId !== undefined ? 'relationships' : lastDbTab);
+  lastDbTab = initialTab;
+  const handle = renderDatabaseWorkspace(ui.stage, {
+    databaseName: file.name,
+    initialTab,
+    loadTables: () => api.databaseTables(file.id),
+    loadFields: (tableId) => api.databaseFields(file.id, tableId),
+    mountRelationships: (container) => {
+      activeGraphHandle?.destroy();
+      const gh = renderRelationshipGraph(container, { dbId: file.id });
+      activeGraphHandle = gh;
+      if (opts?.occurrenceId !== undefined) {
+        window.setTimeout(() => gh.focusOccurrence(opts.occurrenceId!), 50);
+      }
+    },
+    onUnmountRelationships: () => {
+      activeGraphHandle?.destroy();
+      activeGraphHandle = null;
+    },
+    onNotice: notice,
+  });
   activeViewer = handle;
-  activeGraphHandle = handle;
-  if (opts?.occurrenceId !== undefined) {
-    window.setTimeout(() => activeGraphHandle?.focusOccurrence(opts.occurrenceId!), 50);
-  }
+  activeDbHandle = handle;
 }
 
 ui.modeLayouts.addEventListener('click', () => setWorkMode('layouts'));
@@ -928,6 +950,9 @@ function env(): RenderEnv | undefined {
     renderChoiceControl,
     editPortalRow,
     deletePortalRow,
+    imageUrl: (imageId: number) => api.imageAssetUrl(file.id, imageId, file.generation),
+    containerUrl: (ref: { tableId: number; recordId: number; fieldId: number; repetition?: number }) =>
+      api.containerFieldUrl(file.id, ref.tableId, ref.recordId, ref.fieldId, ref.repetition, file.generation),
   };
 }
 

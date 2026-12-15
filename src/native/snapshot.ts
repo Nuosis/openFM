@@ -5,6 +5,7 @@ import { buildCatalog } from './catalog.ts';
 import { decodeSerialKey } from './encode.ts';
 import { readSavedGlobals, type SavedGlobals } from './globals.ts';
 import { Presentation } from './layouts.ts';
+import { MediaCache, containerKey, imageKey, readSingleContainerBlob, readSingleImageAsset, type MediaAsset } from './media.ts';
 import { scanTable } from './records.ts';
 import { NativeError, type Cancellation, type Catalog, type CatalogTable, type Generation, type NativeRecord } from './types.ts';
 import type { ReadSnapshot } from './read-snapshot.ts';
@@ -49,6 +50,7 @@ export class Snapshot implements ReadSnapshot {
   private definitionsCache?: Map<number, Map<number, FieldDefinition>>;
   private writeCatalogCache?: WriteCatalog;
   private dateStyle?: DateStyle;
+  private readonly media = new MediaCache(128, 16 * 1024 * 1024);
   private readonly onClosed?: () => void;
   private leases = 0;
   private retired = false;
@@ -264,6 +266,27 @@ export class Snapshot implements ReadSnapshot {
     return undefined;
   }
 
+  /** Web-safe image of container blob [tableId, 31, 5, blobId]; reads only that subtree, cached per generation. */
+  readContainerBlob(tableId: number, blobId: number): MediaAsset | undefined {
+    this.assertOpen();
+    return this.cachedMedia(containerKey(tableId, blobId), () => readSingleContainerBlob(this.db.file, tableId, blobId));
+  }
+
+  /** Web-safe image of image-library entry [31, 5, imageId]; reads only that subtree, cached per generation. */
+  readImageAsset(imageId: number): MediaAsset | undefined {
+    this.assertOpen();
+    return this.cachedMedia(imageKey(imageId), () => readSingleImageAsset(this.db.file, imageId));
+  }
+
+  private cachedMedia(key: string, load: () => MediaAsset | undefined): MediaAsset | undefined {
+    const hit = this.media.get(key);
+    if (hit !== undefined) return hit ?? undefined;
+    const asset = load();
+    this.assertOpen();
+    this.media.set(key, asset ?? null);
+    return asset;
+  }
+
   lease(): () => void {
     this.assertOpen();
     this.leases++;
@@ -293,6 +316,7 @@ export class Snapshot implements ReadSnapshot {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.media.clear();
     try {
       closeSync(this.fd);
     } catch {

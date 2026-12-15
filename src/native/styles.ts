@@ -12,7 +12,7 @@
 // those selectors; it is inferred from the exported structure, not from rendered FileMaker output. Longer
 // contextual paths and non-normal states are reported unsupported rather than guessed.
 import { Pb, STYLE_ELEMENTS, STYLE_PARTS, STYLE_STATES, type StyleRule, type Theme } from '../../vendor/fmp12-reader/src/index.ts';
-import type { BorderLineStyle, ResolvedStyle, StyleColor, StyleLayer, StyleLayerKind, StyleLength, StylePart, ThemePresentation, TypedStyle, UnsupportedStyle } from './presentation-types.ts';
+import type { BorderLineStyle, ResolvedStyle, StyleColor, StyleGradient, StyleGradientStop, StyleLayer, StyleLayerKind, StyleLength, StylePart, ThemePresentation, TypedStyle, UnsupportedStyle } from './presentation-types.ts';
 
 const BORDER = new Set<BorderLineStyle>(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
 const SIDES = ['top', 'right', 'bottom', 'left'] as const;
@@ -78,22 +78,87 @@ function styleLength(v: string): StyleLength | undefined {
   return m ? { value: Number(m[1]), unit: m[2] === 'px' ? 'pt' : 'em' } : undefined;
 }
 
+/** Splits at commas outside parentheses. */
+function topLevelCommas(v: string): string[] {
+  const out: string[] = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (c === '(') depth++;
+    else if (c === ')') { if (--depth < 0) return []; }
+    else if (c === ',' && depth === 0) { out.push(v.slice(start, i).trim()); start = i + 1; }
+  }
+  if (depth !== 0) return [];
+  out.push(v.slice(start).trim());
+  return out;
+}
+
+/** A gradient stop color: the reader's `rgb(r g b[ / a])`, `rgba(r g b / a)` or comma `rgb[a](r, g, b[, a])`. */
+function stopColor(v: string): StyleColor | undefined {
+  const c = color(v) ?? color(v.replace(/^rgba\(/, 'rgb('));
+  if (c) return c;
+  const m = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$/.exec(v);
+  if (!m) return undefined;
+  const [r, g, b] = [m[1], m[2], m[3]].map(Number);
+  if (r > 255 || g > 255 || b > 255) return undefined;
+  return { r, g, b, alpha: m[4] === undefined ? 1 : Number(m[4]) };
+}
+
+export const GRADIENT_LIMITS = { angle: { min: -360, max: 360 }, stops: { min: 2, max: 16 }, position: { min: 0, max: 100 } } as const;
+
+/**
+ * Parses the reader's `linear-gradient(<angle>deg, <color> <pos>%, ...)` (vendor styles.ts gradient()) into a typed
+ * gradient. Anything else (url(), radial, other angle units, out-of-range values) yields undefined.
+ */
+export function linearGradient(v: string): StyleGradient | undefined {
+  const m = /^linear-gradient\((.*)\)$/.exec(v.trim());
+  if (!m || m[1].length > 1000) return undefined;
+  const args = topLevelCommas(m[1]);
+  const a = /^(-?\d{1,3}(?:\.\d{1,4})?)deg$/.exec(args[0] ?? '');
+  const angle = a ? within(Number(a[1]), GRADIENT_LIMITS.angle) : undefined;
+  if (angle === undefined) return undefined;
+  const list = args.slice(1);
+  if (list.length < GRADIENT_LIMITS.stops.min || list.length > GRADIENT_LIMITS.stops.max) return undefined;
+  const stops: StyleGradientStop[] = [];
+  for (const x of list) {
+    const sm = /^(rgba?\([^()]*\))(?:\s+(\d{1,3}(?:\.\d{1,4})?)%)?$/.exec(x);
+    const c = sm ? stopColor(sm[1]) : undefined;
+    if (!c) return undefined;
+    const pos = sm![2] === undefined ? undefined : within(Number(sm![2]), GRADIENT_LIMITS.position);
+    if (sm![2] !== undefined && pos === undefined) return undefined;
+    stops.push(pos === undefined ? { color: c } : { color: c, position: pos });
+  }
+  return { kind: 'linear', angle: angle < 0 ? angle + 360 : angle, stops };
+}
+
 /** Convert one rule's CSS map into an allowlisted style for its part, collecting what is not converted. */
 export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored: { property: string; reason: Ignored }[] = []): { part?: StylePart; style: TypedStyle } {
   const partName = STYLE_PARTS[rule.part] as StylePart | undefined;
   const state = STYLE_STATES[rule.state] ?? `state-${rule.state}`;
   const style: TypedStyle = {};
-  const miss = (property: string, reason: UnsupportedStyle['reason']) => unsupported.push({ part: partName ?? 'unknown', state, property, reason });
+  // Checked (state 7) rules of the object and its icon style the active button-bar segment / active tab: they become
+  // the synthetic parts self_active / icon_active. Their unconverted properties never change normal-state rendering,
+  // so they are counted as ignored (non-normal-state), not unsupported.
+  const active = rule.state === 7 && (partName === 'self' || partName === 'icon');
+  const target: StylePart | undefined = active ? (partName === 'self' ? 'self_active' : 'icon_active') : partName;
+  const miss = (property: string, reason: UnsupportedStyle['reason']) => {
+    if (active) ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' });
+    else unsupported.push({ part: partName ?? 'unknown', state, property, reason });
+  };
   if (!partName) { for (const k of Object.keys(rule.css)) miss(k, 'unknown-part'); return { style }; }
   // Hover/pressed/focus/... rules do not change normal-state rendering (B1b): counted as ignored, not unsupported.
-  if (rule.state !== 1) { ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' }); return { part: partName, style }; }
+  if (rule.state !== 1 && !active) { ignored.push({ property: `${partName}:${state}`, reason: 'non-normal-state' }); return { part: partName, style }; }
   const side = (s: string) => ((style.border ??= {})[s as 'top'] ??= {});
   for (const [k, v] of Object.entries(rule.css)) {
     let ok = true;
     let m: RegExpExecArray | null;
     if (k === 'color') ok = !!(style.color = color(v));
     else if (k === 'background-color') ok = !!(style.backgroundColor = color(v));
-    else if (k === 'background-image') { if (v !== 'none') { miss(k, 'gradient'); continue; } }
+    else if (k === 'background-image') {
+      // `none` clears an inherited gradient (merge keeps the explicit null); only typed linear gradients pass.
+      if (v === 'none') style.backgroundGradient = null;
+      else { const g = linearGradient(v); if (g) style.backgroundGradient = g; else { miss(k, /^(?:repeating-)?(?:radial|conic)-gradient\(/.test(v) ? 'gradient' : 'value-out-of-allowlist'); continue; } }
+    }
     else if ((m = /^border-(top|right|bottom|left)-(color|style|width)$/.exec(k))) {
       if (m[2] === 'color') ok = !!(side(m[1]).color = color(v));
       else if (m[2] === 'style') ok = BORDER.has(v as BorderLineStyle) && !!(side(m[1]).style = v as BorderLineStyle);
@@ -128,17 +193,24 @@ export function convertRule(rule: StyleRule, unsupported: Unsupported[], ignored
       const a = ({ 'flex-start': 'top', center: 'center', 'flex-end': 'bottom' } as Record<string, 'top' | 'center' | 'bottom'>)[v];
       ok = !!a; if (a) style.verticalAlign = a;
     }
+    else if (k === '--fm-icon-color') ok = !!(style.iconColor = color(v));
+    else if (k === '--fm-icon-size') { const l = styleLength(v); ok = l !== undefined && within(l.value, STYLE_LIMITS.length) !== undefined && l.value >= 0; if (ok) style.iconSize = l; }
     else if (k.startsWith('--fm-icon')) { miss(k, 'icon-style'); continue; }
     else ok = false;
     if (!ok) miss(k, 'value-out-of-allowlist');
   }
-  return { part: partName, style };
+  return { part: target, style };
 }
 
-/** Merge `add` over `into` (later wins), per part property; nested sides/corners merge field by field. */
+/**
+ * Merge `add` over `into` (later wins), per part property; nested sides/corners merge field by field.
+ * `backgroundGradient: null` (background-image: none) clears an inherited gradient; a background color alone does not
+ * (FileMaker headers declare a transparent background-color beside their gradient).
+ */
 export function merge(into: TypedStyle, add: TypedStyle): void {
   for (const [k, v] of Object.entries(add) as [keyof TypedStyle, unknown][]) {
-    if (k === 'border') {
+    if (k === 'backgroundGradient') into.backgroundGradient = add.backgroundGradient ? { ...add.backgroundGradient, stops: add.backgroundGradient.stops.map((s) => ({ ...s })) } : add.backgroundGradient;
+    else if (k === 'border') {
       const b = (into.border ??= {});
       for (const s of SIDES) if (add.border?.[s]) b[s] = { ...b[s], ...add.border[s] };
     } else if (k === 'radius' || k === 'padding' || k === 'paddingLength' || k === 'textInset') (into as Record<string, unknown>)[k] = { ...(into[k] as object), ...(v as object) };

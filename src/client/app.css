@@ -175,9 +175,19 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .design-card h3 { margin: 0 0 2px; font-size: 13px; }
 .design-card label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
 .design-card label.check { flex-direction: row; align-items: center; gap: 6px; }
-.fm-button { display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font: inherit; font-weight: 600; border: 1px solid var(--accent, #4a9eff); border-radius: 4px; background: var(--accent, #2d6cdf); color: #fff; padding: 0 8px; box-sizing: border-box; }
-.fm-button:hover { filter: brightness(1.08); }
-.fm-button:active { filter: brightness(0.95); }
+.fm-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; font: inherit; font-weight: 500; border: 1px solid #999; border-radius: 3px; background: linear-gradient(180deg, #fff 0%, #e6e6e6 100%); color: #333; padding: 0 8px; box-sizing: border-box; overflow: hidden; }
+.fm-button:hover { filter: brightness(0.97); }
+.fm-button:active { filter: brightness(0.92); }
+.fm-btn-icon-left, .fm-btn-icon-right { flex-direction: row !important; align-items: center; justify-content: center; }
+.fm-btn-icon-top, .fm-btn-icon-bottom { flex-direction: column !important; align-items: center; justify-content: center; gap: 3px; }
+.fm-btn-icon-only { align-items: center; justify-content: center; padding: 0; }
+.fm-icon { display: inline-block; flex: 0 0 auto; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; -webkit-mask-size: contain; mask-size: contain; }
+.fm-btn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.2; }
+.fm-container { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; overflow: hidden; box-sizing: border-box; background: transparent; }
+.fm-container-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.fm-container-img.fm-container-crop { object-fit: cover; }
+.fm-graphic { overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.fm-graphic-img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .brand { display: inline-flex; align-items: center; gap: 7px; margin-right: 10px; user-select: none; }
 .brand-name { font-size: 14px; letter-spacing: -0.02em; font-weight: 500; }
 .brand-name strong { font-weight: 800; color: var(--accent, #38bdf8); }
@@ -328,11 +338,11 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .stage.stage-viewer { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 
 /* Layout parity objects (button bar, popover, slide control, sub-summary, web viewer, portal row selection) */
-.fm-buttonbar { display: flex; align-items: stretch; overflow: hidden; border: 1px solid #b9bec5; border-radius: 4px; background: #f4f5f7; }
-.fm-segment { flex: 1; min-width: 0; border: 0; border-right: 1px solid #c9cdd2; border-radius: 0; background: transparent; color: #222; padding: 2px 8px; font: inherit; cursor: pointer; }
+.fm-buttonbar { display: flex; align-items: stretch; overflow: hidden; border: 1px solid #cdcdcd; border-radius: 0; background: transparent; box-sizing: border-box; }
+.fm-segment { flex: 1; min-width: 0; border: 0; border-right: 1px solid #c9cdd2; border-radius: 0; background: #fcfcfc; color: #3e5879; padding: 2px 6px; font: inherit; cursor: pointer; }
 .fm-segment:last-child { border-right: 0; }
-.fm-segment:hover { background: rgba(0, 0, 0, .05); }
-.fm-segment-active { background: #2d6cdf; color: #fff; font-weight: 600; }
+.fm-segment:hover { filter: brightness(0.96); }
+.fm-segment-active { background: #3e5879; color: #fff; font-weight: 600; }
 .fm-popover { position: absolute; z-index: 30; background: #fff; color: #222; border: 1px solid #9aa1a9; border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .22); overflow: hidden; }
 .fm-popover-title { height: 26px; line-height: 26px; padding: 0 10px; font-weight: 600; background: #eef0f2; border-bottom: 1px solid #d5d9de; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fm-slidecontrol { border: 1px solid #c9cdd2; background: #fff; overflow: hidden; }

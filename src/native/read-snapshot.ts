@@ -3,6 +3,7 @@
 import type { Node, Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import type { SavedGlobals } from './globals.ts';
 import type { Presentation } from './layouts.ts';
+import type { MediaAsset } from './media.ts';
 import type { FieldDefinition, SecurityNodes } from './snapshot.ts';
 import type { Cancellation, Catalog, CatalogTable, Generation, NativeRecord } from './types.ts';
 
@@ -30,4 +31,13 @@ export interface ReadSnapshot {
   prepareTable?(tableId: number): Promise<boolean | void>;
   prepareForLayout?(layoutId: number): Promise<boolean | void>;
   onMaterializationChanged?(fn: () => void): () => void;
+
+  /** Web-safe image of container blob [tableId, 31, 5, blobId] (src/native/media.ts); remote snapshots answer only cached entries. */
+  readContainerBlob?(tableId: number, blobId: number): MediaAsset | undefined;
+  /** Web-safe image of image-library entry [31, 5, imageId]; remote snapshots answer only cached entries. */
+  readImageAsset?(imageId: number): MediaAsset | undefined;
+  /** Remote snapshots: download (bounded, cached, deduplicated) and extract one container blob. */
+  fetchContainerBlob?(tableId: number, blobId: number): Promise<MediaAsset | undefined>;
+  /** Remote snapshots: download (bounded, cached, deduplicated) and extract one image-library entry. */
+  fetchImageAsset?(imageId: number): Promise<MediaAsset | undefined>;
 }

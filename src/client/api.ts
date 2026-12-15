@@ -351,6 +351,27 @@ export async function valueList(id: string, viewId: string, listId: number, curs
   return { entries, next: nextOf(d, cursor) };
 }
 
+export async function databaseTables(id: string, signal?: AbortSignal): Promise<any> {
+  return (await call<any>('GET', `${db(id)}/database/tables`, undefined, signal)).data;
+}
+
+export async function databaseFields(id: string, tableId: number, signal?: AbortSignal): Promise<any> {
+  return (await call<any>('GET', `${db(id)}/database/tables/${tableId}/fields`, undefined, signal)).data;
+}
+
+export function imageAssetUrl(id: string, imageId: number, generation?: number): string {
+  const g = generation !== undefined ? `?g=${encodeURIComponent(String(generation))}` : '';
+  return `${ROOT}${db(id)}/assets/images/${encodeURIComponent(String(imageId))}${g}`;
+}
+
+export function containerFieldUrl(id: string, tableId: number, recordId: number, fieldId: number, repetition?: number, generation?: number): string {
+  const p = new URLSearchParams();
+  if (repetition !== undefined && repetition > 1) p.set('rep', String(repetition));
+  if (generation !== undefined) p.set('g', String(generation));
+  const qs = p.toString();
+  return `${ROOT}${db(id)}/tables/${encodeURIComponent(String(tableId))}/records/${encodeURIComponent(String(recordId))}/fields/${encodeURIComponent(String(fieldId))}/container${qs ? `?${qs}` : ''}`;
+}
+
 function nextOf(d: any, used?: string): string | undefined {
   const n = d?.nextCursor;
   return typeof n === 'string' && n && n !== used ? n : undefined;

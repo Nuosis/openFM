@@ -52,7 +52,14 @@ export function readSavedGlobalsFromMap(
     const raw = entry ?? new Map<number, string[]>();
     for (const f of globals) {
       if (f.type === 'container') {
-        byField.set(f.id, { tableId: table.id, fieldId: f.id, values: [], capability: unsupported('global-container') });
+        if (f.kind !== 'normal') {
+          byField.set(f.id, { tableId: table.id, fieldId: f.id, values: [], capability: unsupported('global-container') });
+          continue;
+        }
+        const reps = (raw.get(f.id) ?? []).slice(0, f.repetitions).map((text): NativeValue =>
+          text === '' ? { t: 'null' } : { t: 'unparsed', raw: text, type: 'container' },
+        );
+        byField.set(f.id, { tableId: table.id, fieldId: f.id, values: reps, capability: SUPPORTED });
         continue;
       }
       if (f.type === 'unknown') {

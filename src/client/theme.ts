@@ -48,6 +48,26 @@ function color(c: any): string | undefined {
   return r === undefined || g === undefined || b === undefined || a === undefined ? undefined : `rgba(${r}, ${g}, ${b}, ${a})`;
 }
 
+/**
+ * A validated typed linear gradient as CSS (wire contract: src/native/styles.ts linearGradient / GRADIENT_LIMITS):
+ * finite angle −360..360, 2–16 stops, each a valid color with an optional position 0–100. Anything else: undefined.
+ */
+export function gradient(g: any): string | undefined {
+  if (!g || typeof g !== 'object' || g.kind !== 'linear') return undefined;
+  const angle = num(g.angle, -360, 360);
+  if (angle === undefined || !Array.isArray(g.stops) || g.stops.length < 2 || g.stops.length > 16) return undefined;
+  const stops: string[] = [];
+  for (const s of g.stops) {
+    const c = s && typeof s === 'object' ? color(s.color) : undefined;
+    if (!c) return undefined;
+    if (s.position === undefined) { stops.push(c); continue; }
+    const p = num(s.position, 0, 100);
+    if (p === undefined) return undefined;
+    stops.push(`${c} ${p}%`);
+  }
+  return `linear-gradient(${angle}deg, ${stops.join(', ')})`;
+}
+
 function set(el: HTMLElement, prop: string, value: string | undefined): void {
   if (value !== undefined) el.style.setProperty(prop, value);
 }
@@ -61,6 +81,8 @@ export function applyFill(el: HTMLElement, s: any): void {
 export function applyBox(el: HTMLElement, s: any): void {
   if (!s || typeof s !== 'object') return;
   set(el, 'background-color', color(s.backgroundColor));
+  if (s.backgroundGradient === null) set(el, 'background-image', 'none');
+  else set(el, 'background-image', gradient(s.backgroundGradient));
   for (const [k, css] of SIDES) {
     const side = s.border?.[k];
     if (!side || typeof side !== 'object') continue;
@@ -150,6 +172,55 @@ export function applyResolved(el: HTMLElement, resolved: any, box = true): void 
   applyText(el, self);
   applyText(el, text);
   if (box) applyInsets(el, { padding: self?.padding, paddingLength: self?.paddingLength, textInset: text?.textInset ?? self?.textInset });
+}
+
+const TEXT_KEYS = ['color', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'textAlign', 'textDecoration', 'lineHeight', 'verticalAlign'];
+
+/** `add` over `base` (add wins); border sides and nested side/corner maps merge field by field. */
+function overlayPart(base: any, add: any): any {
+  if (!add) return base;
+  if (!base) return add;
+  const out: any = { ...base };
+  for (const [k, v] of Object.entries(add)) {
+    if (k === 'border' && v && typeof v === 'object' && base.border && typeof base.border === 'object') {
+      const b: any = { ...base.border };
+      for (const [side] of SIDES) if ((v as any)[side]) b[side] = { ...(b[side] ?? {}), ...(v as any)[side] };
+      out.border = b;
+    } else if ((k === 'radius' || k === 'padding' || k === 'paddingLength' || k === 'textInset') && v && typeof v === 'object') {
+      out[k] = { ...(base[k] ?? {}), ...(v as object) };
+    } else out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Active (checked) rendering of a button-bar segment or tab: the resolved 'self_active' part over 'self' (its fill,
+ * gradient — `null` clears the default gradient — and text color win), then the 'text' part without overriding the
+ * text properties the active part sets.
+ */
+export function applyActiveResolved(el: HTMLElement, resolved: any): void {
+  const act = stylePart(resolved, 'self_active');
+  const self = overlayPart(stylePart(resolved, 'self'), act);
+  let text = stylePart(resolved, 'text');
+  if (text && act) {
+    text = { ...text };
+    for (const k of TEXT_KEYS) if (k in act) delete text[k];
+  }
+  applyBox(el, self);
+  applyText(el, self);
+  applyText(el, text);
+  applyInsets(el, { padding: self?.padding, paddingLength: self?.paddingLength, textInset: text?.textInset ?? self?.textInset });
+}
+
+/** Icon tint and size of a button or segment ('icon' part; with `active`, 'icon_active' over it), validated. */
+export function iconStyle(resolved: any, active = false): { color?: string; size?: string } {
+  const p = overlayPart(stylePart(resolved, 'icon'), active ? stylePart(resolved, 'icon_active') : undefined);
+  const out: { color?: string; size?: string } = {};
+  const c = color(p?.iconColor);
+  if (c) out.color = c;
+  const l = p?.iconSize && typeof p.iconSize === 'object' && num(p.iconSize.value, 0, 200) !== undefined ? length(p.iconSize) : undefined;
+  if (l) out.size = l;
+  return out;
 }
 
 /** Unsupported native style properties on a layout, aggregated by reason (empty when fidelity is complete). */

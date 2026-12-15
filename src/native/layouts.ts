@@ -149,11 +149,11 @@ export function pathBetween(from: number, to: number, rels: Map<number, Relation
 
 export function fieldCapability(f: CatalogField | undefined): CapabilityState {
   if (!f) return unsupported('field-missing');
-  if (f.type === 'container') return unsupported('container-field');
+  if (f.type === 'container') return f.kind === 'normal' ? SUPPORTED : unsupported('container-field');
   if (f.type === 'unknown' || f.kind === 'unknown') return unsupported('unknown-field');
   if (f.kind === 'summary') return unsupported('summary-field');
   if (f.kind === 'calculation' && !f.stored && !f.global) return unsupported('unstored-calculation');
-  return SUPPORTED; // stored values and saved globals (globals.ts) are native reads
+  return SUPPORTED; // stored values, saved globals (globals.ts), and container blobs (media.ts) are native reads
 }
 
 /**
@@ -196,12 +196,12 @@ export function buttonNavigation(action: ReaderObject['action']): ButtonNavigati
 }
 
 /** Capability of an object by its kind and action (bindings and portals refine it in Presentation.build). */
-export function objectKindCapability(o: Pick<ReaderObject, 'kind' | 'action'>): CapabilityState {
+export function objectKindCapability(o: Pick<ReaderObject, 'kind' | 'action' | 'imageId'>): CapabilityState {
   switch (o.kind) {
     case 'text': case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': case 'group': case 'tab-control': case 'tab-panel':
     case 'field': case 'portal': case 'popover': case 'slide-control': case 'slide-panel': case 'button-bar': case 'web-viewer':
       return SUPPORTED;
-    case 'graphic': return unsupported('image-asset-not-served');
+    case 'graphic': return o.imageId !== undefined ? SUPPORTED : unsupported('image-asset-not-served');
     case 'button': case 'popover-button': {
       // No action: the button does nothing when clicked, as in FileMaker (a popover button opens its popover).
       if (!o.action) return SUPPORTED;
@@ -459,6 +459,12 @@ export class Presentation {
         out.web = { ...(url ? { url } : {}), dynamic: !url && !!o.webUrl };
         if (o.webUrl) f.webUrl = o.webUrl;
       }
+      if (o.icon) {
+        out.icon = { imageId: o.icon.imageId, size: o.icon.size, display: o.icon.display };
+      }
+      if (o.kind === 'graphic' && o.imageId !== undefined) {
+        out.graphicImageId = o.imageId;
+      }
       if (o.field) {
         out.binding = binding(o.field, o.field.repetitions, context);
         out.display = o.field.display;
@@ -466,7 +472,9 @@ export class Presentation {
         if (o.field.format) out.format = { ...(o.field.format.number ? { number: { ...o.field.format.number } } : {}), ...(o.field.format.date ? { date: { ...o.field.format.date } } : {}), ...(o.field.format.time ? { time: { ...o.field.format.time } } : {}) };
         if (o.field.behavior?.browse) out.entry = o.field.behavior.browse;
         if (o.field.behavior?.concealed) out.concealed = true;
-        if (o.field.format?.container) capability = unsupported('container-format');
+        if (o.field.format?.container) {
+          out.containerFormat = o.field.format.container === 'fit' ? 'reduce-or-enlarge' : o.field.format.container;
+        }
       }
       if (o.kind === 'tab-control' && o.target !== undefined) out.defaultPanelId = o.target;
       if (o.kind === 'tab-panel' && o.text !== undefined) out.tabLabel = o.text;

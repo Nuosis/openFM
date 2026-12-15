@@ -4,7 +4,10 @@
 // [3, 17, 5, occ].k2 (float32 BE x/y/width/height at bytes 7/11/15/19, colour at bytes len-4..len-2: the layout
 // design-schema-ext.ts writes and schema.ts reads), its base table's fields, an anchor-buoy group (connected component
 // of the relationship graph) and every relationship with its predicates and create/delete options. Occurrences whose
-// box is missing or zero-sized get a deterministic anchor-buoy placement (coordSource 'fallback').
+// box is missing or zero-sized get a deterministic anchor-buoy placement (coordSource 'fallback'). Each occurrence also
+// carries FileMaker's 3-state box display mode (u32BE at k2 bytes len-8..len-4, just before the colour: 0 all fields,
+// 1 match fields only, 2 header bar only) and each relationship a per-side cardinality inferred from its match fields'
+// options (unique / serial / UUID auto-enter: one; otherwise many).
 //
 // Script workspace: the Scripts menu order ([17, 1, 7]) as a folder tree, each script's step count, full-access flag
 // and line count, and per script the decoded steps with control-structure indentation and link targets.
@@ -15,6 +18,11 @@ import type { Node, Schema, ScriptStep } from '../../vendor/fmp12-reader/src/ind
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 
 export type GraphOperator = '=' | '≠' | '<' | '≤' | '>' | '≥' | '×';
+
+/** FileMaker's table occurrence box mode: all fields, match fields only, or the header bar only. */
+export type GraphDisplayState = 'expanded' | 'keys' | 'collapsed';
+
+export type GraphCardinality = 'one' | 'many' | 'unknown';
 
 export interface GraphField {
   id: number;
@@ -40,6 +48,8 @@ export interface GraphOccurrence {
   coordSource: 'native' | 'fallback';
   /** Header colour #rrggbb, or null when the definition stores none. */
   color: string | null;
+  /** Box display mode stored in the file (fallback-placed boxes: 'expanded' up to 12 fields, else 'keys'). */
+  displayState: GraphDisplayState;
   fields: GraphField[];
   groupId: number;
   groupName: string;
@@ -64,6 +74,9 @@ export interface GraphRelationship {
   deleteLeft: boolean;
   deleteRight: boolean;
   sorted: boolean;
+  /** Records each side may match: 'one' when its match fields identify a record, 'unknown' when they cannot be read. */
+  cardinalityLeft?: GraphCardinality;
+  cardinalityRight?: GraphCardinality;
 }
 
 export interface GraphGroup {
@@ -94,14 +107,32 @@ interface RawBox {
   width: number;
   height: number;
   color: string | null;
+  displayState: GraphDisplayState;
 }
 
-/** Graph box and colour from a raw [3, 17, 5, occ].k2 definition (null when it is not a form schema.ts reads). */
+const DISPLAY_STATES: readonly GraphDisplayState[] = ['expanded', 'keys', 'collapsed'];
+const FALLBACK_EXPANDED_MAX_FIELDS = 12;
+
+/** The stored display mode (u32BE right before the 4-byte RGBA colour), or null when absent or not a known value. */
+function storedDisplayState(k2: Uint8Array): GraphDisplayState | null {
+  if (k2.length < 35) return null;
+  const v = new DataView(k2.buffer, k2.byteOffset, k2.byteLength).getUint32(k2.length - 8, false);
+  return DISPLAY_STATES[v] ?? null;
+}
+
+/** Graph box, colour and display mode from a raw [3, 17, 5, occ].k2 definition (null when it is not a form schema.ts reads). */
 export function decodeOccurrenceBox(k2: Uint8Array | undefined): RawBox | null {
   if (!k2 || k2.length < 23 || k2[4] !== 2) return null;
   const dv = new DataView(k2.buffer, k2.byteOffset, k2.byteLength);
   const color = k2.length >= 35 ? '#' + [...k2.subarray(k2.length - 4, k2.length - 1)].map((x) => x.toString(16).padStart(2, '0')).join('') : null;
-  return { x: dv.getFloat32(7, false), y: dv.getFloat32(11, false), width: dv.getFloat32(15, false), height: dv.getFloat32(19, false), color };
+  return {
+    x: dv.getFloat32(7, false),
+    y: dv.getFloat32(11, false),
+    width: dv.getFloat32(15, false),
+    height: dv.getFloat32(19, false),
+    color,
+    displayState: storedDisplayState(k2) ?? 'keys',
+  };
 }
 
 const usable = (b: { x: number; y: number; width: number; height: number } | null | undefined): boolean =>
@@ -189,12 +220,16 @@ export function buildRelationshipGraphData(snapshot: ReadSnapshot, scope: GraphS
   };
 
   const occurrences: GraphOccurrence[] = tos.map((o) => {
-    const raw = decodeOccurrenceBox(occNodes?.child(o.id)?.kv.get(2));
+    const k2 = occNodes?.child(o.id)?.kv.get(2);
+    const raw = decodeOccurrenceBox(k2);
     const box = usable(raw) ? raw : usable(o.graph ? { x: o.graph.left, y: o.graph.top, width: o.graph.width, height: o.graph.height } : null)
       ? { x: o.graph!.left, y: o.graph!.top, width: o.graph!.width, height: o.graph!.height, color: o.color ?? null }
       : null;
     const g = groupById.get(groupOf.get(o.id)!)!;
     const local = o.dataSourceId ? false : (localById.get(o.id) ?? true);
+    const fields = fieldsOf(o);
+    const stored = raw && k2 ? storedDisplayState(k2) : null;
+    const displayState: GraphDisplayState = stored ?? (box ? 'keys' : fields.length <= FALLBACK_EXPANDED_MAX_FIELDS ? 'expanded' : 'keys');
     return {
       id: o.id,
       name: o.name,
@@ -207,7 +242,8 @@ export function buildRelationshipGraphData(snapshot: ReadSnapshot, scope: GraphS
       height: box?.height ?? 0,
       coordSource: box ? 'native' : 'fallback',
       color: raw?.color ?? o.color ?? null,
-      fields: fieldsOf(o),
+      displayState,
+      fields,
       groupId: g.id,
       groupName: g.name,
       isAnchor: g.anchorId === o.id,
@@ -221,6 +257,31 @@ export function buildRelationshipGraphData(snapshot: ReadSnapshot, scope: GraphS
     if (!o || o.dataSourceId || o.baseTableId === undefined) return null;
     return tables.get(o.baseTableId)?.fields.find((f) => f.id === field)?.name ?? null;
   };
+  // Cardinality per side: 'one' when every predicate is '=' and a match field on that side identifies a record (unique
+  // validation, serial or UUID auto-enter, UUID type); 'unknown' when that side's fields cannot be read (external
+  // source or unresolved field); otherwise 'many' (ordinary foreign keys, globals, unstored calculations, '×' and ranges).
+  const fieldOf = (occ: number, field: number) => {
+    const o = byId.get(occ);
+    if (!o || o.dataSourceId || o.baseTableId === undefined) return undefined;
+    return tables.get(o.baseTableId)?.fields.find((f) => f.id === field);
+  };
+  const UUID_CALC = /\bGet\s*\(\s*UUID(Number)?\s*\)/i;
+  const identifies = (f: NonNullable<ReturnType<typeof fieldOf>>): boolean => {
+    const opt = f.options;
+    if (opt?.global || opt?.unstored) return false;
+    if (opt?.validation?.unique || opt?.autoEnter?.serial || f.type === 'uuid') return true;
+    return !!opt?.autoEnter?.calculation && typeof f.calculation === 'string' && UUID_CALC.test(f.calculation);
+  };
+  const cardinality = (r: Schema['relationships'][number], side: 'left' | 'right'): GraphCardinality => {
+    if (!r.predicates.length) return 'unknown';
+    if (r.predicates.some((p) => p.operator === '×')) return 'many';
+    const occ = side === 'left' ? r.leftTableOccurrenceId : r.rightTableOccurrenceId;
+    const fields = r.predicates.map((p) => fieldOf(occ, side === 'left' ? p.leftFieldId : p.rightFieldId));
+    if (fields.some((f) => !f)) return 'unknown';
+    if (r.predicates.every((p) => p.operator === '=') && fields.some((f) => identifies(f!))) return 'one';
+    return 'many';
+  };
+
   const relationships: GraphRelationship[] = rels.map((r) => ({
     id: r.id,
     leftOccurrenceId: r.leftTableOccurrenceId,
@@ -237,6 +298,8 @@ export function buildRelationshipGraphData(snapshot: ReadSnapshot, scope: GraphS
     deleteLeft: !!r.leftDelete,
     deleteRight: !!r.rightDelete,
     sorted: !!r.sorted,
+    cardinalityLeft: cardinality(r, 'left'),
+    cardinalityRight: cardinality(r, 'right'),
   }));
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;

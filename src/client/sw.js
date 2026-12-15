@@ -1,20 +1,37 @@
 // openFM PWA service worker — caches ONLY static /app/ shell assets.
 // Never caches authenticated /api/, /fmi/, or /mcp responses or any non-GET request.
-const CACHE = 'openfm-shell-v2';
-const SHELL = [
+// ops/client/build.mjs substitutes the cache key's build-hash placeholder (12 hex chars over every emitted file) and
+// replaces the SHELL list with the exact emitted file list, so each deploy gets a new cache. Unbuilt, this file parses.
+const CACHE = 'openfm-shell-__OPENFM_BUILD_HASH__';
+const SHELL = [/* __OPENFM_SHELL_FILES__ */
   './',
   './index.html',
   './app.css',
+  './viewers.css',
+  './database-view.css',
   './main.js',
+  './layout.js',
+  './theme.js',
+  './portal.js',
+  './record-controls.js',
+  './graph-view.js',
+  './scripts-view.js',
+  './database-view.js',
+  './api.js',
+  './design.js',
+  './inspector.js',
   './manifest.webmanifest',
   './openfm-mark.svg',
   './openfm-icon-192.png',
   './openfm-icon-512.png',
 ];
 
+// Each asset is cached on its own: one missing optional file does not fail the install.
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()),
+    caches.open(CACHE)
+      .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
+      .then(() => self.skipWaiting()),
   );
 });
 

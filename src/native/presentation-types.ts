@@ -207,6 +207,12 @@ export interface RenderObject {
    * may send its evaluated address as cell `web:<objectId>`). The viewer never runs in the client.
    */
   web?: { url?: string; dynamic: boolean };
+  /** Button / button-bar segment icon: image library id ([31, 5, imageId]), size in points, and placement. */
+  icon?: { imageId: number; size: number; display: 'label' | 'icon' | 'left' | 'right' | 'top' | 'bottom' };
+  /** Graphic object: its image library id. */
+  graphicImageId?: number;
+  /** Container field: how the stored image is fitted to the object. */
+  containerFormat?: 'crop' | 'reduce' | 'enlarge' | 'reduce-or-enlarge';
   children?: RenderObject[];
   capability: CapabilityState;
 }
@@ -290,7 +296,7 @@ export interface LayoutDesign {
 // C1b B1: bounded native styles (frozen interface for W1 route wiring and W4 UI).
 //
 // Native theme/object styles are converted to a typed allowlist. Nothing here is CSS text: the browser maps these
-// values to its own declarations. Anything outside the allowlist (gradients, shadows, text insets, line height,
+// values to its own declarations. Anything outside the allowlist (non-linear gradients, shadows, text insets, line height,
 // vertical alignment, icon styling, non-normal states, unknown native property ids, unresolved provenance) is
 // listed in `unsupported` with a reason, and `fidelity` is 'partial' whenever that list is non-empty. Lengths are
 // FileMaker points (= CSS px at 100%).
@@ -347,6 +353,29 @@ export interface TypedStyle {
   paddingLength?: { top?: StyleLength; right?: StyleLength; bottom?: StyleLength; left?: StyleLength };
   /** B1b: inset of the text area inside the object (FileMaker `.text` margins); em is relative to the font size. */
   textInset?: { top?: StyleLength; right?: StyleLength; bottom?: StyleLength; left?: StyleLength };
+  /**
+   * Linear gradient fill (FileMaker `background-image: linear-gradient(...)`), typed, never CSS text. `null` =
+   * `background-image: none` at this layer: it clears a gradient inherited from a lower layer (e.g. an active
+   * button-bar segment over the bar's default gradient). A background color alone never clears a gradient.
+   */
+  backgroundGradient?: StyleGradient | null;
+  /** Icon tint (FileMaker `-fm-icon-color`). */
+  iconColor?: StyleColor;
+  /** Icon size (FileMaker `-fm-icon-size`), non-negative. */
+  iconSize?: StyleLength;
+}
+
+export interface StyleGradientStop {
+  color: StyleColor;
+  /** Stop position percentage 0..100. */
+  position?: number;
+}
+
+export interface StyleGradient {
+  kind: 'linear';
+  /** Angle in degrees (0..360, e.g. 180 = top to bottom). */
+  angle: number;
+  stops: StyleGradientStop[];
 }
 
 /** A length in points or in em (font-size relative). */
@@ -356,7 +385,11 @@ export interface StyleLength {
 }
 
 /** Object parts a style can target (FileMaker CSS part selectors, vendor/fmp12-reader styles.ts STYLE_PARTS). */
-export type StylePart = 'self' | 'inner_border' | 'text' | 'icon' | 'repeat_border' | 'tab' | 'tab_inner_border' | 'contents' | 'row' | 'row_alt' | 'panel' | 'panel_inner_border' | 'row_active';
+export type StylePart = 'self' | 'inner_border' | 'text' | 'icon' | 'repeat_border' | 'tab' | 'tab_inner_border' | 'contents' | 'row' | 'row_alt' | 'panel' | 'panel_inner_border' | 'row_active'
+  /** Button-bar segment dividers (part 29). */
+  | 'divider'
+  /** Synthetic: the checked/active state (state 7) of the object itself and of its icon (active segment, active tab). */
+  | 'self_active' | 'icon_active';
 
 /** A property we did not convert, and why. `property` is a CSS-like name or `native:<id>` for an unknown property id. */
 export interface UnsupportedStyle {

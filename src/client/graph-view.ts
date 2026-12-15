@@ -1,10 +1,14 @@
-// Read-only Relationship Graph: table occurrence boxes at their native graph coordinates (header colour, collapsible
-// field list), curved connectors with the join operator and create (+) / delete (×) markers, a table occurrence
-// group filter, search with focus, pan and zoom, and a predicate popover on each connector.
+// Read-only Relationship Graph in FileMaker's Manage Database style: table occurrence boxes at their native graph
+// coordinates in their stored 3-state display mode (header bar only / match fields / all fields; cycled per box or for
+// every box from the toolbar, in memory only), elbow connectors with a white square operator badge, crow's-foot / bar
+// end markers from each side's cardinality and create (+) / delete (×) markers, a table occurrence group filter, search
+// with focus, pan and zoom, and a predicate popover on each badge.
 // Data: buildRelationshipGraphData (src/read/graph-layout.ts).
 import { ROOT } from './api.ts';
 import { clear, h, place } from './dom.ts';
 
+export type GraphDisplayState = 'expanded' | 'keys' | 'collapsed';
+export type GraphCardinality = 'one' | 'many' | 'unknown';
 export interface GraphField { id: number; name: string; type: string; kind: string; isKey: boolean }
 export interface GraphOccurrence {
   id: number;
@@ -18,6 +22,7 @@ export interface GraphOccurrence {
   height: number;
   coordSource: 'native' | 'fallback';
   color: string | null;
+  displayState?: GraphDisplayState;
   fields: GraphField[];
   groupId: number;
   groupName: string;
@@ -34,6 +39,8 @@ export interface GraphRelationship {
   deleteLeft: boolean;
   deleteRight: boolean;
   sorted: boolean;
+  cardinalityLeft?: GraphCardinality;
+  cardinalityRight?: GraphCardinality;
 }
 export interface GraphGroup { id: number; name: string; anchorId: number; occurrenceIds: number[] }
 export interface RelationshipGraphData {
@@ -57,8 +64,23 @@ export interface RelationshipGraphHandle {
 const SVG = 'http://www.w3.org/2000/svg';
 const PAD = 60;
 const HEADER = 22;
+const ROW = 16;
+const BODY_PAD = 2;
+/** Card top border + header + field list top border, before the list's padding. */
+const BODY_TOP = 1 + HEADER + 1;
+const KEYS_FALLBACK_ROWS = 4;
+const EXPANDED_MIN = 90;
+const STUB = 14;
+const BADGE = 18;
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 4;
+const DEFAULT_HEADER = '#5b5f66';
+
+const STATES: readonly GraphDisplayState[] = ['collapsed', 'keys', 'expanded'];
+const STATE_GLYPH: Record<GraphDisplayState, string> = { collapsed: '▭', keys: '≡', expanded: '−' };
+const STATE_LABEL: Record<GraphDisplayState, string> = { collapsed: 'Header only', keys: 'Match fields', expanded: 'All fields' };
+const nextState = (s: GraphDisplayState): GraphDisplayState => STATES[(STATES.indexOf(s) + 1) % STATES.length];
+const nativeState = (o: GraphOccurrence): GraphDisplayState => (o.displayState && STATES.includes(o.displayState) ? o.displayState : 'keys');
 
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number> = {}): SVGElementTagNameMap[K] {
   const el = document.createElementNS(SVG, tag);
@@ -88,10 +110,15 @@ interface Card {
   occ: GraphOccurrence;
   el: HTMLElement;
   list: HTMLUListElement;
-  rows: Map<number, HTMLLIElement>;
-  collapsed: boolean;
+  toggle: HTMLButtonElement;
+  /** Row index of each listed field in the current mode. */
+  rowIndex: Map<number, number>;
+  state: GraphDisplayState;
   left: number;
+  baseTop: number;
   top: number;
+  width: number;
+  height: number;
 }
 
 interface Edge {
@@ -110,11 +137,15 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
   const groupSel = h('select', { class: 'gv-groups', 'aria-label': 'Table occurrence group' });
   const search = h('input', { type: 'search', class: 'gv-search', placeholder: 'Find table occurrence', 'aria-label': 'Find table occurrence', list: 'gv-names', spellcheck: 'false' });
   const names = h('datalist', { id: 'gv-names' });
+  const modeNative = h('button', { type: 'button', text: 'Native', title: 'Each box as stored in the file' });
+  const modeCompact = h('button', { type: 'button', text: 'Compact', title: 'Header bars only' });
+  const modeExpand = h('button', { type: 'button', text: 'Expand all', title: 'All fields in every box' });
+  const modes = h('div', { class: 'gv-modes', role: 'group', 'aria-label': 'Box display' }, modeNative, modeCompact, modeExpand);
   const zoomOut = h('button', { type: 'button', 'aria-label': 'Zoom out', title: 'Zoom out', text: '−' });
   const zoomLabel = h('button', { type: 'button', class: 'gv-zoom', title: 'Actual size', text: '100%' });
   const zoomIn = h('button', { type: 'button', 'aria-label': 'Zoom in', title: 'Zoom in', text: '+' });
   const fit = h('button', { type: 'button', text: 'Fit' });
-  const toolbar = h('div', { class: 'gv-toolbar' }, groupSel, search, names, h('span', { class: 'grow' }), zoomOut, zoomLabel, zoomIn, fit);
+  const toolbar = h('div', { class: 'gv-toolbar' }, groupSel, search, names, modes, h('span', { class: 'grow' }), zoomOut, zoomLabel, zoomIn, fit);
   const edgesSvg = svg('svg', { class: 'gv-edges' });
   const cardsLayer = h('div', { class: 'gv-cards' });
   const world = h('div', { class: 'gv-world' }, edgesSvg, cardsLayer);
@@ -134,6 +165,38 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
   let group: number | null = null;
   let selectedCard: number | null = null;
   let fitted = false;
+  let topZ = 1;
+  let baseWorldW = 0, baseWorldH = 0;
+
+  const raiseCard = (card: Card) => {
+    card.el.style.zIndex = String(++topZ);
+  };
+
+  /** Push vertically overlapping visible cards downward cleanly so expanded/keys fields are never occluded. */
+  function resolveOverlaps(): void {
+    const shown = [...cards.values()]
+      .filter((c) => visible(c.occ.id))
+      .sort((a, b) => a.baseTop - b.baseTop || a.left - b.left || a.occ.id - b.occ.id);
+    const placed: Card[] = [];
+    let maxBottom = baseWorldH;
+    for (const c of shown) {
+      let y = c.baseTop;
+      for (const prev of placed) {
+        const xOverlap = prev.left < c.left + c.width + 6 && c.left < prev.left + prev.width + 6;
+        if (xOverlap && y < prev.top + prev.height + 8) {
+          y = prev.top + prev.height + 8;
+        }
+      }
+      c.top = y;
+      c.el.style.top = `${y}px`;
+      placed.push(c);
+      maxBottom = Math.max(maxBottom, y + c.height + PAD);
+    }
+    if (baseWorldW > 0) {
+      world.style.height = `${maxBottom}px`;
+      edgesSvg.setAttribute('height', String(maxBottom));
+    }
+  }
 
   const apply = () => {
     world.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
@@ -158,8 +221,8 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     for (const c of shown) {
       x0 = Math.min(x0, c.left);
       y0 = Math.min(y0, c.top);
-      x1 = Math.max(x1, c.left + c.el.offsetWidth);
-      y1 = Math.max(y1, c.top + c.el.offsetHeight);
+      x1 = Math.max(x1, c.left + c.width);
+      y1 = Math.max(y1, c.top + c.height);
     }
     const m = 24;
     const s = Math.min((viewport.clientWidth - 2 * m) / Math.max(1, x1 - x0), (viewport.clientHeight - 2 * m) / Math.max(1, y1 - y0), 1.5);
@@ -171,7 +234,7 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
 
   function centerOn(card: Card): void {
     if (scale < 0.75) scale = 1;
-    const cx = card.left + card.el.offsetWidth / 2, cy = card.top + Math.min(card.el.offsetHeight, 200) / 2;
+    const cx = card.left + card.width / 2, cy = card.top + Math.min(card.height, 200) / 2;
     tx = viewport.clientWidth / 2 - cx * scale;
     ty = viewport.clientHeight / 2 - cy * scale;
     apply();
@@ -192,24 +255,109 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     card.el.classList.add('flash');
   }
 
+  /** Highlights the card's relationships and their other ends; everything else dims. */
   function selectCard(id: number | null): void {
     selectedCard = id;
-    for (const c of cards.values()) c.el.classList.toggle('selected', c.occ.id === id);
-    for (const e of edges) e.g.classList.toggle('related', id !== null && (e.rel.leftOccurrenceId === id || e.rel.rightOccurrenceId === id));
+    const related = new Set<number>(id === null ? [] : [id]);
+    for (const e of edges) {
+      const on = id !== null && (e.rel.leftOccurrenceId === id || e.rel.rightOccurrenceId === id);
+      e.g.classList.toggle('related', on);
+      if (on) (related.add(e.rel.leftOccurrenceId), related.add(e.rel.rightOccurrenceId));
+    }
+    for (const c of cards.values()) {
+      c.el.classList.toggle('selected', c.occ.id === id);
+      c.el.classList.toggle('related', id !== null && c.occ.id !== id && related.has(c.occ.id));
+    }
+    if (id !== null) {
+      const sel = cards.get(id);
+      if (sel) raiseCard(sel);
+    }
+    root.classList.toggle('has-selection', id !== null);
   }
 
-  /** Connector end on a card: the first match field's row when the list shows it, else the header. */
-  function anchorY(card: Card, fieldIds: number[]): number {
-    const headerMid = card.top + HEADER / 2;
-    if (card.collapsed) return headerMid;
+  // ---- Boxes ----------------------------------------------------------------------------------------------------
+
+  /** Fields listed in a mode: match fields only (or the first few when there are none), or all with match fields pinned first. */
+  function listedFields(o: GraphOccurrence, state: GraphDisplayState): GraphField[] {
+    if (state === 'collapsed') return [];
+    const keys = o.fields.filter((f) => f.isKey);
+    if (state === 'keys') return keys.length ? keys : o.fields.slice(0, KEYS_FALLBACK_ROWS);
+    return [...keys, ...o.fields.filter((f) => !f.isKey)];
+  }
+
+  function setState(card: Card, state: GraphDisplayState): void {
+    const o = card.occ;
+    card.state = state;
+    const fields = listedFields(o, state);
+    clear(card.list);
+    card.rowIndex.clear();
+    let pinned = 0;
+    fields.forEach((f, i) => {
+      const cls = [f.isKey ? 'key' : '', state === 'expanded' && !f.isKey && i > 0 && pinned === i ? 'first-rest' : ''].filter(Boolean).join(' ');
+      if (f.isKey) pinned++;
+      card.list.append(h('li', { class: cls || undefined, title: `${f.name} (${f.kind === 'normal' ? f.type : `${f.kind}, ${f.type}`})`, text: f.name }));
+      card.rowIndex.set(f.id, i);
+    });
+    card.list.scrollTop = 0;
+    const content = BODY_TOP + (fields.length ? 2 * BODY_PAD + fields.length * ROW : 0) + 1;
+    card.height = state === 'collapsed' ? HEADER + 2 : state === 'keys' ? content : Math.min(content, Math.max(o.height, EXPANDED_MIN));
+    for (const s of STATES) card.el.classList.toggle(s, s === state);
+    card.el.style.height = `${card.height}px`;
+    card.toggle.textContent = STATE_GLYPH[state];
+    card.toggle.title = `${STATE_LABEL[state]} — click for ${STATE_LABEL[nextState(state)].toLowerCase()}`;
+    card.toggle.setAttribute('aria-label', `${o.name}: ${STATE_LABEL[state]}`);
+  }
+
+  function buildCard(o: GraphOccurrence, ox: number, oy: number): Card {
+    const toggle = h('button', { type: 'button', class: 'gv-toggle' });
+    const icon = h('span', { class: 'gv-icon', 'aria-hidden': 'true', text: o.local ? '▸' : '⇢' });
+    const name = h('span', { class: 'gv-name', text: o.name });
+    const header = h('div', { class: 'gv-head', title: o.baseTableName && o.baseTableName !== o.name ? `${o.name} (${o.baseTableName})` : o.name }, icon, name, toggle);
+    const color = o.color ?? DEFAULT_HEADER;
+    header.style.backgroundColor = color;
+    header.classList.add(lightHeader(color) ? 'on-light' : 'on-dark');
+    const list = h('ul', { class: 'gv-fields' });
+    const cls = ['gv-card'];
+    if (!o.local) cls.push('external');
+    if (o.isAnchor) cls.push('anchor');
+    const el = h('div', { class: cls.join(' '), 'data-occ': o.id }, header, list);
+    const left = o.x - ox + PAD, top = o.y - oy + PAD;
+    const width = Math.max(o.width, 80);
+    place(el, left, top, width, HEADER + 2);
+    const card: Card = { occ: o, el, list, toggle, rowIndex: new Map(), state: 'collapsed', left, baseTop: top, top, width, height: HEADER + 2 };
+    setState(card, nativeState(o));
+    toggle.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setState(card, nextState(card.state));
+      raiseCard(card);
+      resolveOverlaps();
+      layoutEdges();
+    });
+    list.addEventListener('scroll', () => layoutEdges(o.id), { passive: true });
+    header.addEventListener('click', () => selectCard(selectedCard === o.id ? null : o.id));
+    return card;
+  }
+
+  /** Port Y on a card: the header bar's centre, or the first listed match field's row (clamped inside the box). */
+  function portY(card: Card, fieldIds: number[]): number {
+    const headerMid = card.top + 1 + HEADER / 2;
+    if (card.state === 'collapsed') return headerMid;
     for (const f of fieldIds) {
-      const row = card.rows.get(f);
-      if (!row) continue;
-      const y = card.list.offsetTop + row.offsetTop - card.list.scrollTop + row.offsetHeight / 2;
-      const max = card.el.offsetHeight - 4;
-      return card.top + Math.max(HEADER, Math.min(y, max));
+      const i = card.rowIndex.get(f);
+      if (i === undefined) continue;
+      const y = BODY_TOP + BODY_PAD + i * ROW + ROW / 2 - (card.state === 'expanded' ? card.list.scrollTop : 0);
+      return card.top + Math.max(HEADER + ROW / 2, Math.min(y, card.height - ROW / 2));
     }
     return headerMid;
+  }
+
+  // ---- Connectors -----------------------------------------------------------------------------------------------
+
+  /** Crow's foot ('many') or a single bar ('one') next to the box edge; dir points away from the box. */
+  function endMark(x: number, y: number, dir: number, card: GraphCardinality | undefined): string {
+    if (card === 'many') return `M${x + dir * 10},${y} L${x},${y - 5} M${x + dir * 10},${y} L${x},${y + 5}`;
+    if (card === 'one') return `M${x + dir * 6},${y - 5} L${x + dir * 6},${y + 5}`;
+    return '';
   }
 
   function layoutEdge(e: Edge): void {
@@ -217,24 +365,50 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     const show = !!a && !!b && visible(a.occ.id) && visible(b.occ.id);
     e.g.style.display = show ? '' : 'none';
     if (!show) return;
-    const aw = a.el.offsetWidth, bw = b.el.offsetWidth;
-    const aRight = a.left + aw / 2 <= b.left + bw / 2;
-    const ay = anchorY(a, e.rel.predicates.map((p) => p.leftFieldId));
-    const by = anchorY(b, e.rel.predicates.map((p) => p.rightFieldId));
-    const x1 = aRight ? a.left + aw : a.left, x2 = aRight ? b.left : b.left + bw;
-    const dir1 = aRight ? 1 : -1, dir2 = -dir1;
-    const k = Math.max(40, Math.abs(x2 - x1) / 2);
-    const c1x = x1 + dir1 * k, c2x = x2 + dir2 * k;
-    const d = `M${x1},${ay} C${c1x},${ay} ${c2x},${by} ${x2},${by}`;
+    const ay = portY(a, e.rel.predicates.map((p) => p.leftFieldId));
+    const by = portY(b, e.rel.predicates.map((p) => p.rightFieldId));
+    const aR = a.left + a.width, bR = b.left + b.width;
+    let d: string, mx: number, my: number, x1: number, x2: number, dir1: number, dir2: number;
+    if (aR + 2 * STUB <= b.left || bR + 2 * STUB <= a.left) {
+      // Side by side: stub out, straight run between the stubs, stub in.
+      const aLeftOfB = aR + 2 * STUB <= b.left;
+      x1 = aLeftOfB ? aR : a.left;
+      x2 = aLeftOfB ? b.left : bR;
+      dir1 = aLeftOfB ? 1 : -1;
+      dir2 = -dir1;
+      const s1 = x1 + dir1 * STUB, s2 = x2 + dir2 * STUB;
+      d = `M${x1},${ay} L${s1},${ay} L${s2},${by} L${x2},${by}`;
+      mx = (s1 + s2) / 2;
+      my = (ay + by) / 2;
+    } else if (a === b) {
+      // Self-join: a loop off the right edge.
+      x1 = x2 = aR;
+      dir1 = dir2 = 1;
+      const s = aR + 2 * STUB;
+      const y2 = ay === by ? ay + ROW : by;
+      d = `M${x1},${ay} L${s},${ay} L${s},${y2} L${x2},${y2}`;
+      mx = s;
+      my = (ay + y2) / 2;
+    } else {
+      // Overlapping columns: both ends leave the right edges and meet in a bracket past the wider one.
+      x1 = aR;
+      x2 = bR;
+      dir1 = dir2 = 1;
+      const s = Math.max(aR, bR) + 2 * STUB;
+      d = `M${x1},${ay} L${s},${ay} L${s},${by} L${x2},${by}`;
+      mx = s;
+      my = (ay + by) / 2;
+    }
     e.path.setAttribute('d', d);
     e.hit.setAttribute('d', d);
-    const mx = (x1 + 3 * c1x + 3 * c2x + x2) / 8, my = (ay + 3 * ay + 3 * by + by) / 8;
     e.pill.setAttribute('transform', `translate(${mx},${my})`);
     clear(e.marks);
+    const ends = endMark(x1, ay, dir1, e.rel.cardinalityLeft) + ' ' + endMark(x2, a === b && ay === by ? ay + ROW : by, dir2, e.rel.cardinalityRight);
+    if (ends.trim()) e.marks.append(svg('path', { class: 'gv-end', d: ends.trim() }));
     const mark = (x: number, y: number, dir: number, create: boolean, del: boolean) => {
       const text = `${create ? '+' : ''}${del ? '×' : ''}`;
       if (!text) return;
-      const t = svg('text', { x: x + dir * 12, y: y - 5, class: 'gv-mark', 'text-anchor': 'middle' });
+      const t = svg('text', { x: x + dir * (STUB + 6), y: y - 5, class: 'gv-mark', 'text-anchor': 'middle' });
       t.textContent = text;
       e.marks.append(t);
     };
@@ -278,54 +452,16 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     for (const e of edges) e.g.classList.remove('active');
   }
 
-  function buildCard(o: GraphOccurrence, ox: number, oy: number): Card {
-    const toggle = h('button', { type: 'button', class: 'gv-toggle', 'aria-expanded': 'true', 'aria-label': `Fields of ${o.name}`, text: '▾' });
-    const header = h('div', { class: 'gv-head' }, toggle, h('span', { class: 'gv-name', text: o.name, title: o.name }));
-    if (o.color) {
-      header.style.backgroundColor = o.color;
-      header.classList.add(lightHeader(o.color) ? 'on-light' : 'on-dark');
-    }
-    const list = h('ul', { class: 'gv-fields' });
-    const rows = new Map<number, HTMLLIElement>();
-    for (const f of o.fields) {
-      const li = h('li', { class: f.isKey ? 'key' : undefined, title: `${f.name} (${f.kind === 'normal' ? f.type : `${f.kind}, ${f.type}`})` },
-        h('span', { class: 'gv-fname', text: f.name }));
-      rows.set(f.id, li);
-      list.append(li);
-    }
-    const cls = ['gv-card'];
-    if (!o.local) cls.push('external');
-    if (o.isAnchor) cls.push('anchor');
-    const el = h('div', { class: cls.join(' '), 'data-occ': o.id }, header);
-    if (o.baseTableName && o.baseTableName !== o.name) el.append(h('div', { class: 'gv-base', text: o.baseTableName }));
-    el.append(list);
-    const left = o.x - ox + PAD, top = o.y - oy + PAD;
-    place(el, left, top, o.width, Math.max(o.height, HEADER + 2));
-    const card: Card = { occ: o, el, list, rows, collapsed: false, left, top };
-    toggle.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      card.collapsed = !card.collapsed;
-      el.classList.toggle('collapsed', card.collapsed);
-      el.style.height = card.collapsed ? `${HEADER}px` : `${Math.max(o.height, HEADER + 2)}px`;
-      toggle.textContent = card.collapsed ? '▸' : '▾';
-      toggle.setAttribute('aria-expanded', String(!card.collapsed));
-      layoutEdges(o.id);
-    });
-    list.addEventListener('scroll', () => layoutEdges(o.id), { passive: true });
-    el.addEventListener('click', () => selectCard(selectedCard === o.id ? null : o.id));
-    return card;
-  }
-
   function buildEdge(rel: GraphRelationship): Edge {
     const g = svg('g', { class: 'gv-edge' });
     const hit = svg('path', { class: 'gv-hit' });
     const path = svg('path', { class: 'gv-line' });
     const ops = [...new Set(rel.predicates.map((p) => p.operator))];
-    const label = ops.length ? ops.join(' ') : '=';
-    const w = Math.max(18, 9 * label.length + 8);
-    const pill = svg('g', { class: 'gv-pill', tabindex: 0, role: 'button' });
-    pill.append(svg('rect', { x: -w / 2, y: -9, width: w, height: 18, rx: 9 }));
-    const t = svg('text', { 'text-anchor': 'middle', y: 4 });
+    const label = ops.length ? ops.join('') : '=';
+    const w = Math.max(BADGE, 9 * label.length + 8);
+    const pill = svg('g', { class: 'gv-pill', tabindex: 0, role: 'button', 'aria-label': `Relationship ${label}` });
+    pill.append(svg('rect', { x: -w / 2, y: -BADGE / 2, width: w, height: BADGE, rx: 3 }));
+    const t = svg('text', { 'text-anchor': 'middle', 'dominant-baseline': 'central', y: 0.5 });
     t.textContent = label;
     pill.append(t);
     const marks = svg('g', { class: 'gv-marks' });
@@ -346,9 +482,16 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     return e;
   }
 
+  function setAll(pick: (o: GraphOccurrence) => GraphDisplayState): void {
+    for (const c of cards.values()) setState(c, pick(c.occ));
+    resolveOverlaps();
+    layoutEdges();
+  }
+
   function applyGroup(refit: boolean): void {
     for (const c of cards.values()) c.el.hidden = !visible(c.occ.id);
     hidePopover();
+    resolveOverlaps();
     layoutEdges();
     if (refit) fitView();
   }
@@ -357,6 +500,8 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     data = d;
     const { minX, minY, maxX, maxY } = d.bounds;
     const w = maxX - minX + 2 * PAD, hgt = maxY - minY + 2 * PAD;
+    baseWorldW = w;
+    baseWorldH = hgt;
     world.style.width = `${w}px`;
     world.style.height = `${hgt}px`;
     edgesSvg.setAttribute('width', String(w));
@@ -380,6 +525,7 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
       edges.push(e);
       edgesSvg.append(e.g);
     }
+    resolveOverlaps();
     layoutEdges();
     if (viewport.clientWidth) {
       fitView();
@@ -451,6 +597,9 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
   zoomOut.addEventListener('click', () => zoomCenter(1 / 1.2));
   zoomLabel.addEventListener('click', () => zoomAt(1, viewport.clientWidth / 2, viewport.clientHeight / 2));
   fit.addEventListener('click', () => fitView());
+  modeNative.addEventListener('click', () => setAll(nativeState));
+  modeCompact.addEventListener('click', () => setAll(() => 'collapsed'));
+  modeExpand.addEventListener('click', () => setAll(() => 'expanded'));
   groupSel.addEventListener('change', () => {
     group = groupSel.value === '' ? null : Number(groupSel.value);
     applyGroup(true);
@@ -483,6 +632,10 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
     if (!pop.hidden && !pop.contains(ev.target as Node) && !(ev.target as Element).closest?.('.gv-pill, .gv-hit')) hidePopover();
   };
   document.addEventListener('pointerdown', onDocDown, true);
+  const onDocKey = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape' && !pop.hidden && !viewport.contains(ev.target as Node)) hidePopover();
+  };
+  document.addEventListener('keydown', onDocKey);
 
   const ro = new ResizeObserver(() => {
     if (data && !fitted && viewport.clientWidth) {
@@ -505,6 +658,7 @@ export function renderRelationshipGraph(host: HTMLElement, opts: RelationshipGra
       abort.abort();
       ro.disconnect();
       document.removeEventListener('pointerdown', onDocDown, true);
+      document.removeEventListener('keydown', onDocKey);
       root.remove();
     },
   };

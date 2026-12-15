@@ -8,7 +8,8 @@
 // Views are ephemeral and never write the file. Design inspection is served by src/read/inspect.ts.
 import type { Host } from '../native/host.ts';
 import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
-import type { Cancellation, NativeRecord, NativeValue } from '../native/types.ts';
+import { cancellation as newCancellation, type Cancellation, type CatalogField, type NativeRecord, type NativeValue } from '../native/types.ts';
+import { parseContainerBlobId } from '../native/media.ts';
 import type { ObjectPresentation, PortalDescriptor, RenderModel, RenderObject, ThemePresentation } from '../native/presentation-types.ts';
 import { objectPresentation, type RuleOutcome } from '../calc/presentation.ts';
 import { fieldCapability } from '../native/layouts.ts';
@@ -36,8 +37,25 @@ export interface ReadRequestContext {
   scope: string;
 }
 
+/**
+ * A stored container blob reference. Emitted only after table, relationship-path, record-predicate and field-level
+ * authorization; the image bytes are served by the container endpoint, which re-checks authorizeContainerRead.
+ */
+export interface ContainerRef {
+  kind: 'container';
+  tableId: number;
+  /** Record holding the value; for a global container field, the context record the cell was rendered for. */
+  recordId: number;
+  fieldId: number;
+  blobId: number;
+  /** 1-based repetition. */
+  repetition: number;
+  global?: true;
+}
+
 export type Cell =
   | { status: 'value'; type: string; value: string | null; display: string; repetitions?: Cell[]; notice?: string }
+  | { status: 'value'; type: 'container'; value: ContainerRef; display: string; repetitions?: Cell[] }
   | { status: 'hidden' }
   | { status: 'concealed' }
   | { status: 'unsupported'; reason: string }
@@ -221,6 +239,11 @@ function fieldCell(env: Env, obj: RenderObject, contextOcc: number, rec: NativeR
   }
   const f = env.resolver.field(table, b.fieldId);
   if (!f) return { status: 'unsupported', reason: 'field-missing' };
+  // Layout bindings mark container fields 'container-field' (src/native/layouts.ts fieldCapability);
+  // table, path and field-level authorization already passed above; a relationship-path refusal keeps its own reason.
+  if (f.type === 'container' && (b.capability.status === 'supported' || b.capability.reason === 'container-field')) {
+    return guard(() => containerCell(env, b, f, table, contextOcc, rec));
+  }
   if (b.capability.status !== 'supported') return { status: 'unsupported', reason: b.capability.reason };
   return guard(() => {
     if (f.kind === 'summary') {
@@ -255,6 +278,76 @@ function fieldCell(env: Env, obj: RenderObject, contextOcc: number, rec: NativeR
     const first = reps[0];
     return first.status === 'value' ? { ...first, repetitions: reps } : first;
   });
+}
+
+/** Container cells: typed blob references only, never bytes or file names. */
+function containerCell(env: Env, b: NonNullable<RenderObject['binding']>, f: CatalogField, table: number, contextOcc: number, rec: NativeRecord): Cell {
+  if (f.kind === 'calculation' && !f.stored && !f.global) return { status: 'unsupported', reason: 'container-calculation' };
+  const canView = makeRecordViewFilter(env.ctx.snapshot, env.ctx.principal, env.ctx.cancellation);
+  const target = f.global ? undefined : b.occurrenceId === contextOcc ? rec : env.resolver.related(contextOcc, rec, b.occurrenceId, env.ctx.cancellation, env.budget, b.path).filter((r) => !canView || canView(table, r))[0];
+  if (!f.global && !target) return { status: 'value', type: 'null', value: null, display: '' };
+  const vals = env.resolver.values(table, f.id, target);
+  const at = (i: number): Cell => {
+    const v: NativeValue = vals[i] ?? { t: 'null' };
+    if (v.t === 'null') return { status: 'value', type: 'null', value: null, display: '' };
+    const blobId = parseContainerBlobId(v);
+    if (blobId === undefined) return { status: 'unsupported', reason: 'container-reference-undecoded' };
+    const ref: ContainerRef = { kind: 'container', tableId: table, recordId: target?.id ?? rec.id, fieldId: f.id, blobId, repetition: i + 1, ...(f.global ? { global: true as const } : {}) };
+    return { status: 'value', type: 'container', value: ref, display: '' };
+  };
+  if (b.repetitions <= 1) return at(b.repetition - 1);
+  const reps = Array.from({ length: b.repetitions }, (_, i) => at(b.repetition - 1 + i));
+  const first = reps[0];
+  return first.status === 'value' ? { ...first, repetitions: reps } : first;
+}
+
+export type ContainerReadDecision =
+  | { ok: true; tableId: number; recordId: number; fieldId: number; blobId: number; repetition: number }
+  | { ok: false; status: 403 | 404; reason: string };
+
+/**
+ * Authorizes GET /databases/:dbId/tables/:tableId/records/:recordId/fields/:fieldId/container, applying the
+ * record service's policy: table read authorization, field-level access (no-access), and the custom privilege set's
+ * record view predicate. Call after presentation admission (presentationAccess); on remote snapshots the table's
+ * records must be materialized first (prepareTable). Denials never carry a blob id or file name.
+ */
+export function authorizeContainerRead(
+  snapshot: Snapshot,
+  access: PresentationAccess,
+  tableId: number,
+  recordId: number,
+  fieldId: number,
+  options: { repetition?: number; cancellation?: Cancellation } = {},
+): ContainerReadDecision {
+  const principal = access.principal;
+  const cancel = options.cancellation ?? newCancellation(10_000);
+  const repetition = options.repetition ?? 1;
+  if (![tableId, recordId, fieldId, repetition].every((n) => Number.isSafeInteger(n) && n > 0)) return { ok: false, status: 404, reason: 'not-found' };
+  if (authorize(principal, 'read', { database: snapshot.database, tableId }, snapshot).effect !== 'allow') return { ok: false, status: 403, reason: 'table-denied' };
+  const table = snapshot.catalog().tables.find((t) => t.id === tableId);
+  const f = table?.fields.find((x) => x.id === fieldId);
+  if (!table || !f || f.type !== 'container') return { ok: false, status: 404, reason: 'no-container-field' };
+  if (!isFieldReadable(tablePolicyOf(principal.profile, tableId), fieldId)) return { ok: false, status: 403, reason: 'field-no-access' };
+  if (f.kind === 'calculation' && !f.stored && !f.global) return { ok: false, status: 404, reason: 'container-calculation' };
+  if (repetition > f.repetitions) return { ok: false, status: 404, reason: 'no-such-repetition' };
+  const resolver = resolverFor(snapshot);
+  let rec: NativeRecord | undefined;
+  if (!f.global) {
+    rec = resolver.record(tableId, recordId, cancel);
+    if (!rec) return { ok: false, status: 404, reason: 'no-such-record' };
+    const canView = makeRecordViewFilter(snapshot, principal, cancel);
+    if (canView && !canView(tableId, rec)) return { ok: false, status: 403, reason: 'record-denied' };
+  }
+  let values: NativeValue[];
+  try {
+    values = resolver.values(tableId, fieldId, f.global ? undefined : rec);
+  } catch (e) {
+    if (e instanceof ReadError) return { ok: false, status: 404, reason: 'container-unavailable' };
+    throw e;
+  }
+  const blobId = parseContainerBlobId(values[repetition - 1]);
+  if (blobId === undefined) return { ok: false, status: 404, reason: 'container-empty' };
+  return { ok: true, tableId, recordId, fieldId, blobId, repetition };
 }
 
 function isHidden(env: Env, obj: RenderObject, contextOcc: number, rec: NativeRecord, formula: string | undefined): boolean | Cell {

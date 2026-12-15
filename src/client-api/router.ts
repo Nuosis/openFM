@@ -5,11 +5,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { authenticate, type Credentials, type Principal } from '../auth/accounts.ts';
 import { authorize } from '../auth/authorize.ts';
-import { designAdmission } from '../auth/presentation-policy.ts';
+import { designAdmission, presentationAccess } from '../auth/presentation-policy.ts';
 import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
 import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
+import { buildDatabaseFieldsData, buildDatabaseTablesData } from '../read/database-schema.ts';
 import { buildRelationshipGraphData, buildScriptDetail, buildScriptsWorkspaceData } from '../read/graph-layout.ts';
+import { authorizeContainerRead } from '../read/service.ts';
 import type { Host } from '../native/host.ts';
+import { mediaResponseHeaders } from '../native/media.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
 import { FmsWireError } from '../fms-wire/errors.ts';
@@ -239,7 +242,14 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/layouts$/, 'databases/{dbId}/layouts'],
   [/^databases\/[^/]+\/layouts\/[^/]+$/, 'databases/{dbId}/layouts/{id}'],
   [/^databases\/[^/]+\/themes\/[^/]+$/, 'databases/{dbId}/themes/{id}'],
+  [/^databases\/[^/]+\/graph$/, 'databases/{dbId}/graph'],
+  [/^databases\/[^/]+\/scripts-workspace$/, 'databases/{dbId}/scripts-workspace'],
+  [/^databases\/[^/]+\/scripts-workspace\/[^/]+$/, 'databases/{dbId}/scripts-workspace/{id}'],
+  [/^databases\/[^/]+\/database\/tables$/, 'databases/{dbId}/database/tables'],
+  [/^databases\/[^/]+\/database\/tables\/[^/]+\/fields$/, 'databases/{dbId}/database/tables/{id}/fields'],
+  [/^databases\/[^/]+\/assets\/images\/[^/]+$/, 'databases/{dbId}/assets/images/{id}'],
   [/^databases\/[^/]+\/assets\/[^/]+$/, 'databases/{dbId}/assets/{id}'],
+  [/^databases\/[^/]+\/tables\/[^/]+\/records\/[^/]+\/fields\/[^/]+\/container$/, 'databases/{dbId}/tables/{id}/records/{id}/fields/{id}/container'],
   [/^databases\/[^/]+\/inspect\/(field|calculation|relationship|script|layout|value-list)\/[^/]+$/, 'databases/{dbId}/inspect/{kind}/{id}'],
   [/^databases\/[^/]+\/inspect\/[^/]+\/[^/]+$/, 'databases/{dbId}/inspect/{other}/{id}'],
   [/^databases\/[^/]+\/inspect\/scripts$/, 'databases/{dbId}/inspect/scripts'],
@@ -363,6 +373,11 @@ export class ClientRouter {
     } else if (segs[0] === 'databases' && segs[2] === 'records' && method === 'DELETE') {
       const allowed = new Set(['tableId', 'expectedModId', 'transactionId']);
       if (params.some((k) => !allowed.has(k) || url.searchParams.getAll(k).length > 1)) throw invalid('DELETE records accepts only tableId, expectedModId and transactionId');
+    } else if (segs[0] === 'databases' && segs[2] === 'assets' && segs[3] === 'images' && segs.length === 5) {
+      if (params.some((k) => k !== 'g' || url.searchParams.getAll(k).length > 1)) throw invalid('image assets accept only an optional g parameter');
+    } else if (segs[0] === 'databases' && segs[2] === 'tables' && segs[4] === 'records' && segs[6] === 'fields' && segs[8] === 'container' && segs.length === 9) {
+      const allowed = new Set(['rep', 'g']);
+      if (params.some((k) => !allowed.has(k) || url.searchParams.getAll(k).length > 1)) throw invalid('container assets accept only optional rep and g parameters');
     } else if (url.search && !(segs[0] === 'databases' && segs[2] === 'views')) throw invalid('This route takes no query parameters');
     const token = cookieValue(req, COOKIE);
 
@@ -994,7 +1009,71 @@ export class ClientRouter {
         // Admission is decided inside ops.inspect before any id is validated or looked up (uniform 403).
         return out(this.s.ops.inspect(rc, { kind: id, nativeId: sub, tableId: url.searchParams.get('tableId') ?? undefined }));
       }
-      if (resource === 'assets') throw new ClientError(501, 'unsupported:assets', 'Native image assets are not served yet');
+      if (resource === 'database' && method === 'GET') {
+        this.s.ops.access(rc);
+        const includeDesignDetails = designAdmission(lease.snapshot, binding.principal).ok;
+        const isCustom = binding.principal.profile.kind === 'custom';
+        const tableIds = isCustom
+          ? new Set(
+              lease.snapshot.catalog().tables
+                .filter((t) => authorize(binding.principal, 'read', { database: lease.snapshot.database, tableId: t.id }, lease.snapshot).effect === 'allow')
+                .map((t) => t.id),
+            )
+          : undefined;
+        if (id === 'tables' && segs.length === 4) {
+          return out(buildDatabaseTablesData(lease.snapshot, { tableIds, includeDesignDetails }));
+        }
+        if (id === 'tables' && sub && subId === 'fields' && segs.length === 6) {
+          const tableId = intId(sub, 'tableId');
+          let fieldIdsByTable: Map<number, ReadonlySet<number>> | undefined;
+          if (isCustom) {
+            const tbl = lease.snapshot.catalog().tables.find((t) => t.id === tableId);
+            if (tbl) {
+              const tp = tablePolicyOf(binding.principal.profile, tableId);
+              fieldIdsByTable = new Map([[tableId, new Set(tbl.fields.filter((f) => isFieldReadable(tp, f.id)).map((f) => f.id))]]);
+            }
+          }
+          const fieldsData = buildDatabaseFieldsData(lease.snapshot, tableId, { tableIds, fieldIdsByTable, includeDesignDetails });
+          if (!fieldsData) throw notFound('No such table');
+          return out(fieldsData);
+        }
+      }
+      if (resource === 'assets' && id === 'images' && segs.length === 5 && (method === 'GET' || method === 'HEAD')) {
+        this.s.ops.access(rc);
+        const imageId = intId(sub, 'imageId');
+        const asset = lease.snapshot.fetchImageAsset
+          ? await lease.snapshot.fetchImageAsset(imageId)
+          : lease.snapshot.readImageAsset?.(imageId);
+        if (!asset) throw notFound('Image asset not found');
+        confirmBeforePublish(this.s, lease.snapshot, drop, binding);
+        return send(200, Buffer.from(asset.data), mediaResponseHeaders(asset));
+      }
+      if (resource === 'tables' && segs.length === 9 && sub === 'records' && leaf === 'fields' && segs[8] === 'container' && (method === 'GET' || method === 'HEAD')) {
+        const adm = presentationAccess(lease.snapshot, binding.principal);
+        if (!adm.ok) {
+          if (adm.status === 410) throw stale();
+          throw denied('Container read is not permitted');
+        }
+        const tableId = intId(id, 'tableId');
+        const recordId = intId(subId, 'recordId');
+        const fieldId = intId(leafId, 'fieldId');
+        const repParam = url.searchParams.get('rep');
+        const repetition = repParam !== null ? intId(repParam, 'rep') : 1;
+        const containerField = lease.snapshot.catalog().tables.find((t) => t.id === tableId)?.fields.find((x) => x.id === fieldId);
+        if (lease.snapshot.prepareTable && !containerField?.global) await lease.snapshot.prepareTable(tableId);
+        const decision = authorizeContainerRead(lease.snapshot, adm.access, tableId, recordId, fieldId, { repetition, cancellation: rc.cancellation });
+        if (!decision.ok) {
+          if (decision.status === 403) throw denied('Container read is not permitted');
+          throw notFound('Container image not found');
+        }
+        const asset = lease.snapshot.fetchContainerBlob
+          ? await lease.snapshot.fetchContainerBlob(tableId, decision.blobId)
+          : lease.snapshot.readContainerBlob?.(tableId, decision.blobId);
+        if (!asset) throw notFound('Container image not found');
+        confirmBeforePublish(this.s, lease.snapshot, drop, binding);
+        return send(200, Buffer.from(asset.data), mediaResponseHeaders(asset));
+      }
+      if (resource === 'assets') throw notFound('Asset not found');
       if (resource === 'views') {
         if (segs.length === 3 && method === 'POST') {
           const viewReq = await readJson(req, this.s.config.client.maxBodyBytes);
