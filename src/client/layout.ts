@@ -1271,7 +1271,12 @@ function renderTable(env: RenderEnv, bodyObjects: any[]): HTMLElement {
   const order = new Map<number, number>((env.view.model.tabOrder ?? []).map((id: number, i: number) => [id, i]));
   let cols = collectTableFields(bodyObjects)
     .sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9) || a.bounds.left - b.bounds.left || a.bounds.top - b.bounds.top);
-  // Fallback for blank/utility layouts with no field objects in the body: synthesize columns from base table fields.
+  // If body has no non-portal fields (e.g., fields placed in header/footer), use all non-portal layout fields.
+  if (cols.length === 0) {
+    cols = collectTableFields(env.view.model.objects)
+      .sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9) || a.bounds.left - b.bounds.left || a.bounds.top - b.bounds.top);
+  }
+  // Fallback for blank/utility layouts with no field objects anywhere: synthesize columns from base table fields.
   if (cols.length === 0 && env.view.model.tableId !== undefined) {
     const tbl = env.file.tables.find((t) => t.id === env.view.model.tableId);
     cols = (tbl?.fields ?? [])
@@ -1294,13 +1299,14 @@ function renderTable(env: RenderEnv, bodyObjects: any[]): HTMLElement {
     const sameOcc = c.binding.occurrenceId === env.view.model.occurrenceId;
     const sortable = sameOcc && !!env.sortByField;
     const isSorted = sortable && activeSort?.fieldId === c.binding.fieldId;
-    const arrow = isSorted ? (activeSort.direction === 'desc' ? ' ▼' : ' ▲') : '';
+    const isDesc = isSorted && (activeSort.direction === 'descending' || (activeSort.direction as string) === 'desc');
+    const arrow = isSorted ? (isDesc ? ' ▼' : ' ▲') : '';
     const th = h('th', {
       scope: 'col',
       'data-object-id': c.id,
       'data-field-id': c.binding.fieldId,
       ...(sortable ? { class: 'fm-th-sortable', title: `Sort by ${label}` } : {}),
-      ...(isSorted ? { 'aria-sort': activeSort.direction === 'desc' ? 'descending' : 'ascending' } : {}),
+      ...(isSorted ? { 'aria-sort': isDesc ? 'descending' : 'ascending' } : {}),
       text: `${label}${arrow}`,
     });
     if (sortable) {

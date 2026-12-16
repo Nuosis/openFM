@@ -592,6 +592,26 @@ function recordOut(env: Env, objects: RenderObject[], contextOcc: number, rec: N
     for (const c of o.children ?? []) visit(c, hidden);
   };
   for (const o of objects) visit(o, false);
+  // Blank/utility layouts (0 objects): populate authorized base-table scalar cells so Table mode fallback displays values.
+  if (objects.length === 0 && contextOcc === env.model.occurrenceId && env.model.tableId !== undefined) {
+    const tbl = env.ctx.snapshot.catalog().tables.find((t) => t.id === env.model.tableId);
+    if (tbl && isTableAllowed(tbl.id)) {
+      for (const f of tbl.fields) {
+        if (f.kind === 'summary') continue;
+        if (!isFieldAllowed(tbl.id, f.id)) continue;
+        const cap = fieldCapability(f);
+        const fakeObj: RenderObject = {
+          id: -f.id,
+          kind: 'field',
+          bounds: { top: 0, left: 0, bottom: 0, right: 0 },
+          hide: { kind: 'none' },
+          capability: cap,
+          binding: { occurrenceId: contextOcc, fieldId: f.id, tableId: tbl.id, path: [], repetition: 1, repetitions: f.repetitions, capability: cap },
+        };
+        out.cells[`f:${f.id}`] = fieldCell(env, fakeObj, contextOcc, rec);
+      }
+    }
+  }
   if (contextOcc === env.model.occurrenceId) {
     for (const p of env.model.parts) {
       const bf = p.breakField;

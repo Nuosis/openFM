@@ -1168,9 +1168,11 @@ function env(): RenderEnv | undefined {
     clearContainer,
     loadChart: (obj: any, recordId?: number) => void fetchChartData(file, view, obj, recordId),
     sortByField: (fieldId: number) => {
+      if (view.model.occurrenceId === undefined) return;
       const cur = view.sort?.[0];
-      const nextDir: 'asc' | 'desc' = cur?.fieldId === fieldId && cur.direction === 'asc' ? 'desc' : 'asc';
-      void runView(view, view.find, [{ fieldId, direction: nextDir }], { sortOnly: true });
+      const nextDir: 'ascending' | 'descending' =
+        cur?.fieldId === fieldId && cur.direction === 'ascending' ? 'descending' : 'ascending';
+      void runView(view, view.find, [{ occurrenceId: view.model.occurrenceId, fieldId, direction: nextDir }], { sortOnly: true });
     },
     runNavAction: (nav: any) => {
       switch (nav?.kind) {
