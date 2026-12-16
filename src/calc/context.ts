@@ -19,6 +19,8 @@ export interface HostValues {
   scriptResult?: string;
   /** Wave U1A: Get ( LastError ) of the previous script step (0 when absent). */
   lastError?: number;
+  /** Get ( LastErrorDetail ) of the previous script step (empty when absent). */
+  lastErrorDetail?: string;
   /** Wave U1A: Get ( LayoutName ) of the script's current layout. Refused when absent. */
   layoutName?: string;
   /** Wave U1A: Get ( TotalRecordCount ) of the current layout's table. Refused when absent. */
@@ -68,6 +70,8 @@ export interface CalcContext {
    * prefix (`$local` from the running frame, `$$global` from the session). An unset variable evaluates to empty.
    */
   variables?: Map<string, CalcValue>;
+  /** Lexical scope for Let(...) and While(...) local bindings (lowercase variable name -> value). */
+  locals?: Map<string, CalcValue>;
 }
 
 export const LIMITS = {

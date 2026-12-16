@@ -196,16 +196,39 @@ export function literalWebUrl(formula: string | undefined): string | undefined {
   }
 }
 
-/** Non-script button steps the client performs itself: Go to Layout (6) to a fixed layout, Go to Related Record (74). */
+/** Non-script button steps the client performs itself. */
 export function buttonNavigation(action: ReaderObject['action']): ButtonNavigation | undefined {
   if (!action) return undefined;
+  const p = (action.params ?? {}) as Record<string, any>;
   if (action.stepId === 6 && action.layoutId !== undefined) return { kind: 'layout', layoutId: action.layoutId };
-  const to = action.params?.tableOccurrence?.id;
+  const to = p.tableOccurrence?.id;
   if (action.stepId === 74 && to !== undefined) {
-    const layoutId = action.params?.useLayout ? action.params.layout?.id : undefined;
-    return { kind: 'related', occurrenceId: to, ...(layoutId !== undefined ? { layoutId } : {}), ...(action.params?.newWindow ? { newWindow: true } : {}) };
+    const layoutId = p.useLayout ? p.layout?.id : undefined;
+    return { kind: 'related', occurrenceId: to, ...(layoutId !== undefined ? { layoutId } : {}), ...(p.newWindow ? { newWindow: true } : {}) };
   }
-  return undefined;
+  switch (action.stepId) {
+    case 7: return { kind: 'new-record' };
+    case 8: return { kind: 'duplicate-record' };
+    case 9: return { kind: 'delete-record', ...(p.noDialog ? { noDialog: true } : {}) };
+    case 16: {
+      const loc = p.location;
+      if (loc === 'first' || loc === 'last' || loc === 'previous' || loc === 'next') return { kind: 'go-to-record', location: loc };
+      return undefined;
+    }
+    case 22: return { kind: 'enter-find' };
+    case 23: return { kind: 'show-all' };
+    case 25: return { kind: 'omit-record' };
+    case 27: return { kind: 'show-omitted' };
+    case 30: {
+      const v = p.view;
+      if (v === 'form' || v === 'list' || v === 'table' || v === 'cycle') return { kind: 'view-as', view: v };
+      return { kind: 'view-as', view: 'cycle' };
+    }
+    case 51: return { kind: 'revert-record' };
+    case 75: return { kind: 'commit-record' };
+    case 169: return { kind: 'close-popover' };
+    default: return undefined;
+  }
 }
 
 /** Capability of an object by its kind and action (bindings and portals refine it in Presentation.build). */
@@ -220,8 +243,7 @@ export function objectKindCapability(o: Pick<ReaderObject, 'kind' | 'action' | '
       if (!o.action) return SUPPORTED;
       if (o.action.stepId === 1 && o.action.scriptId !== undefined) return SUPPORTED;
       const nav = buttonNavigation(o.action);
-      if (nav?.kind === 'layout') return SUPPORTED;
-      if (nav?.kind === 'related') return SUPPORTED;
+      if (nav) return SUPPORTED;
       return unsupported('script-action-not-run');
     }
     case 'chart': return unsupported('chart');

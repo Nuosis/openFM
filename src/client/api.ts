@@ -416,10 +416,10 @@ export interface RunButtonResult {
 
 export type RunTriggerResult = RunButtonResult | { executed: false; reason: 'no-trigger' };
 
-export const runButtonScript = (id: string, body: { layoutId: number; objectId: number; recordId?: number; expectedModId?: number; transactionId?: string; globalVariables?: Record<string, string> }) =>
+export const runButtonScript = (id: string, body: { layoutId: number; objectId: number; viewId?: string; recordId?: number; expectedModId?: number; transactionId?: string; globalVariables?: Record<string, string> }) =>
   call<RunButtonResult>('POST', `${db(id)}/scripts/run-button`, body);
 
-export const runTriggerScript = (id: string, body: { trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad'; layoutId?: number; recordId?: number; globalVariables?: Record<string, string> }) =>
+export const runTriggerScript = (id: string, body: { trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad'; layoutId?: number; viewId?: string; recordId?: number; globalVariables?: Record<string, string> }) =>
   call<RunTriggerResult>('POST', `${db(id)}/scripts/run-trigger`, body);
 
 export const setSessionGlobal = (id: string, tableId: number, fieldId: number, value: string | number | null, repetition = 1) =>

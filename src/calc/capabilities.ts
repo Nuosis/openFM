@@ -15,30 +15,44 @@ import { NameTable, parse, type Node } from '../../vendor/fmp12-calc/src/parser.
 import type { ReadSnapshot as Snapshot } from '../native/read-snapshot.ts';
 import { pathBetween } from '../native/layouts.ts';
 
-export const FUNCTIONS = new Set(['Sum', 'Count', 'If', 'Case', 'IsEmpty', 'Abs', 'Int', 'Length', 'Upper', 'Lower', 'Trim', 'List', 'StDev']);
+export const FUNCTIONS = new Set([
+  // Core aggregates & logic
+  'Sum', 'Count', 'Average', 'If', 'Case', 'IsEmpty', 'Choose', 'While',
+  // Math
+  'Abs', 'Int', 'Mod', 'Round', 'Ceiling', 'Floor', 'Min', 'Max', 'Div', 'Random', 'StDev',
+  // Text & Value Lists
+  'Length', 'Upper', 'Lower', 'Trim', 'TrimAll', 'Proper', 'Filter', 'Quote', 'SerialIncrement',
+  'Left', 'Right', 'Middle', 'Position', 'PatternCount', 'Substitute', 'Exact', 'Char', 'Code',
+  'WordCount', 'LeftWords', 'RightWords', 'MiddleWords',
+  'List', 'ValueCount', 'GetValue', 'LeftValues', 'RightValues', 'MiddleValues', 'FilterValues',
+  // Type conversion & encoding
+  'GetAsText', 'GetAsNumber', 'GetAsDate', 'GetAsTime', 'GetAsTimestamp',
+  'Base64Encode', 'Base64Decode',
+  // Date / Time / Timestamp
+  'Date', 'Year', 'Month', 'Day', 'DayOfWeek', 'DayName', 'MonthName',
+  'Time', 'Hour', 'Minute', 'Seconds', 'Timestamp',
+  // JSON
+  'JSONGetElement', 'JSONSetElement', 'JSONDeleteElement', 'JSONListKeys', 'JSONListValues',
+  'JSONFormatElements', 'JSONGetElementType',
+  // Bracketed argument lists: Substitute ( t ; [ a ; b ] ), JSONSetElement ( j ; [ k ; v ; type ] ).
+  '[]',
+]);
 /** Functions that read every related record and every repetition of a field argument. */
-export const AGGREGATES = new Set(['Sum', 'Count', 'List', 'StDev']);
-export const GET_PARAMS = new Set(['AccountPrivilegeSetName', 'WindowMode', 'RecordNumber', 'FoundCount']);
-export const BINARY = new Set(['+', '-', '*', '&', '=', '≠', '<>', '<', '>', '≤', '<=', '≥', '>=', 'and', 'or', 'xor']);
+export const AGGREGATES = new Set(['Sum', 'Count', 'Average', 'List', 'StDev']);
+export const GET_PARAMS = new Set([
+  'AccountName', 'AccountPrivilegeSetName', 'WindowMode', 'RecordNumber', 'FoundCount',
+  'LayoutName', 'TotalRecordCount', 'CurrentDate', 'CurrentTime', 'CurrentTimestamp',
+  'CurrentHostTimestamp', 'SystemPlatform', 'UUID', 'UUIDNumber', 'RecordID',
+]);
+export const BINARY = new Set(['+', '-', '*', '/', '&', '=', '≠', '<>', '<', '>', '≤', '<=', '≥', '>=', 'and', 'or', 'xor']);
 export const UNARY = new Set(['-', 'not', '+']);
 
 /**
- * Wave U1A script mode (PrepareOptions.scriptMode): pure, deterministic text/number/value-list/JSON functions,
- * Get parameters of a running script, division and $local / $$global variables. Admitted only for formulas of
- * script steps and button/trigger parameters; ordinary layout/field formulas keep the C1a/C1b allowlist above.
+ * Script-mode extras (PrepareOptions.scriptMode): script execution state Get() params and $local/$$global variables.
  */
-export const SCRIPT_FUNCTIONS = new Set([
-  'Left', 'Right', 'Middle', 'Position', 'PatternCount', 'Substitute',
-  'ValueCount', 'GetValue', 'LeftValues', 'RightValues', 'MiddleValues', 'FilterValues',
-  'Char', 'Code', 'Mod', 'Round', 'Ceiling', 'Floor', 'Min', 'Max', 'Exact',
-  'GetAsText', 'GetAsNumber', 'Choose',
-  'JSONGetElement', 'JSONSetElement', 'JSONListKeys', 'JSONListValues',
-  // Bracketed argument lists: Substitute ( t ; [ a ; b ] ; [ c ; d ] ), JSONSetElement ( j ; [ k ; v ; type ] ; ... ).
-  '[]',
-]);
+export const SCRIPT_FUNCTIONS = new Set<string>([]);
 export const SCRIPT_GET_PARAMS = new Set([
-  'ScriptParameter', 'ScriptResult', 'LastError', 'LayoutName', 'TotalRecordCount',
-  'AccountName', 'CurrentDate', 'CurrentTime', 'CurrentTimestamp', 'SystemPlatform',
+  'ScriptParameter', 'ScriptResult', 'LastError', 'LastErrorDetail',
 ]);
 /** JSON type constants (JSONSetElement's type argument), parsed as bare names. */
 export const JSON_TYPE_CONSTANTS: ReadonlyMap<string, number> = new Map([
@@ -125,27 +139,60 @@ function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyE
   const rels = snapshot.presentation().relationships;
   const refs = new Map<Node, FieldRef>();
   const fail = (reason: string): Preparation => ({ status: 'unsupported', reason });
-  const walk = (n: Node, inAggregate: boolean): Preparation | undefined => {
+  const walk = (n: Node, inAggregate: boolean, letScope: ReadonlySet<string>): Preparation | undefined => {
     switch (n.k) {
       case 'num': case 'str': return undefined;
-      case 'var':
-        if (scriptMode && !n.rep && (isScriptVariableName(n.name) || JSON_TYPE_CONSTANTS.has(n.name.toLowerCase()))) return undefined;
+      case 'var': {
+        const lower = n.name.toLowerCase();
+        if (!n.rep && (letScope.has(lower) || JSON_TYPE_CONSTANTS.has(lower))) return undefined;
+        if (scriptMode && !n.rep && isScriptVariableName(n.name)) return undefined;
         return fail('unbound-name');
-      case 'let': return fail('let-not-supported');
+      }
+      case 'let': {
+        const nextScope = new Set(letScope);
+        for (const [rawName, valNode, repNode] of n.binds) {
+          if (repNode) return fail('let-repetition-not-supported');
+          const r = walk(valNode, false, nextScope);
+          if (r) return r;
+          const bName = rawName.trim();
+          if (!bName) return fail('let-binding-invalid');
+          if (bName.startsWith('$') && !scriptMode) return fail('let-script-variable-not-supported');
+          nextScope.add(bName.toLowerCase());
+        }
+        return walk(n.body, inAggregate, nextScope);
+      }
       case 'get':
         return GET_PARAMS.has(n.param) || (allowPolicyExtras && n.param === 'AccountName') || (scriptMode && SCRIPT_GET_PARAMS.has(n.param))
           ? undefined
           : fail('get-function-not-supported');
-      case 'unary': return UNARY.has(n.op) ? walk(n.a, inAggregate) : fail('operator-not-supported');
+      case 'unary': return UNARY.has(n.op) ? walk(n.a, inAggregate, letScope) : fail('operator-not-supported');
       case 'bin':
         return BINARY.has(n.op) || ((allowPolicyExtras || scriptMode) && n.op === '/')
-          ? walk(n.a, inAggregate) ?? walk(n.b, inAggregate)
+          ? walk(n.a, inAggregate, letScope) ?? walk(n.b, inAggregate, letScope)
           : fail('operator-not-supported');
       case 'call': {
-        if (scriptMode && n.args.length === 0 && JSON_TYPE_CONSTANTS.has(n.name.toLowerCase())) return undefined;
+        if (n.args.length === 0 && JSON_TYPE_CONSTANTS.has(n.name.toLowerCase())) return undefined;
+        if (n.name === 'While' && n.args.length === 2 && n.args[0].k === 'let' && n.args[1].k === 'let') {
+          const scope = new Set(letScope);
+          for (const [rawName, valNode, repNode] of n.args[0].binds) {
+            if (repNode) return fail('while-repetition-not-supported');
+            const r = walk(valNode, false, scope);
+            if (r) return r;
+            scope.add(rawName.trim().toLowerCase());
+          }
+          const rc = walk(n.args[0].body, false, scope);
+          if (rc) return rc;
+          for (const [rawName, valNode, repNode] of n.args[1].binds) {
+            if (repNode) return fail('while-repetition-not-supported');
+            const r = walk(valNode, false, scope);
+            if (r) return r;
+            scope.add(rawName.trim().toLowerCase());
+          }
+          return walk(n.args[1].body, false, scope);
+        }
         if (!FUNCTIONS.has(n.name) && !(scriptMode && SCRIPT_FUNCTIONS.has(n.name))) return fail('function-not-supported');
         const agg = AGGREGATES.has(n.name);
-        for (const a of n.args) { const r = walk(a, agg); if (r) return r; }
+        for (const a of n.args) { const r = walk(a, agg, letScope); if (r) return r; }
         return undefined;
       }
       case 'field': {
@@ -166,7 +213,7 @@ function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyE
           } else {
             // Computed index: only on a saved global repeating field (public use: FOCUS::x_rep[index]).
             if (!f.global || f.repetitions < 2) return fail('computed-repetition');
-            const r = walk(n.rep, false);
+            const r = walk(n.rep, false, letScope);
             if (r) return r;
             repetitionIndex = n.rep;
           }
@@ -183,7 +230,7 @@ function bind(snapshot: Snapshot, text: string, contextOcc: number, allowPolicyE
       }
     }
   };
-  const r = walk(ast, false);
+  const r = walk(ast, false, new Set());
   if (r) return r;
   return { status: 'supported', ast, refs, dependencies: [...refs.values()] };
 }

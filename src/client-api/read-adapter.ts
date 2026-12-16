@@ -57,6 +57,7 @@ export interface ReadService {
   exportRecords?(ctx: ReadRequestContext, viewId: string, format: 'csv' | 'tsv'): { bytes: Buffer; headers: Record<string, string> };
   readChartData?(ctx: ReadRequestContext, viewId: string, objectId: number, recordId?: number): unknown;
   discardScope?(scope: string): void;
+  getViewFoundIds?(scope: string, viewId: string, generation: number): readonly number[] | undefined;
 }
 
 /**
@@ -274,6 +275,9 @@ export class ReadOperations {
     const svc = this.need('views');
     if (!svc.readChartData) throw unsupported('chart', 'Chart data is not available');
     return svc.readChartData(ctx, viewId, objectId, recordId);
+  }
+  getViewFoundIds(scope: string, viewId: string, generation: number): readonly number[] | undefined {
+    return this.service?.getViewFoundIds?.(scope, viewId, generation);
   }
 
   /**

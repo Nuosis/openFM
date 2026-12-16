@@ -160,7 +160,19 @@ export interface MergeToken {
 /** A non-script button action the client performs itself. */
 export type ButtonNavigation =
   | { kind: 'layout'; layoutId: number }
-  | { kind: 'related'; occurrenceId: number; layoutId?: number; newWindow?: boolean };
+  | { kind: 'related'; occurrenceId: number; layoutId?: number; newWindow?: boolean }
+  | { kind: 'new-record' }
+  | { kind: 'duplicate-record' }
+  | { kind: 'delete-record'; noDialog?: boolean }
+  | { kind: 'go-to-record'; location: 'first' | 'last' | 'previous' | 'next' }
+  | { kind: 'enter-find' }
+  | { kind: 'show-all' }
+  | { kind: 'omit-record' }
+  | { kind: 'show-omitted' }
+  | { kind: 'view-as'; view: 'form' | 'list' | 'table' | 'cycle' }
+  | { kind: 'revert-record' }
+  | { kind: 'commit-record' }
+  | { kind: 'close-popover' };
 
 export interface RenderObject {
   id: number;

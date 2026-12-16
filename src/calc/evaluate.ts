@@ -14,6 +14,7 @@
 //   results (see `stdevContract`). Outside that contract it is refused, never approximated.
 // - Get ( RecordNumber ) / Get ( FoundCount ): from the explicit view state only (context.ts ViewState).
 // - Field[expr] on a saved global repeating field: the index must evaluate to an integer in 1..repetitions.
+import { randomUUID } from 'node:crypto';
 import type { Node } from '../../vendor/fmp12-calc/src/parser.ts';
 import { canonicalDecimal, compareDecimal } from '../native/values.ts';
 import type { NativeRecord } from '../native/types.ts';
@@ -82,10 +83,45 @@ function asNumber(v: CalcValue): string | undefined {
 function asText(v: CalcValue): string {
   switch (v.t) {
     case 'null': return '';
-    case 'text': case 'number': return v.v;
+    case 'text': case 'number': case 'date': case 'time': case 'timestamp': return v.v;
     case 'unparsed': throw new CalcRefusal('undecodable-stored-text');
     default: throw new CalcRefusal(`${v.t}-as-text`);
   }
+}
+
+function parseDateValue(v: CalcValue): Date | undefined {
+  if (v.t === 'null') return undefined;
+  const s = asText(v).trim();
+  if (!s) return undefined;
+  // ISO: YYYY-MM-DD (optionally followed by time)
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/.exec(s);
+  if (m) {
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return Number.isNaN(d.getTime()) ? undefined : d;
+  }
+  // US / FileMaker M/D/YYYY (optionally followed by time)
+  m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s.*)?$/.exec(s);
+  if (m) {
+    const d = new Date(Date.UTC(Number(m[3]), Number(m[1]) - 1, Number(m[2])));
+    return Number.isNaN(d.getTime()) ? undefined : d;
+  }
+  return undefined;
+}
+
+function parseTimeValue(v: CalcValue): { h: number; m: number; s: number } | undefined {
+  if (v.t === 'null') return undefined;
+  const str = asText(v).trim();
+  if (!str) return undefined;
+  // Extract time part if timestamp
+  const m = /(?:^|[T\s])(-?\d{1,4}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?$/i.exec(str);
+  if (!m) return undefined;
+  let h = Number(m[1]);
+  const mi = Number(m[2]);
+  const s = m[3] ? Number(m[3]) : 0;
+  const ampm = m[4]?.toUpperCase();
+  if (ampm === 'PM' && h >= 1 && h < 12) h += 12;
+  if (ampm === 'AM' && h === 12) h = 0;
+  return { h, m: mi, s };
 }
 export function truthy(v: CalcValue): boolean {
   const n = asNumber(v);
@@ -155,7 +191,7 @@ function repetitionOf(ctx: CalcContext, p: Prepared, ref: FieldRef): number {
   return i;
 }
 
-type Aggregate = 'Sum' | 'Count' | 'List' | 'StDev';
+type Aggregate = 'Sum' | 'Count' | 'Average' | 'List' | 'StDev';
 
 /** Non-empty argument values of an aggregate, field arguments expanded over related records and repetitions. */
 function aggregateValues(ctx: CalcContext, p: Prepared, args: Node[], visit: (v: CalcValue) => void): void {
@@ -182,6 +218,15 @@ function aggregate(ctx: CalcContext, p: Prepared, args: Node[], kind: Aggregate)
       let total = '0';
       aggregateValues(ctx, p, args, (v) => { const n = asNumber(v); if (n !== undefined) total = addDecimal(total, n); });
       return num(total);
+    }
+    case 'Average': {
+      let total = '0';
+      let count = 0;
+      aggregateValues(ctx, p, args, (v) => {
+        const n = asNumber(v);
+        if (n !== undefined) { total = addDecimal(total, n); count++; }
+      });
+      return count === 0 ? NULL : num(divDecimal(total, String(count)));
     }
     case 'List': {
       const out: string[] = [];
@@ -279,12 +324,26 @@ function evalNode(ctx: CalcContext, p: Prepared, n: Node): CalcValue {
       }
       return scriptGet(ctx, n.param);
     case 'var': {
-      // Wave U1A: only script-mode preparation admits var nodes ($local / $$global and JSON type constants).
       const lower = n.name.toLowerCase();
+      if (ctx.locals?.has(lower)) return ctx.locals.get(lower)!;
       const jsonType = JSON_TYPE_CONSTANTS.get(lower);
       if (jsonType !== undefined) return num(String(jsonType));
       if (!isScriptVariableName(n.name)) throw new CalcRefusal('unbound-name');
       return ctx.variables?.get(lower) ?? NULL;
+    }
+    case 'let': {
+      const locals = new Map(ctx.locals ?? []);
+      const childCtx: CalcContext = { ...ctx, locals };
+      for (const [rawName, valNode] of n.binds) {
+        const val = evalNode(childCtx, p, valNode);
+        const lower = rawName.trim().toLowerCase();
+        if (rawName.trim().startsWith('$') && ctx.variables) {
+          ctx.variables.set(lower, val);
+        } else {
+          locals.set(lower, val);
+        }
+      }
+      return evalNode(childCtx, p, n.body);
     }
     case 'field': {
       const ref = p.refs.get(n);
@@ -334,8 +393,32 @@ function evalNode(ctx: CalcContext, p: Prepared, n: Node): CalcValue {
       switch (n.name) {
         case 'Sum': return aggregate(ctx, p, args, 'Sum');
         case 'Count': return aggregate(ctx, p, args, 'Count');
+        case 'Average': return aggregate(ctx, p, args, 'Average');
         case 'List': return aggregate(ctx, p, args, 'List');
         case 'StDev': return aggregate(ctx, p, args, 'StDev');
+        case 'While': {
+          if (args.length !== 2 || args[0].k !== 'let' || args[1].k !== 'let') throw new CalcRefusal('While-arity');
+          const locals = new Map(ctx.locals ?? []);
+          const wCtx: CalcContext = { ...ctx, locals };
+          for (const [rawName, valNode] of args[0].binds) {
+            const val = evalNode(wCtx, p, valNode);
+            const lower = rawName.trim().toLowerCase();
+            if (rawName.trim().startsWith('$') && ctx.variables) ctx.variables.set(lower, val);
+            else locals.set(lower, val);
+          }
+          let iters = 0;
+          const MAX_WHILE_ITERS = 10_000;
+          while (truthy(evalNode(wCtx, p, args[0].body))) {
+            if (++iters > MAX_WHILE_ITERS) throw new CalcRefusal('while-iteration-limit');
+            for (const [rawName, valNode] of args[1].binds) {
+              const val = evalNode(wCtx, p, valNode);
+              const lower = rawName.trim().toLowerCase();
+              if (rawName.trim().startsWith('$') && ctx.variables) ctx.variables.set(lower, val);
+              else locals.set(lower, val);
+            }
+          }
+          return evalNode(wCtx, p, args[1].body);
+        }
         case 'If':
           if (args.length < 2 || args.length > 3) throw new CalcRefusal('If-arity');
           return truthy(evalNode(ctx, p, args[0])) ? evalNode(ctx, p, args[1]) : args[2] ? evalNode(ctx, p, args[2]) : NULL;
@@ -379,6 +462,7 @@ function scriptGet(ctx: CalcContext, param: string): CalcValue {
     case 'ScriptParameter': return textValue(h.scriptParameter ?? '');
     case 'ScriptResult': return textValue(h.scriptResult ?? '');
     case 'LastError': return num(String(h.lastError ?? 0));
+    case 'LastErrorDetail': return textValue(h.lastErrorDetail ?? '');
     case 'LayoutName':
       if (h.layoutName === undefined) throw new CalcRefusal('get-layout-name-unavailable');
       return textValue(h.layoutName);
@@ -386,7 +470,14 @@ function scriptGet(ctx: CalcContext, param: string): CalcValue {
       if (h.totalRecordCount === undefined) throw new CalcRefusal('get-total-record-count-unavailable');
       return num(String(h.totalRecordCount));
     case 'SystemPlatform': return num('4');
-    case 'CurrentDate': case 'CurrentTime': case 'CurrentTimestamp': {
+    case 'UUID': return textValue(randomUUID().toUpperCase());
+    case 'UUIDNumber': {
+      const hex = randomUUID().replace(/-/g, '');
+      return num(BigInt(`0x${hex}`).toString());
+    }
+    case 'RecordID':
+      return ctx.record ? num(String(ctx.record.id)) : NULL;
+    case 'CurrentDate': case 'CurrentTime': case 'CurrentTimestamp': case 'CurrentHostTimestamp': {
       const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ctx.evaluationTime);
       if (!m) throw new CalcRefusal('evaluation-time-unavailable');
       if (param === 'CurrentDate') return { t: 'date', v: m[1] };
@@ -614,6 +705,8 @@ function jsonSet(root: Json, path: (string | number)[], value: Json): Json | und
 
 function scriptFunction(ctx: CalcContext, p: Prepared, name: string, args: Node[]): CalcValue {
   const arity = (min: number, max = min) => { if (args.length < min || args.length > max) throw new CalcRefusal(`${name}-arity`); };
+  const need = (n: number) => arity(n);
+  const V = (i: number) => evalNode(ctx, p, args[i]);
   const T = (i: number) => asText(evalNode(ctx, p, args[i]));
   const I = (i: number) => intArg(evalNode(ctx, p, args[i]));
   if (args.length === 0 && JSON_TYPE_CONSTANTS.has(name.toLowerCase())) return num(String(JSON_TYPE_CONSTANTS.get(name.toLowerCase())));
@@ -768,6 +861,246 @@ function scriptFunction(ctx: CalcContext, p: Prepared, name: string, args: Node[
         root = next;
       }
       return textValue(root === null ? '{}' : serializeJson(root));
+    }
+    case 'JSONDeleteElement': {
+      need(2);
+      const src = T(0);
+      if (src.trim() === '') return textValue('{}');
+      const parsed = parseJson(src);
+      if (!parsed.ok) return textValue(parsed.error);
+      const path = jsonPath(T(1));
+      if (!path || path.length === 0) return textValue('? Invalid JSON key');
+      const del = (cur: Json, segs: Array<string | number>): Json => {
+        if (segs.length === 0 || cur === null || typeof cur !== 'object') return cur;
+        const [head, ...rest] = segs;
+        if (Array.isArray(cur)) {
+          const idx = typeof head === 'number' ? head : Number(head);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return cur;
+          if (rest.length === 0) return [...cur.slice(0, idx), ...cur.slice(idx + 1)];
+          const copy = [...cur];
+          copy[idx] = del(copy[idx], rest);
+          return copy;
+        }
+        const key = String(head);
+        if (!(key in cur)) return cur;
+        if (rest.length === 0) {
+          const out: Record<string, Json> = {};
+          for (const [k, v] of Object.entries(cur)) if (k !== key) out[k] = v;
+          return out;
+        }
+        return { ...cur, [key]: del(cur[key], rest) };
+      };
+      return textValue(serializeJson(del(parsed.value, path)));
+    }
+    case 'JSONFormatElements': {
+      need(1);
+      const src = T(0);
+      if (src.trim() === '') return NULL;
+      const parsed = parseJson(src);
+      if (!parsed.ok) return textValue(parsed.error);
+      return textValue(JSON.stringify(parsed.value, null, '\t'));
+    }
+    case 'JSONGetElementType': {
+      need(2);
+      const parsed = parseJson(T(0));
+      if (!parsed.ok) return textValue(parsed.error);
+      const keyStr = T(1);
+      let target: Json | undefined = parsed.value;
+      if (keyStr !== '') {
+        const path = jsonPath(keyStr);
+        if (!path) return textValue('? Invalid JSON key');
+        target = jsonAt(parsed.value, path);
+      }
+      if (target === undefined) return num('0');
+      if (target === null) return num('6');
+      if (typeof target === 'string') return num('1');
+      if (typeof target === 'number') return num('2');
+      if (typeof target === 'boolean') return num('5');
+      if (Array.isArray(target)) return num('4');
+      return num('3');
+    }
+    case 'Div': {
+      need(2);
+      const a = asNumber(V(0)), b = asNumber(V(1));
+      if (b === undefined || b === '0') throw new CalcRefusal('division-by-zero');
+      const q = divDecimal(a ?? '0', b);
+      const i = q.split('.')[0];
+      return num(i === '-0' ? '0' : i);
+    }
+    case 'Random': {
+      if (args.length !== 0) throw new CalcRefusal('Random-arity');
+      return num(Math.random().toFixed(16).replace(/0+$/, '').replace(/\.$/, ''));
+    }
+    case 'Filter': {
+      need(2);
+      const allowed = new Set(chars(T(1)));
+      return textValue(chars(T(0)).filter((c) => allowed.has(c)).join(''));
+    }
+    case 'Proper': {
+      need(1);
+      return textValue(T(0).toLowerCase().replace(/(^|[^a-z0-9])([a-z])/g, (_, sep, ch) => `${sep}${ch.toUpperCase()}`));
+    }
+    case 'TrimAll': {
+      if (args.length < 1 || args.length > 3) throw new CalcRefusal('TrimAll-arity');
+      const trimSpaces = args.length >= 2 ? truthy(V(1)) : true;
+      let s = T(0);
+      if (trimSpaces) s = s.trim().replace(/[ \t]+/g, ' ');
+      return textValue(s);
+    }
+    case 'Quote': {
+      need(1);
+      const escaped = T(0).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\¶');
+      return textValue(`"${escaped}"`);
+    }
+    case 'SerialIncrement': {
+      need(2);
+      const src = T(0);
+      const inc = intArg(V(1));
+      const m = /^(.*?)(\d+)([^\d]*)$/.exec(src);
+      if (!m) return textValue(src);
+      const width = m[2].length;
+      const next = Math.max(0, Number(m[2]) + inc);
+      const padded = String(next).padStart(width, '0');
+      return textValue(`${m[1]}${padded}${m[3]}`);
+    }
+    case 'WordCount': {
+      need(1);
+      const words = T(0).match(/[\p{L}\p{N}'-]+/gu) ?? [];
+      return num(String(words.length));
+    }
+    case 'LeftWords': {
+      need(2);
+      const words = T(0).match(/[\p{L}\p{N}'-]+/gu) ?? [];
+      const n = Math.max(0, intArg(V(1)));
+      return textValue(words.slice(0, n).join(' '));
+    }
+    case 'RightWords': {
+      need(2);
+      const words = T(0).match(/[\p{L}\p{N}'-]+/gu) ?? [];
+      const n = Math.max(0, intArg(V(1)));
+      return textValue(n === 0 ? '' : words.slice(-n).join(' '));
+    }
+    case 'MiddleWords': {
+      need(3);
+      const words = T(0).match(/[\p{L}\p{N}'-]+/gu) ?? [];
+      const start = Math.max(1, intArg(V(1))) - 1;
+      const count = Math.max(0, intArg(V(2)));
+      return textValue(words.slice(start, start + count).join(' '));
+    }
+    case 'Base64Encode': {
+      need(1);
+      return textValue(Buffer.from(T(0), 'utf8').toString('base64'));
+    }
+    case 'Base64Decode': {
+      if (args.length < 1 || args.length > 2) throw new CalcRefusal('Base64Decode-arity');
+      return textValue(Buffer.from(T(0).replace(/\s+/g, ''), 'base64').toString('utf8'));
+    }
+    case 'Date': {
+      need(3);
+      const month = intArg(V(0)), day = intArg(V(1)), year = intArg(V(2));
+      const d = new Date(Date.UTC(year, month - 1, day));
+      if (Number.isNaN(d.getTime())) return textValue('?');
+      const y = String(d.getUTCFullYear()).padStart(4, '0');
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(d.getUTCDate()).padStart(2, '0');
+      return { t: 'date', v: `${y}-${m}-${dy}` };
+    }
+    case 'Time': {
+      need(3);
+      const totalSec = intArg(V(0)) * 3600 + intArg(V(1)) * 60 + intArg(V(2));
+      const neg = totalSec < 0;
+      const abs = Math.abs(totalSec);
+      const h = Math.floor(abs / 3600);
+      const m = Math.floor((abs % 3600) / 60);
+      const s = abs % 60;
+      return { t: 'time', v: `${neg ? '-' : ''}${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` };
+    }
+    case 'Timestamp': {
+      need(2);
+      const dv = parseDateValue(V(0));
+      const tv = parseTimeValue(V(1));
+      if (!dv || !tv) return textValue('?');
+      const y = String(dv.getUTCFullYear()).padStart(4, '0');
+      const m = String(dv.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(dv.getUTCDate()).padStart(2, '0');
+      const h = String(tv.h).padStart(2, '0');
+      const mi = String(tv.m).padStart(2, '0');
+      const s = String(tv.s).padStart(2, '0');
+      return { t: 'timestamp', v: `${y}-${m}-${dy} ${h}:${mi}:${s}` };
+    }
+    case 'GetAsDate': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      if (!dv) return NULL;
+      const y = String(dv.getUTCFullYear()).padStart(4, '0');
+      const m = String(dv.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(dv.getUTCDate()).padStart(2, '0');
+      return { t: 'date', v: `${y}-${m}-${dy}` };
+    }
+    case 'GetAsTime': {
+      need(1);
+      const tv = parseTimeValue(V(0));
+      if (!tv) return NULL;
+      return { t: 'time', v: `${String(tv.h).padStart(2, '0')}:${String(tv.m).padStart(2, '0')}:${String(tv.s).padStart(2, '0')}` };
+    }
+    case 'GetAsTimestamp': {
+      need(1);
+      const v = V(0);
+      if (v.t === 'timestamp') return v;
+      const dv = parseDateValue(v);
+      if (!dv) return NULL;
+      const tv = parseTimeValue(v) ?? { h: 0, m: 0, s: 0 };
+      const y = String(dv.getUTCFullYear()).padStart(4, '0');
+      const m = String(dv.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(dv.getUTCDate()).padStart(2, '0');
+      return { t: 'timestamp', v: `${y}-${m}-${dy} ${String(tv.h).padStart(2, '0')}:${String(tv.m).padStart(2, '0')}:${String(tv.s).padStart(2, '0')}` };
+    }
+    case 'Year': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      return dv ? num(String(dv.getUTCFullYear())) : NULL;
+    }
+    case 'Month': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      return dv ? num(String(dv.getUTCMonth() + 1)) : NULL;
+    }
+    case 'Day': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      return dv ? num(String(dv.getUTCDate())) : NULL;
+    }
+    case 'DayOfWeek': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      return dv ? num(String(dv.getUTCDay() + 1)) : NULL;
+    }
+    case 'DayName': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      const names = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+      return dv ? textValue(names[dv.getUTCDay()]) : NULL;
+    }
+    case 'MonthName': {
+      need(1);
+      const dv = parseDateValue(V(0));
+      const names = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+      return dv ? textValue(names[dv.getUTCMonth()]) : NULL;
+    }
+    case 'Hour': {
+      need(1);
+      const tv = parseTimeValue(V(0));
+      return tv ? num(String(tv.h)) : NULL;
+    }
+    case 'Minute': {
+      need(1);
+      const tv = parseTimeValue(V(0));
+      return tv ? num(String(tv.m)) : NULL;
+    }
+    case 'Seconds': {
+      need(1);
+      const tv = parseTimeValue(V(0));
+      return tv ? num(String(tv.s)) : NULL;
     }
     case '[]': throw new CalcRefusal('bracket-list-outside-function');
   }

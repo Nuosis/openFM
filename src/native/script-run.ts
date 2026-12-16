@@ -31,6 +31,7 @@ import { executeClientWrite, type ClientWriteContext } from '../client-api/write
 import { remoteRunScript } from '../fms-wire/remote-runtime.ts';
 import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-wire/remote-read.ts';
 import { resolverFor } from '../read/relationships.ts';
+import { sessionGlobals } from '../read/session-globals.ts';
 import type { LayoutDesign, RenderObject } from './presentation-types.ts';
 import type { ReadSnapshot } from './read-snapshot.ts';
 import type { Cancellation, CatalogTable, NativeRecord, NativeValue } from './types.ts';
@@ -74,9 +75,9 @@ export interface TriggerNotRun {
   readonly message?: string;
 }
 
-export const MAX_EXEC_STEPS = 250;
-export const MAX_CALL_DEPTH = 8;
-export const MAX_LOOP_ITERS = 100;
+export const MAX_EXEC_STEPS = 5_000;
+export const MAX_CALL_DEPTH = 16;
+export const MAX_LOOP_ITERS = 2_000;
 /** Session $$globals: count and per-value text bounds (input and output). */
 export const MAX_GLOBAL_VARIABLES = 256;
 export const MAX_VARIABLE_TEXT = 64 * 1024;
@@ -85,9 +86,18 @@ export const MAX_VARIABLE_TEXT = 64 * 1024;
 const S = {
   performScript: 1,
   goToLayout: 6,
+  newRecord: 7,
+  duplicateRecord: 8,
+  deleteRecord: 9,
   goToRecord: 16,
+  enterFindMode: 22,
   showAll: 23,
+  omitRecord: 25,
+  showOmitted: 27,
+  performFind: 28,
   viewAs: 30,
+  sortRecords: 39,
+  revertRecord: 51,
   if: 68,
   else: 69,
   endIf: 70,
@@ -97,21 +107,26 @@ const S = {
   gtrr: 74,
   commit: 75,
   setField: 76,
+  setErrorCapture: 86,
   dialog: 87,
   halt: 90,
+  replaceFieldContents: 91,
   exitScript: 103,
   elseIf: 125,
+  constrainFoundSet: 126,
+  extendFoundSet: 127,
   setVariable: 141,
+  setFieldByName: 147,
 } as const;
 
 /**
  * Window / UI steps with no effect on the browser client's data or navigation, skipped during Tier 1:
- * # (comment) 89, Set Error Capture 86, Allow User Abort 85, Freeze Window 79, Refresh Window 80, Scroll Window 81,
+ * # (comment) 89, Allow User Abort 85, Freeze Window 79, Refresh Window 80, Scroll Window 81,
  * Enter Browse Mode 55, Show/Hide Toolbars 29, Show/Hide Menubar 166, Show/Hide Text Ruler 92, Adjust Window 31,
  * Move/Resize Window 119, Select Window 123, Set Window Title 124, Go to Object 145, Go to Field 17, Beep 93,
- * Flush Cache to Disk 102, Close Popover 169, Sort Records 39 (the client keeps its own sort order).
+ * Flush Cache to Disk 102, Close Popover 169.
  */
-const BENIGN_STEPS = new Set([89, 86, 85, 79, 80, 81, 55, 29, 166, 92, 31, 119, 123, 124, 145, 17, 93, 102, 169, 39]);
+const BENIGN_STEPS = new Set([89, 85, 79, 80, 81, 55, 29, 166, 92, 31, 119, 123, 124, 145, 17, 93, 102, 169]);
 
 // ------------------------------------------------------------------------------------------------------------------
 // Value helpers
@@ -163,6 +178,10 @@ function calcValueToFieldInput(v: CalcValue, fieldType: string, fieldName: strin
     if (canon === undefined) throw invalid(`Script produced non-numeric value for field '${fieldName}'`);
     return canon;
   }
+  if (fieldType === 'date' || fieldType === 'time' || fieldType === 'timestamp') {
+    const raw = calcValueToText(v).trim();
+    return raw === '' ? null : raw;
+  }
   throw unsupported('script-target-field', `Set Field target '${fieldName}' of type '${fieldType}' is not supported`);
 }
 
@@ -172,6 +191,10 @@ function calcValueToNative(v: CalcValue, fieldType: string): NativeValue {
   if (fieldType === 'number') {
     const canon = v.t === 'number' ? v.v : v.t === 'text' ? canonicalDecimal(v.v.trim()) : undefined;
     return canon !== undefined ? { t: 'number', v: canon } : { t: 'null' };
+  }
+  if (fieldType === 'date' || fieldType === 'time' || fieldType === 'timestamp') {
+    const raw = calcValueToText(v).trim();
+    return raw === '' ? { t: 'null' } : { t: fieldType, v: raw };
   }
   return v;
 }
@@ -266,6 +289,8 @@ function compileScript(script: Script): CompiledScript {
     else if (id === S.exitLoopIf) {
       if (!loops.length) throw bad();
       exits.push({ at: i, loop: loops.at(-1)! });
+    } else if (id === S.goToRecord && loops.length) {
+      exits.push({ at: i, loop: loops.at(-1)! });
     } else if (id === S.endLoop) {
       const start = loops.pop();
       if (start === undefined || (ifs.length && ifs.at(-1)!.loops > loops.length)) throw bad();
@@ -296,6 +321,13 @@ function stepFormulas(st: ScriptStep): { formula: string; label: string }[] {
       break;
     case S.setField:
       add(p.calculation, 'Set Field');
+      break;
+    case S.setFieldByName:
+      add(p.fieldName, 'Set Field By Name target');
+      add(p.calculation, 'Set Field By Name value');
+      break;
+    case S.replaceFieldContents:
+      add(p.calculation, 'Replace Field Contents');
       break;
     case S.goToLayout:
       if (p.layoutDestination === 'name' || p.layoutDestination === 'number') add(p.layoutCalculation, 'Go to Layout');
@@ -342,11 +374,20 @@ interface Frame {
   readonly loopCounts: Map<number, number>;
 }
 
+interface ScriptBatchOp {
+  kind: 'create' | 'update' | 'delete';
+  tableId: number;
+  recordId?: number;
+  tempId?: number;
+  values?: Record<string, string | null>;
+}
+
 interface Tier1Outcome {
   generation: number;
   tableId: number;
   setValues: Record<string, string | null>;
   hasSetField: boolean;
+  batchOps: ScriptBatchOp[];
   navigateLayoutId?: number;
   viewAs?: 'form' | 'list' | 'table';
   navigateRecord?: 'first' | 'last' | 'next' | 'prev' | number;
@@ -358,6 +399,7 @@ interface Tier1Outcome {
 
 interface RunInput {
   readonly origin: Origin;
+  readonly viewId?: string;
   readonly recordId?: number;
   readonly expectedModId?: number;
   readonly transactionId?: unknown;
@@ -487,8 +529,8 @@ function runTier1(
     const code = compileScript(script);
     compiled.set(script.id, code);
     if (code.steps.length === 0) throw notTier1('script-step-count', `Script "${script.name}" has no enabled steps`);
+    const WRITABLE_SCALAR_TYPES = new Set(['text', 'number', 'date', 'time', 'timestamp']);
     let dialogs = 0;
-    let sawCommit = false;
     for (let i = 0; i < code.steps.length; i++) {
       const st = code.steps[i];
       const p = paramsOf(st);
@@ -496,11 +538,12 @@ function runTier1(
       switch (st.stepId) {
         case S.if: case S.elseIf: case S.else: case S.endIf: case S.loop: case S.exitLoopIf: case S.endLoop:
         case S.exitScript: case S.halt: case S.showAll: case S.commit:
-          if (st.stepId === S.commit) {
-            if (inLoop) throw notTier1('script-step-unsupported', 'Commit Records/Requests inside a Loop is not supported natively');
-            if (sawCommit) throw notTier1('script-multiple-commits', 'At most one Commit Records/Requests step is supported natively');
-            sawCommit = true;
-          }
+        case S.enterFindMode: case S.performFind: case S.omitRecord: case S.showOmitted:
+        case S.constrainFoundSet: case S.extendFoundSet: case S.sortRecords: case S.setErrorCapture:
+        case S.revertRecord:
+          break;
+        case S.newRecord: case S.duplicateRecord: case S.deleteRecord:
+          writes = true;
           break;
         case S.setVariable: {
           const name = typeof p.variable === 'string' ? p.variable.trim() : '';
@@ -524,7 +567,6 @@ function runTier1(
           if (p.view !== 'form' && p.view !== 'list' && p.view !== 'table' && p.view !== 'cycle') throw notTier1('script-view-as', 'View As option is not supported natively');
           break;
         case S.goToRecord:
-          if (inLoop) throw notTier1('script-record-loop', 'Go to Record/Request/Page inside a Loop runs on FileMaker Server only');
           if (!['first', 'last', 'previous', 'next', 'calculation'].includes(String(p.location))) throw notTier1('script-go-to-record', 'Go to Record/Request/Page option is not supported natively');
           break;
         case S.gtrr:
@@ -538,16 +580,34 @@ function runTier1(
           break;
         }
         case S.setField: {
-          if (inLoop) throw notTier1('script-step-unsupported', 'Set Field inside a Loop runs on FileMaker Server only');
-          if (sawCommit) throw notTier1('script-write-after-commit', 'Set Field after Commit Records/Requests is not supported natively');
           const targetOccId = p.field?.tableOccurrence?.id;
           const targetFieldId = p.field?.field?.id;
           if (targetOccId !== layoutOccId || targetFieldId === undefined || typeof p.calculation !== 'string') {
             throw notTier1('script-set-field-target', 'Set Field must target a local field on the layout occurrence with a calculation');
           }
           const field = table.fields.find((f) => f.id === targetFieldId);
-          if (!field || field.kind !== 'normal' || field.global || (field.type !== 'text' && field.type !== 'number')) {
-            throw notTier1('script-set-field-type', `Set Field target field ${targetFieldId} is not a supported writable text/number field`);
+          if (!field || field.kind !== 'normal' || !WRITABLE_SCALAR_TYPES.has(field.type)) {
+            throw notTier1('script-set-field-type', `Set Field target field ${targetFieldId} is not a supported writable scalar field`);
+          }
+          if (!field.global) writes = true;
+          break;
+        }
+        case S.setFieldByName: {
+          if (typeof p.fieldName !== 'string' || typeof p.calculation !== 'string') {
+            throw notTier1('script-set-field-by-name', 'Set Field By Name requires fieldName and calculation formulas');
+          }
+          writes = true;
+          break;
+        }
+        case S.replaceFieldContents: {
+          const targetOccId = p.field?.tableOccurrence?.id;
+          const targetFieldId = p.field?.field?.id;
+          if (targetOccId !== layoutOccId || targetFieldId === undefined || typeof p.calculation !== 'string') {
+            throw notTier1('script-replace-field', 'Replace Field Contents must target a local field with a calculation');
+          }
+          const field = table.fields.find((f) => f.id === targetFieldId);
+          if (!field || field.kind !== 'normal' || field.global || !WRITABLE_SCALAR_TYPES.has(field.type)) {
+            throw notTier1('script-replace-field-type', `Replace Field Contents target field ${targetFieldId} is not a supported writable scalar field`);
           }
           writes = true;
           break;
@@ -568,23 +628,53 @@ function runTier1(
     return code;
   };
 
-  // ---- record context (S3 record visibility) ----
+  // ---- record context & working found set (S3 record visibility + active view found set [B2]) ----
   let workingRecord: NativeRecord | undefined;
   const isOversized = snap.isTableOversized?.(tableId) === true;
-  if (input.recordId !== undefined) {
-    const rec = isOversized ? input.hydratedRecord : snap.record(tableId, input.recordId, cancel);
-    if (!rec) {
-      if (!isOversized || input.hydratedMissing) throw notFound(`Record ${input.recordId} not found`);
-      // Oversized remote table where hydration was unavailable: navigation-only scripts can still run natively,
-      // while record-dependent scripts will refuse Tier 1 (and route to Tier 2 on remote FMS).
-    } else {
+  const allRecords: NativeRecord[] = [];
+  const allById = new Map<number, NativeRecord>();
+  let foundSet: NativeRecord[] = [];
+  let currentIdx = -1;
+  if (!isOversized) {
+    for (const r of snap.scan(tableId, cancel)) {
       if (binding.principal.profile.kind === 'custom') {
-        const canSee = evaluateRecordAccess(snap, binding.principal, tableId, 'view', rec, cancel);
-        if (!canSee.allowed) throw notFound(`Record ${input.recordId} not found`);
+        const canSee = evaluateRecordAccess(snap, binding.principal, tableId, 'view', r, cancel);
+        if (!canSee.allowed) continue;
       }
-      // Clone the values map so buffered Set Field updates are visible to later steps.
-      workingRecord = { ...rec, values: new Map(rec.values) };
+      const cloned = { ...r, values: new Map(r.values) };
+      allRecords.push(cloned);
+      allById.set(cloned.id, cloned);
     }
+    const activeViewIds = input.viewId ? s.ops.getViewFoundIds(binding.scope, input.viewId, snap.generation.seq) : undefined;
+    if (activeViewIds) {
+      foundSet = activeViewIds.map((id) => allById.get(id)).filter((r): r is NativeRecord => Boolean(r));
+    } else {
+      foundSet = [...allRecords];
+    }
+  }
+  if (input.recordId !== undefined) {
+    if (!isOversized) {
+      const idx = foundSet.findIndex((r) => r.id === input.recordId);
+      if (idx < 0) throw notFound(`Record ${input.recordId} not found`);
+      currentIdx = idx;
+      workingRecord = foundSet[currentIdx];
+    } else {
+      const rec = input.hydratedRecord;
+      if (!rec) {
+        if (input.hydratedMissing) throw notFound(`Record ${input.recordId} not found`);
+      } else {
+        if (binding.principal.profile.kind === 'custom') {
+          const canSee = evaluateRecordAccess(snap, binding.principal, tableId, 'view', rec, cancel);
+          if (!canSee.allowed) throw notFound(`Record ${input.recordId} not found`);
+        }
+        workingRecord = { ...rec, values: new Map(rec.values) };
+        foundSet = [workingRecord];
+        currentIdx = 0;
+      }
+    }
+  } else if (foundSet.length > 0) {
+    currentIdx = 0;
+    workingRecord = foundSet[0];
   }
 
   // ---- execution ----
@@ -593,10 +683,137 @@ function runTier1(
   const budget = { rows: 10_000, related: 10_000 };
   const calcSteps = { left: LIMITS.stepsPerRequest };
   const globals = input.globals;
-  const out: Tier1Outcome = { generation: snap.generation.seq, tableId, setValues: Object.create(null), hasSetField: false };
+  const out: Tier1Outcome = { generation: snap.generation.seq, tableId, setValues: Object.create(null), hasSetField: false, batchOps: [] };
   let contextChanged = false;
   let currentLayoutId = input.origin.layoutId;
   let currentView: 'form' | 'list' | 'table' = design.render.view;
+  let lastError = 0;
+  let lastErrorDetail = '';
+  let inFindMode = false;
+  let findRequests: Array<{ omit: boolean; criteria: Map<number, string> }> = [];
+  let nextTempId = -1;
+  let usedBatchOps = false;
+
+  const setErr = (code: number, detail = '') => {
+    lastError = code;
+    lastErrorDetail = detail;
+  };
+
+  const tablePolicy = tablePolicyOf(binding.principal.profile, tableId);
+
+  const recordMatchCriterion = (rec: NativeRecord, fieldId: number, rawCrit: string): boolean => {
+    // [B1] Never match against a field the principal is forbidden from reading.
+    if (!isFieldReadable(tablePolicy, fieldId)) return false;
+    const crit = rawCrit.trim();
+    const vals = rec.values.get(fieldId);
+    const val = vals?.[0];
+    const str = val && val.t !== 'null' && val.t !== 'unparsed' && val.t !== 'container' ? val.v : '';
+    if (crit === '=') return str === '';
+    if (crit === '*') return str !== '';
+    if (crit.startsWith('==')) return str.toLowerCase() === crit.slice(2).toLowerCase();
+    const cmpMatch = /^(>=|<=|>|<)\s*(.+)$/.exec(crit);
+    if (cmpMatch) {
+      const op = cmpMatch[1];
+      const rhs = cmpMatch[2].trim();
+      const ln = Number(str), rn = Number(rhs);
+      const c = Number.isFinite(ln) && Number.isFinite(rn) && str !== '' && rhs !== '' ? ln - rn : str.localeCompare(rhs);
+      return op === '>' ? c > 0 : op === '>=' ? c >= 0 : op === '<' ? c < 0 : c <= 0;
+    }
+    if (crit.includes('*') || crit.includes('?')) {
+      const esc = crit.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+      return new RegExp(`^${esc}$`, 'i').test(str);
+    }
+    return str.toLowerCase().includes(crit.toLowerCase());
+  };
+
+  const evalFindRequests = (
+    pool: NativeRecord[],
+    reqs: Array<{ omit: boolean; criteria: Map<number, string> }>,
+  ): NativeRecord[] => {
+    // [B1] Reject any find request containing a criterion on a no-access field (prevents blind probing).
+    for (const r of reqs) {
+      for (const fid of r.criteria.keys()) {
+        if (!isFieldReadable(tablePolicy, fid)) {
+          throw denied(`Find criterion references inaccessible field ${tableId}.${fid}`);
+        }
+      }
+    }
+    const included = new Set<number>();
+    for (const r of reqs) {
+      for (const rec of pool) {
+        let match = true;
+        for (const [fid, crit] of r.criteria) {
+          if (!recordMatchCriterion(rec, fid, crit)) { match = false; break; }
+        }
+        if (match) {
+          if (r.omit) included.delete(rec.id);
+          else included.add(rec.id);
+        }
+      }
+    }
+    return pool.filter((rec) => included.has(rec.id));
+  };
+
+  const promoteSingleUpdateToBatch = () => {
+    usedBatchOps = true;
+    if (out.hasSetField && Object.keys(out.setValues).length > 0 && input.recordId !== undefined) {
+      out.batchOps.push({ kind: 'update', tableId, recordId: input.recordId, values: { ...out.setValues } });
+      for (const k of Object.keys(out.setValues)) delete out.setValues[k];
+      out.hasSetField = false;
+    }
+  };
+
+  const queueRecordUpdate = (rec: NativeRecord, fieldId: number, inputVal: string | null) => {
+    if (rec.id < 0) {
+      const op = out.batchOps.find((o) => o.kind === 'create' && o.tempId === rec.id);
+      if (op) {
+        op.values ??= Object.create(null);
+        op.values![String(fieldId)] = inputVal;
+      }
+      return;
+    }
+    if (!usedBatchOps && input.recordId !== undefined && rec.id === input.recordId) {
+      out.setValues[String(fieldId)] = inputVal;
+      out.hasSetField = true;
+      return;
+    }
+    promoteSingleUpdateToBatch();
+    const existing = [...out.batchOps].reverse().find((o) => o.kind === 'update' && o.recordId === rec.id);
+    if (existing) {
+      existing.values ??= Object.create(null);
+      existing.values![String(fieldId)] = inputVal;
+    } else {
+      out.batchOps.push({ kind: 'update', tableId, recordId: rec.id, values: { [String(fieldId)]: inputVal } });
+    }
+  };
+
+  const applySetField = (frame: Frame, field: CatalogTable['fields'][number], calcFormula: string) => {
+    if (inFindMode) {
+      // [B1] Block setting find criteria on unreadable fields.
+      if (!isFieldReadable(tablePolicy, field.id)) {
+        throw denied(`Find criterion references inaccessible field ${tableId}.${field.id}`);
+      }
+      const crit = evalText(frame, calcFormula, `Set Field Find (${field.name})`);
+      if (findRequests.length === 0) findRequests.push({ omit: false, criteria: new Map() });
+      findRequests[findRequests.length - 1].criteria.set(field.id, crit);
+      setErr(0);
+      return;
+    }
+    const val = evalIn(frame, calcFormula, `Set Field (${field.name})`);
+    if (field.global) {
+      sessionGlobals.set(binding.scope, tableId, field.id, calcValueToNative(val, field.type), 1);
+      setErr(0);
+      return;
+    }
+    if (!workingRecord) {
+      setErr(101, 'Record is missing');
+      return;
+    }
+    const inputVal = calcValueToFieldInput(val, field.type, field.name);
+    workingRecord.values.set(field.id, [calcValueToNative(val, field.type)]);
+    queueRecordUpdate(workingRecord, field.id, inputVal);
+    setErr(0);
+  };
 
   const evalIn = (frame: Frame | undefined, formula: string, label: string): CalcValue => {
     const p = checkFormula(formula, label);
@@ -614,14 +831,17 @@ function runTier1(
       occurrenceId: layoutOccId,
       tableId,
       record: workingRecord,
+      view: currentIdx >= 0 ? { recordNumber: currentIdx + 1, foundCount: foundSet.length } : undefined,
       host: {
         accountName: binding.principal.canonicalAccount,
         accountPrivilegeSetName: binding.principal.privilegeSetName,
         windowMode: 0,
         scriptParameter: frame?.param ?? '',
         scriptResult: frame?.scriptResult ?? '',
-        lastError: 0,
+        lastError,
+        lastErrorDetail,
         layoutName: layoutsById.get(currentLayoutId)?.name ?? design.render.name,
+        totalRecordCount: allRecords.length,
       },
       evaluationTime: evalTime,
       cancel,
@@ -792,16 +1012,233 @@ function runTier1(
         break;
       }
       case S.showAll:
+        foundSet = [...allRecords];
+        currentIdx = foundSet.length > 0 ? 0 : -1;
+        workingRecord = currentIdx >= 0 ? foundSet[currentIdx] : undefined;
         out.showAllRecords = true;
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      case S.newRecord: {
+        if (inFindMode) {
+          findRequests.push({ omit: false, criteria: new Map() });
+          setErr(0);
+          frame.pc = i + 1;
+          break;
+        }
+        const tempId = nextTempId--;
+        const rec: NativeRecord = { id: tempId, modId: 0, values: new Map() };
+        allRecords.push(rec);
+        foundSet.push(rec);
+        currentIdx = foundSet.length - 1;
+        workingRecord = rec;
+        promoteSingleUpdateToBatch();
+        out.batchOps.push({ kind: 'create', tableId, tempId, values: Object.create(null) });
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.duplicateRecord: {
+        if (!workingRecord) {
+          setErr(101, 'Record is missing');
+          frame.pc = i + 1;
+          break;
+        }
+        const tempId = nextTempId--;
+        const clonedValues = new Map<number, NativeValue[]>();
+        const initialInput: Record<string, string | null> = Object.create(null);
+        for (const f of table.fields) {
+          if (f.kind !== 'normal' || f.global || f.type === 'container') continue;
+          const v = workingRecord.values.get(f.id)?.[0];
+          if (v && v.t !== 'null') {
+            clonedValues.set(f.id, [v]);
+            initialInput[String(f.id)] = calcValueToFieldInput(v, f.type, f.name);
+          }
+        }
+        const rec: NativeRecord = { id: tempId, modId: 0, values: clonedValues };
+        allRecords.push(rec);
+        foundSet.push(rec);
+        currentIdx = foundSet.length - 1;
+        workingRecord = rec;
+        promoteSingleUpdateToBatch();
+        out.batchOps.push({ kind: 'create', tableId, tempId, values: initialInput });
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.deleteRecord: {
+        if (!workingRecord || currentIdx < 0) {
+          setErr(101, 'Record is missing');
+          frame.pc = i + 1;
+          break;
+        }
+        const targetRec = workingRecord;
+        foundSet.splice(currentIdx, 1);
+        const allIdx = allRecords.findIndex((r) => r.id === targetRec.id);
+        if (allIdx >= 0) allRecords.splice(allIdx, 1);
+        if (targetRec.id < 0) {
+          out.batchOps = out.batchOps.filter((o) => !(o.kind === 'create' && o.tempId === targetRec.id));
+        } else {
+          promoteSingleUpdateToBatch();
+          out.batchOps.push({ kind: 'delete', tableId, recordId: targetRec.id });
+        }
+        if (foundSet.length === 0) {
+          currentIdx = -1;
+          workingRecord = undefined;
+        } else {
+          currentIdx = Math.min(currentIdx, foundSet.length - 1);
+          workingRecord = foundSet[currentIdx];
+        }
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.revertRecord: {
+        if (workingRecord) {
+          if (workingRecord.id < 0) {
+            const tempId = workingRecord.id;
+            out.batchOps = out.batchOps.filter((o) => !(o.kind === 'create' && o.tempId === tempId));
+            foundSet.splice(currentIdx, 1);
+            const allIdx = allRecords.findIndex((r) => r.id === tempId);
+            if (allIdx >= 0) allRecords.splice(allIdx, 1);
+            currentIdx = foundSet.length > 0 ? Math.min(currentIdx, foundSet.length - 1) : -1;
+            workingRecord = currentIdx >= 0 ? foundSet[currentIdx] : undefined;
+          } else {
+            const orig = snap.record(tableId, workingRecord.id, cancel);
+            if (orig) workingRecord.values = new Map(orig.values);
+            out.batchOps = out.batchOps.filter((o) => !(o.kind === 'update' && o.recordId === workingRecord!.id));
+            if (input.recordId === workingRecord.id) {
+              for (const k of Object.keys(out.setValues)) delete out.setValues[k];
+              out.hasSetField = false;
+            }
+          }
+        }
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.enterFindMode: {
+        inFindMode = true;
+        findRequests = [{ omit: false, criteria: new Map() }];
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.performFind: case S.constrainFoundSet: case S.extendFoundSet: {
+        inFindMode = false;
+        const storedReqs = Array.isArray(p.requests)
+          ? (p.requests as Array<{ omit?: boolean; criteria?: Array<{ field?: { field?: { id?: number } }; criteria?: string }> }>).map((r) => {
+              const m = new Map<number, string>();
+              for (const c of r.criteria ?? []) {
+                if (typeof c.field?.field?.id === 'number' && typeof c.criteria === 'string') m.set(c.field.field.id, c.criteria);
+              }
+              return { omit: Boolean(r.omit), criteria: m };
+            })
+          : [];
+        const activeReqs = storedReqs.length > 0 ? storedReqs : findRequests;
+        findRequests = [];
+        if (st.stepId === S.constrainFoundSet) {
+          foundSet = evalFindRequests(foundSet, activeReqs);
+        } else if (st.stepId === S.extendFoundSet) {
+          const added = evalFindRequests(allRecords, activeReqs);
+          const have = new Set(foundSet.map((r) => r.id));
+          for (const r of added) if (!have.has(r.id)) foundSet.push(r);
+        } else {
+          foundSet = evalFindRequests(allRecords, activeReqs);
+        }
+        currentIdx = foundSet.length > 0 ? 0 : -1;
+        workingRecord = currentIdx >= 0 ? foundSet[currentIdx] : undefined;
+        setErr(foundSet.length === 0 ? 401 : 0, foundSet.length === 0 ? 'No records match the request' : '');
+        frame.pc = i + 1;
+        break;
+      }
+      case S.omitRecord: {
+        if (currentIdx >= 0 && currentIdx < foundSet.length) {
+          foundSet.splice(currentIdx, 1);
+          if (foundSet.length === 0) { currentIdx = -1; workingRecord = undefined; }
+          else { currentIdx = Math.min(currentIdx, foundSet.length - 1); workingRecord = foundSet[currentIdx]; }
+          setErr(0);
+        } else {
+          setErr(101, 'Record is missing');
+        }
+        frame.pc = i + 1;
+        break;
+      }
+      case S.showOmitted: {
+        const currentIds = new Set(foundSet.map((r) => r.id));
+        foundSet = allRecords.filter((r) => !currentIds.has(r.id));
+        currentIdx = foundSet.length > 0 ? 0 : -1;
+        workingRecord = currentIdx >= 0 ? foundSet[currentIdx] : undefined;
+        setErr(foundSet.length === 0 ? 401 : 0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.sortRecords: {
+        // [B5] Reader emits decoded sort fields on `params.sort` (Array<SortField>).
+        const sortFields = Array.isArray(p.sort)
+          ? (p.sort as Array<{ field?: { field?: { id?: number } }; order?: string }>)
+          : [];
+        if (sortFields.length > 0 && foundSet.length > 1) {
+          foundSet.sort((a, b) => {
+            for (const sf of sortFields) {
+              const fid = sf.field?.field?.id;
+              if (fid === undefined || !isFieldReadable(tablePolicy, fid)) continue;
+              const av = a.values.get(fid)?.[0];
+              const bv = b.values.get(fid)?.[0];
+              const as = av && av.t !== 'null' && av.t !== 'unparsed' && av.t !== 'container' ? av.v : '';
+              const bs = bv && bv.t !== 'null' && bv.t !== 'unparsed' && bv.t !== 'container' ? bv.v : '';
+              const an = Number(as), bn = Number(bs);
+              const cmp = Number.isFinite(an) && Number.isFinite(bn) && as !== '' && bs !== '' ? an - bn : as.localeCompare(bs);
+              if (cmp !== 0) return sf.order === 'descending' ? -cmp : cmp;
+            }
+            return 0;
+          });
+          currentIdx = 0;
+          workingRecord = foundSet[0];
+        }
+        setErr(0);
+        frame.pc = i + 1;
+        break;
+      }
+      case S.setErrorCapture:
+        setErr(0);
         frame.pc = i + 1;
         break;
       case S.goToRecord: {
+        let nextIdx = currentIdx;
         if (p.location === 'calculation') {
           const n = Number(evalText(frame, String(p.calculation ?? ''), 'Go to Record/Request/Page'));
-          if (!Number.isInteger(n) || n < 1) throw notTier1('script-go-to-record', 'Go to Record/Request/Page calculation must give a record number >= 1');
+          if (!Number.isInteger(n) || n < 1) {
+            setErr(101, 'Record is missing');
+            frame.pc = i + 1;
+            break;
+          }
+          nextIdx = n - 1;
           out.navigateRecord = n;
-        } else out.navigateRecord = p.location === 'previous' ? 'prev' : (p.location as 'first' | 'last' | 'next');
-        contextChanged = true;
+        } else if (p.location === 'first') {
+          nextIdx = 0;
+          out.navigateRecord = 'first';
+        } else if (p.location === 'last') {
+          nextIdx = foundSet.length - 1;
+          out.navigateRecord = 'last';
+        } else if (p.location === 'previous') {
+          nextIdx = currentIdx - 1;
+          out.navigateRecord = 'prev';
+        } else if (p.location === 'next') {
+          nextIdx = currentIdx + 1;
+          out.navigateRecord = 'next';
+        }
+        if (nextIdx < 0 || nextIdx >= foundSet.length) {
+          setErr(101, 'Record is missing');
+          if (p.exitAfterLast && code.loopJump[i] >= 0) {
+            frame.pc = code.loopJump[i] + 1;
+            break;
+          }
+        } else {
+          currentIdx = nextIdx;
+          workingRecord = foundSet[currentIdx];
+          setErr(0);
+        }
         frame.pc = i + 1;
         break;
       }
@@ -831,16 +1268,43 @@ function runTier1(
       }
       case S.setField: {
         if (contextChanged) throw notTier1('script-step-after-context-navigation', 'Set Field after context-changing navigation is not supported natively');
-        if (!workingRecord) {
-          if (input.oversizedNoRecord) throw notTier1('script-oversized-record-unavailable', `Set Field: record ${input.recordId} could not be hydrated from oversized remote table`);
-          throw invalid('recordId is required to run a script that reads or writes record fields');
-        }
         const fieldId = p.field!.field!.id;
         const field = table.fields.find((f) => f.id === fieldId)!;
-        const val = evalIn(frame, String(p.calculation), `Set Field (${field.name})`);
-        out.setValues[String(field.id)] = calcValueToFieldInput(val, field.type, field.name);
-        workingRecord.values.set(field.id, [calcValueToNative(val, field.type)]);
-        out.hasSetField = true;
+        applySetField(frame, field, String(p.calculation));
+        frame.pc = i + 1;
+        break;
+      }
+      case S.setFieldByName: {
+        if (contextChanged) throw notTier1('script-step-after-context-navigation', 'Set Field By Name after context-changing navigation is not supported natively');
+        const rawTarget = evalText(frame, String(p.fieldName), 'Set Field By Name target').trim();
+        const sepIdx = rawTarget.indexOf('::');
+        const fieldName = sepIdx >= 0 ? rawTarget.slice(sepIdx + 2).trim() : rawTarget;
+        const field = table.fields.find((f) => f.name.toLowerCase() === fieldName.toLowerCase());
+        if (!field || field.kind !== 'normal' || field.type === 'container') {
+          setErr(102, `Field "${rawTarget}" is missing`);
+        } else {
+          applySetField(frame, field, String(p.calculation));
+        }
+        frame.pc = i + 1;
+        break;
+      }
+      case S.replaceFieldContents: {
+        if (contextChanged) throw notTier1('script-step-after-context-navigation', 'Replace Field Contents after context-changing navigation is not supported natively');
+        const fieldId = p.field!.field!.id;
+        const field = table.fields.find((f) => f.id === fieldId)!;
+        const savedRec = workingRecord;
+        const savedIdx = currentIdx;
+        for (let ri = 0; ri < foundSet.length; ri++) {
+          currentIdx = ri;
+          workingRecord = foundSet[ri];
+          const val = evalIn(frame, String(p.calculation), `Replace Field Contents (${field.name})`);
+          const inputVal = calcValueToFieldInput(val, field.type, field.name);
+          workingRecord.values.set(field.id, [calcValueToNative(val, field.type)]);
+          queueRecordUpdate(workingRecord, field.id, inputVal);
+        }
+        currentIdx = savedIdx;
+        workingRecord = savedRec;
+        setErr(0);
         frame.pc = i + 1;
         break;
       }
@@ -1050,6 +1514,66 @@ async function runResolved(
     globalVariables: exportGlobals(input.globals),
   };
 
+  // Commit batch multi-record script operations (New/Duplicate/Delete/Loop Set Field/Replace Field Contents).
+  if (o.batchOps.length > 0) {
+    let lastGen = o.generation;
+    let lastRecId = input.recordId;
+    let lastModId: number | null | undefined;
+    let lastValues: Record<string, string | number | null> | undefined;
+    for (const op of o.batchOps) {
+      if (op.kind === 'create') {
+        const res = await executeClientWrite(
+          s,
+          binding,
+          'create',
+          { tableId: op.tableId, values: op.values ?? {} },
+          ctx,
+          cancel,
+          drop,
+        );
+        lastGen = res.generation;
+        lastRecId = res.recordId;
+        lastModId = res.modId;
+        lastValues = res.values;
+      } else if (op.kind === 'update' && op.recordId !== undefined && op.values && Object.keys(op.values).length > 0) {
+        const res = await executeClientWrite(
+          s,
+          binding,
+          'update',
+          { tableId: op.tableId, recordId: op.recordId, values: op.values },
+          ctx,
+          cancel,
+          drop,
+          op.recordId,
+        );
+        lastGen = res.generation;
+        lastRecId = res.recordId;
+        lastModId = res.modId;
+        lastValues = res.values;
+      } else if (op.kind === 'delete' && op.recordId !== undefined) {
+        const res = await executeClientWrite(
+          s,
+          binding,
+          'delete',
+          { tableId: op.tableId, recordId: op.recordId },
+          ctx,
+          cancel,
+          drop,
+          op.recordId,
+        );
+        lastGen = res.generation;
+      }
+    }
+    return {
+      ...common,
+      generation: lastGen,
+      ...(lastRecId !== undefined ? { recordId: lastRecId } : {}),
+      ...(lastModId !== undefined ? { modId: lastModId } : {}),
+      ...(lastValues !== undefined ? { values: lastValues } : {}),
+      ...effects,
+    };
+  }
+
   // Commit buffered Set Field mutations atomically through the standard write pipeline (local or remote).
   if (o.hasSetField && Object.keys(o.setValues).length > 0) {
     if (input.recordId === undefined) throw new ClientError(400, 'invalid', 'recordId is required to commit Set Field changes');
@@ -1115,6 +1639,7 @@ export async function executeLayoutButtonScript(
 ): Promise<RunButtonScriptResult> {
   const layoutId = parseIntArg(body.layoutId, 'layoutId', 1);
   const objectId = parseIntArg(body.objectId, 'objectId', 1);
+  const viewId = typeof body.viewId === 'string' && body.viewId.trim() ? body.viewId.trim() : undefined;
   const recordId = body.recordId !== undefined ? parseIntArg(body.recordId, 'recordId', 1) : undefined;
   const expectedModId = body.expectedModId !== undefined ? parseIntArg(body.expectedModId, 'expectedModId', 0) : undefined;
   const globals = sanitizeGlobalVariables(body.globalVariables);
@@ -1124,6 +1649,7 @@ export async function executeLayoutButtonScript(
     binding,
     {
       origin: { layoutId, objectId },
+      ...(viewId !== undefined ? { viewId } : {}),
       ...(recordId !== undefined ? { recordId } : {}),
       ...(expectedModId !== undefined ? { expectedModId } : {}),
       ...(body.transactionId !== undefined ? { transactionId: body.transactionId } : {}),
@@ -1188,12 +1714,13 @@ export async function executeTriggerScript(
     if (layoutId === undefined) return { executed: false, reason: 'no-trigger' };
   }
   const contextLayout = layoutId;
+  const viewId = typeof body.viewId === 'string' && body.viewId.trim() ? body.viewId.trim() : undefined;
 
   try {
     return await runResolved(
       s,
       binding,
-      { origin: { layoutId: contextLayout, trigger }, ...(recordId !== undefined ? { recordId } : {}), globals },
+      { origin: { layoutId: contextLayout, trigger }, ...(viewId !== undefined ? { viewId } : {}), ...(recordId !== undefined ? { recordId } : {}), globals },
       (snap) => {
         let scriptId: number | undefined;
         let parameterFormula: string | undefined;

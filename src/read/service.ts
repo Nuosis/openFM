@@ -1329,6 +1329,15 @@ export class ReadService {
     return evaluated.data;
   }
 
+  getViewFoundIds(scope: string, viewId: string, generation: number): readonly number[] | undefined {
+    try {
+      const v = this.store.get(viewId, scope, generation);
+      return [...v.foundIds];
+    } catch {
+      return undefined;
+    }
+  }
+
   discardScope(scope: string): void {
     this.store.discardScope(scope);
   }

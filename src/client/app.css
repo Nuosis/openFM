@@ -143,13 +143,21 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .fm-portal-count { position: sticky; float: right; bottom: 2px; right: 2px; margin-top: -18px; background: rgba(32,36,40,.75); color: #fff; border-radius: 8px; padding: 0 6px; font-size: 10px; line-height: 16px; }
 .fm-more { position: absolute; background: #f4f5f7; color: #222; border-color: #c9cdd2; font-size: 12px; }
 .fm-more-static { position: static; margin: 6px; }
-.fm-table-wrap { position: absolute; overflow: auto; background: #fff; }
-.fm-table { border-collapse: collapse; font-size: 12px; color: #222; }
-.fm-table th, .fm-table td { border: 1px solid #d5d9de; padding: 3px 6px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-.fm-table th { background: #eef0f2; font-weight: 600; position: sticky; top: 0; }
+.fm-table-wrap { position: absolute; overflow: auto; background: #fff; width: 100%; }
+.fm-table-wrap.fm-table-flow { position: relative; width: 100%; overflow-x: auto; overflow-y: visible; }
+.fm-table { border-collapse: collapse; font-size: 12px; color: #222; width: 100%; }
+.fm-table th, .fm-table td { border: 1px solid #d5d9de; padding: 3px 6px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; text-align: left; vertical-align: middle; }
+.fm-table th { background: #eef0f2; font-weight: 600; position: sticky; top: 0; z-index: 2; }
+.fm-table th.fm-th-sortable { cursor: pointer; user-select: none; }
+.fm-table th.fm-th-sortable:hover { background: #e1e6ec; }
 .fm-table .fm-rowhead { color: #777; text-align: right; width: 36px; }
-.fm-table tr.fm-current td { background: #dbe9ff; }
+.fm-table tr.fm-current td { background: #dbe9ff !important; }
 .fm-table tbody tr { cursor: default; }
+.fm-table-cell-edit { width: 100%; min-width: 72px; border: 1px solid transparent; background: transparent; color: inherit; font: inherit; padding: 1px 3px; border-radius: 2px; }
+.fm-table-cell-edit:hover { border-color: #c5ccd4; background: rgba(255,255,255,0.7); }
+.fm-table-cell-edit:focus { outline: 2px solid #1f6feb; border-color: #1f6feb; background: #fff; }
+.fm-table-cell-edit.fm-dirty { border-color: #d97706; background: #fffbeb; }
+.fm-table-container { max-height: 36px; display: inline-flex; align-items: center; gap: 4px; }
 
 /* ---- design inspector (shell chrome) ---- */
 .work-body { flex: 1; min-height: 0; display: flex; }

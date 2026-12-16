@@ -1167,6 +1167,61 @@ function env(): RenderEnv | undefined {
     uploadContainer,
     clearContainer,
     loadChart: (obj: any, recordId?: number) => void fetchChartData(file, view, obj, recordId),
+    sortByField: (fieldId: number) => {
+      const cur = view.sort?.[0];
+      const nextDir: 'asc' | 'desc' = cur?.fieldId === fieldId && cur.direction === 'asc' ? 'desc' : 'asc';
+      void runView(view, view.find, [{ fieldId, direction: nextDir }], { sortOnly: true });
+    },
+    runNavAction: (nav: any) => {
+      switch (nav?.kind) {
+        case 'new-record':
+          if (file.writable && view.model.tableId !== undefined) ui.newRecBtn?.click();
+          else notice('This file is read-only.');
+          break;
+        case 'duplicate-record':
+          if (file.writable) ui.dupRecBtn?.click();
+          else notice('This file is read-only.');
+          break;
+        case 'delete-record':
+          if (file.writable) ui.delRecBtn?.click();
+          else notice('This file is read-only.');
+          break;
+        case 'go-to-record':
+          if (nav.location === 'first') select(0);
+          else if (nav.location === 'previous') select(Math.max(0, view.index - 1));
+          else if (nav.location === 'next') select(Math.min(view.records.length - 1, view.index + 1));
+          else if (nav.location === 'last') void jumpToRecord('last');
+          break;
+        case 'enter-find':
+          togglePanel('find');
+          break;
+        case 'show-all':
+          void runView(view, null, view.sort, { showAll: true });
+          break;
+        case 'omit-record':
+          ui.omitRecBtn?.click();
+          break;
+        case 'show-omitted':
+          ui.showOmittedBtn?.click();
+          break;
+        case 'view-as': {
+          const order: ViewAsMode[] = ['form', 'list', 'table'];
+          const cur: ViewAsMode = view.viewAs ?? view.model.view ?? 'form';
+          const next: ViewAsMode = nav.view === 'cycle' ? order[(order.indexOf(cur) + 1) % order.length] : nav.view;
+          view.viewAs = next;
+          render();
+          break;
+        }
+        case 'commit-record':
+          void saveCurrentRecord();
+          break;
+        case 'revert-record':
+          view.draft.clear();
+          view.draftRecordId = undefined;
+          render();
+          break;
+      }
+    },
   };
 }
 
@@ -1879,9 +1934,11 @@ async function fireTrigger(trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnR
   if (!file || triggerDepth >= 3) return;
   triggerDepth++;
   try {
+    const activeViewId = state.view?.layoutId === layoutId ? state.view.viewId : undefined;
     const res = await api.runTriggerScript(file.id, {
       trigger,
       layoutId,
+      ...(activeViewId ? { viewId: activeViewId } : {}),
       ...(recordId !== undefined ? { recordId } : {}),
       globalVariables: file.globalVariables,
     });
@@ -1918,6 +1975,7 @@ async function executeButtonScript(obj: any, recordId?: number, rethrow = false)
     const res = await api.runButtonScript(file.id, {
       layoutId: view.layoutId,
       objectId: obj.id,
+      ...(view.viewId ? { viewId: view.viewId } : {}),
       ...(rec ? { recordId: rec.recordId, expectedModId: rec.modId } : {}),
       globalVariables: file.globalVariables,
     });

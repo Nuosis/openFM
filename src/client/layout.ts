@@ -68,6 +68,10 @@ export interface RenderEnv {
   clearContainer?: (tableId: number, recordId: number, fieldId: number, repetition: number) => void;
   /** Load evaluated chart data from the server for a supported chart object. */
   loadChart?: (obj: any, recordId?: number) => void;
+  /** Execute a single-step client navigation/record action button (New/Delete/Duplicate/GoTo/ShowAll/Commit/etc.). */
+  runNavAction?: (nav: any, recordId?: number) => void;
+  /** Toggle ascending/descending sort on a field from Table mode column headers. */
+  sortByField?: (fieldId: number) => void;
 }
 
 const REASONS: Record<string, string> = {
@@ -726,6 +730,14 @@ function buttonAction(obj: any, rec: RecordData | undefined, env: RenderEnv): { 
   const nav = a.navigation;
   if (nav?.kind === 'layout') return env.navigateLayout ? { run: () => env.navigateLayout!(nav.layoutId) } : { reason: 'navigation-unavailable' };
   if (nav?.kind === 'related') return env.openRelated ? { run: () => env.openRelated!(obj, rec?.recordId) } : { reason: 'navigation-unavailable' };
+  if (nav?.kind === 'close-popover') {
+    return { run: () => { env.view.tabs.clear(); env.rerender(); }, title: 'Close Popover' };
+  }
+  if (nav) {
+    return env.runNavAction
+      ? { run: () => env.runNavAction!(nav, rec?.recordId), title: a.step || nav.kind }
+      : { reason: 'navigation-unavailable' };
+  }
   return { reason: 'script-action-not-run' };
 }
 
@@ -1119,7 +1131,7 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   canvas.style.width = `${width}px`;
   // Right-anchored objects follow the window: the canvas fills the available width, never narrower than the layout.
   const allObjects = walk(model.objects);
-  const stretch = activeView !== 'table' && hasRightAnchor(allObjects);
+  const stretch = activeView === 'table' || hasRightAnchor(allObjects);
   const stretchBottom = activeView === 'form' && hasBottomAnchor(allObjects);
   if (stretch) {
     canvas.style.width = '100%';
@@ -1175,10 +1187,30 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   }
   if (activeView === 'table') {
     const grid = renderTable(env, byPart.get(body) ?? []);
-    grid.style.top = `${y}px`;
+    if (before.length === 0 && after.length === 0) {
+      // Pure table view: flow naturally so height never clips tall rows or leaves dead whitespace.
+      grid.classList.add('fm-table-flow');
+      canvas.style.height = 'auto';
+      canvas.style.overflow = 'visible';
+      canvas.append(grid);
+      return canvas;
+    }
+    grid.classList.add('fm-table-flow');
+    grid.style.marginTop = `${y}px`;
     canvas.append(grid);
-    y += Math.max(body.height, 28 * (env.view.records.length + 2));
-    grid.style.height = `${Math.max(body.height, 28 * (env.view.records.length + 2))}px`;
+    for (const p of after) {
+      const bandWrap = h('div', { class: 'fm-table-after-band' });
+      bandWrap.style.position = 'relative';
+      bandWrap.style.height = `${p.height}px`;
+      const bandEl = partBand(p, 0, width, stretch);
+      if (isGrandSummary(p)) bandEl.classList.add('fm-grand-summary');
+      bandWrap.append(bandEl);
+      drawObjects(bandWrap, byPart.get(p) ?? [], isGrandSummary(p) ? withGrandSummaries(rec, env) : rec, env, 0, p.top);
+      canvas.append(bandWrap);
+    }
+    canvas.style.height = 'auto';
+    canvas.style.overflow = 'visible';
+    return canvas;
   } else {
     const rows = env.view.records.length || 1;
     const recs = env.view.records;
@@ -1220,54 +1252,161 @@ export function renderLayout(env: RenderEnv): HTMLElement {
   return canvas;
 }
 
-/** Table view: one column per field object of the body, in tab order then left to right. */
+/** Collect field objects for Table view columns, excluding fields nested inside portals or popovers. */
+function collectTableFields(objects: any[] | undefined): any[] {
+  const out: any[] = [];
+  const visit = (list: any[] | undefined) => {
+    for (const o of list ?? []) {
+      if (o.kind === 'portal' || o.kind === 'popover' || o.kind === 'popover-button') continue;
+      if (o.kind === 'field' && o.binding && !(o.hide?.kind === 'constant' && o.hide.hidden)) out.push(o);
+      else if (o.children?.length) visit(o.children);
+    }
+  };
+  visit(objects);
+  return out;
+}
+
+/** Table view: one column per body field (excluding portal children), inline editable, sortable headers. */
 function renderTable(env: RenderEnv, bodyObjects: any[]): HTMLElement {
   const order = new Map<number, number>((env.view.model.tabOrder ?? []).map((id: number, i: number) => [id, i]));
-  const cols = walk(bodyObjects).filter((o) => o.kind === 'field' && o.binding && !(o.hide?.kind === 'constant' && o.hide.hidden))
+  let cols = collectTableFields(bodyObjects)
     .sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9) || a.bounds.left - b.bounds.left || a.bounds.top - b.bounds.top);
+  // Fallback for blank/utility layouts with no field objects in the body: synthesize columns from base table fields.
+  if (cols.length === 0 && env.view.model.tableId !== undefined) {
+    const tbl = env.file.tables.find((t) => t.id === env.view.model.tableId);
+    cols = (tbl?.fields ?? [])
+      .filter((f: any) => f.kind !== 'summary')
+      .map((f: any) => ({
+        id: -f.id,
+        kind: 'field',
+        bounds: { left: 0, top: 0, right: 160, bottom: 24 },
+        binding: { occurrenceId: env.view.model.occurrenceId, fieldId: f.id, capability: { status: 'supported' } },
+        display: 'edit',
+        syntheticTableCol: true,
+      }));
+  }
+  const activeSort = env.view.sort?.[0];
   const wrap = h('div', { class: 'fm-table-wrap' });
-  wrap.style.left = '0px';
-  wrap.style.width = '100%';
   const table = h('table', { class: 'fm-table' });
   const head = h('tr', {}, h('th', { scope: 'col', class: 'fm-rowhead', 'aria-label': 'Record' }));
-  for (const c of cols) head.append(h('th', { scope: 'col', 'data-object-id': c.id, text: fieldLabel(env.file, c.binding, c.binding.occurrenceId !== env.view.model.occurrenceId) }));
+  for (const c of cols) {
+    const label = fieldLabel(env.file, c.binding, c.binding.occurrenceId !== env.view.model.occurrenceId);
+    const sameOcc = c.binding.occurrenceId === env.view.model.occurrenceId;
+    const sortable = sameOcc && !!env.sortByField;
+    const isSorted = sortable && activeSort?.fieldId === c.binding.fieldId;
+    const arrow = isSorted ? (activeSort.direction === 'desc' ? ' ▼' : ' ▲') : '';
+    const th = h('th', {
+      scope: 'col',
+      'data-object-id': c.id,
+      'data-field-id': c.binding.fieldId,
+      ...(sortable ? { class: 'fm-th-sortable', title: `Sort by ${label}` } : {}),
+      ...(isSorted ? { 'aria-sort': activeSort.direction === 'desc' ? 'descending' : 'ascending' } : {}),
+      text: `${label}${arrow}`,
+    });
+    if (sortable) {
+      th.addEventListener('click', (e: Event) => {
+        e.stopPropagation();
+        env.sortByField!(c.binding.fieldId);
+      });
+    }
+    head.append(th);
+  }
   table.append(h('thead', {}, head));
   const tbody = h('tbody');
   env.view.records.forEach((r, i) => {
-    const tr = h('tr', { class: i === env.view.index ? 'fm-current' : '', 'data-record-id': r.recordId, onclick: () => env.select(i) }, h('td', { class: 'fm-rowhead', text: String(i + 1) }));
-    if (i === env.view.index) tr.setAttribute('aria-current', 'true');
+    const isCurrent = i === env.view.index;
+    const tr = h('tr', { class: isCurrent ? 'fm-current' : '', 'data-record-id': r.recordId, onclick: () => env.select(i) }, h('td', { class: 'fm-rowhead', text: String(i + 1) }));
+    if (isCurrent) tr.setAttribute('aria-current', 'true');
     for (const c of cols) {
-      const v = valueOf(r, c);
-      const td = h('td', { 'data-object-id': c.id });
-      const p = presentationOf(c, r);
+      const v = c.syntheticTableCol ? (r.cells?.[`f:${c.binding.fieldId}`] ?? r.fields?.[c.binding.fieldId]) : valueOf(r, c);
+      const td = h('td', { 'data-object-id': c.id, 'data-field-id': c.binding.fieldId });
+      const p = c.syntheticTableCol ? { visible: true, obj: c, failure: undefined } : presentationOf(c, r);
+      const boundTableId = env.file.occurrenceTables.get(c.binding.occurrenceId);
+      const boundField = boundTableId !== undefined ? env.file.tables.find((t) => t.id === boundTableId)?.fields?.find((f: any) => f.id === c.binding.fieldId) : undefined;
       if (!p.visible) {
         // not positively visible for this record: nothing shown
       } else if (v === undefined && c.binding.capability?.status !== 'supported') {
         td.classList.add('fm-field-na');
         td.title = reasonText(c.binding.capability?.reason);
         td.textContent = '⚠';
+      } else if (boundField?.type === 'container' || (v && typeof v === 'object' && (v as any).type === 'container')) {
+        const ref = v && typeof v === 'object' && (v as any).value && typeof (v as any).value === 'object' ? (v as any).value : undefined;
+        const tId = ref?.tableId ?? boundTableId ?? 0;
+        const rId = ref?.recordId ?? r.recordId;
+        const fId = ref?.fieldId ?? c.binding.fieldId;
+        const rep = ref?.repetition ?? c.binding.repetition ?? 1;
+        const ctrl = renderContainerControl({
+          value: v as any,
+          tableId: tId,
+          recordId: rId,
+          fieldId: fId,
+          repetition: rep,
+          label: fieldLabel(env.file, c.binding),
+          previewUrl: env.containerUrl && rId > 0 && tId > 0 && fId > 0 ? env.containerUrl({ tableId: tId, recordId: rId, fieldId: fId, repetition: rep }) : undefined,
+          downloadUrl: env.containerDownloadUrl && rId > 0 && tId > 0 && fId > 0 ? env.containerDownloadUrl({ tableId: tId, recordId: rId, fieldId: fId, repetition: rep }) : undefined,
+          writable: !!env.file.writable && !boundField?.global && rId > 0 && tId > 0 && fId > 0,
+          onUpload: env.uploadContainer ? (f) => env.uploadContainer!(tId, rId, fId, rep, f) : undefined,
+          onClear: env.clearContainer ? () => env.clearContainer!(tId, rId, fId, rep) : undefined,
+        });
+        ctrl.classList.add('fm-table-container');
+        td.append(ctrl);
       } else {
-        // Same validated style path as form objects: text properties and fill of the field's (possibly
-        // conditional) style, then the formatting-failure mark.
         const self = stylePart(p.obj.resolvedStyle, 'self');
         applyText(td, self);
         applyText(td, stylePart(p.obj.resolvedStyle, 'text'));
-        applyFill(td, self);
-        const s = show(v, c.format?.number);
-        if (s.ok) {
-          let text = s.text;
-          const list = listEntries(env, c.valueListId);
-          if (list?.status === 'ready') text = list.entries.find((e) => !e.separator && e.value === rawText(v))?.display ?? text;
-          td.textContent = text;
-          if (s.notice) {
-            td.title = reasonText(s.notice);
-            td.dataset.notice = s.notice;
-            td.append(h('span', { class: 'fm-cell-mark', 'aria-hidden': 'true', text: ' ⚠' }));
-          }
+        // Preserve active-row highlight on current row instead of clobbering it with an inline cell fill.
+        if (!isCurrent) applyFill(td, self);
+        const editable = editTarget(c, r, env, v);
+        const display = c.display ?? 'edit';
+        const list = listEntries(env, c.valueListId);
+        const choice = display === 'checkbox' || display === 'radio' || display === 'dropdown' || display === 'popup';
+        if (editable && choice && list?.status === 'ready') {
+          const ctrl = choiceControl(c, editable, list, env, fieldLabel(env.file, c.binding));
+          ctrl.classList.add('fm-table-cell-edit');
+          ctrl.addEventListener('click', (e: Event) => { e.stopPropagation(); if (!isCurrent) env.select(i); });
+          td.append(ctrl);
+        } else if (editable && (display === 'edit' || display === 'dropdown' || display === 'popup' || display === 'calendar')) {
+          const inp = h('input', {
+            type: 'text',
+            class: `fm-table-cell-edit${editable.dirty ? ' fm-dirty' : ''}${editable.isGlobal ? ' fm-global-edit' : ''}`,
+            'aria-label': fieldLabel(env.file, c.binding),
+            'data-field-id': String(editable.fieldId),
+            'data-record-id': String(editable.recordId),
+            autocomplete: 'off',
+            spellcheck: 'false',
+          }) as HTMLInputElement;
+          inp.value = editable.current;
+          inp.addEventListener('focus', () => { if (env.view.index !== i) env.select(i); });
+          inp.addEventListener('click', (e: Event) => e.stopPropagation());
+          inp.addEventListener('input', () => editable.write(inp.value, inp));
+          inp.addEventListener('blur', () => {
+            if (editable.isGlobal || (env.view.draftRecordId === editable.recordId && env.view.draft.size > 0)) {
+              editable.save();
+            }
+          });
+          inp.addEventListener('keydown', (e: KeyboardEvent) => {
+            if (e.key === 'Enter' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's')) {
+              e.preventDefault();
+              editable.save();
+            }
+          });
+          td.append(inp);
         } else {
-          td.classList.add('fm-field-na');
-          td.title = reasonText(s.reason);
-          td.textContent = '⚠';
+          const s = show(v, c.format?.number);
+          if (s.ok) {
+            let text = s.text;
+            if (list?.status === 'ready') text = list.entries.find((e) => !e.separator && e.value === rawText(v))?.display ?? text;
+            td.textContent = text;
+            if (s.notice) {
+              td.title = reasonText(s.notice);
+              td.dataset.notice = s.notice;
+              td.append(h('span', { class: 'fm-cell-mark', 'aria-hidden': 'true', text: ' ⚠' }));
+            }
+          } else {
+            td.classList.add('fm-field-na');
+            td.title = reasonText(s.reason);
+            td.textContent = '⚠';
+          }
         }
         if (p.failure) {
           td.dataset.formatting = p.failure.status;
