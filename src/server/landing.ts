@@ -237,7 +237,7 @@ function renderLandingHtml(): string {
         <a class="button primary" href="#local">Start free ↓</a>
         <a class="button" href="/portal/">Get hosted access →</a>
       </div>
-      <small>Full MCP runs locally for free. No openFM sign-in.</small>
+      <small>Full openADK runs locally for free. No openFM sign-in.</small>
       <svg class="signal" viewBox="0 0 1600 720" preserveAspectRatio="none" aria-hidden="true">
         <defs>
           <linearGradient id="light"><stop stop-color="#226cff" stop-opacity="0"/><stop offset=".22" stop-color="#328dff"/><stop offset=".5" stop-color="#6cdeff"/><stop offset=".8" stop-color="#328dff"/><stop offset="1" stop-color="#226cff" stop-opacity="0"/></linearGradient>
@@ -335,16 +335,16 @@ function renderLandingHtml(): string {
       <h2>Run it yourself or <span>let us host it.</span></h2>
       <div class="plans">
         <div class="plan" id="local">
-          <div class="tag">Local ADK</div>
+          <div class="tag">Local openADK</div>
           <h3>On your computer</h3>
-          <p>Run the full openFM kit, including its MCP server, on your computer. Paste the setup prompt into your coding agent to get connected.</p>
+          <p>Run the full openADK locally on your computer. Paste the setup prompt into your coding agent to get connected.</p>
           <div class="price"><b>Free</b></div>
           <p class="terms">No openFM account or sign-in required.</p>
           <button class="button" type="button" id="copy" hidden>Copy setup prompt <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="6" y="6" width="10" height="10" rx="2"/><path d="M3 12H2V2h10v1"/></svg></button>
           <div id="feedback" role="status"></div>
           <details id="preview">
             <summary>Read the setup prompt</summary>
-            <textarea id="prompt" aria-label="Free local MCP setup prompt" readonly rows="10">Set up the full openFM MCP server locally on my computer. I don’t need an openFM account. Check the project instructions at https://github.com/Nuosis/openFM and the requirements for my operating system. Explain what needs installing and ask before making changes to my computer.
+            <textarea id="prompt" aria-label="Free local openADK setup prompt" readonly rows="10">Set up the full openADK (openFM MCP server) locally on my computer. I don’t need an openFM account. Check the project instructions at https://github.com/Nuosis/openFM and the requirements for my operating system. Explain what needs installing and ask before making changes to my computer.
 
 Ask which FileMaker file I want to work on and how it is hosted. Connect to my actual file using the supported method and my FileMaker permissions. If FileMaker Server hosts it, use the server connection, never direct disk access. For local file access, confirm exclusive access first. Keep passwords out of chat.
 
@@ -352,7 +352,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
           </details>
         </div>
         <div class="plan hosted" id="remote">
-          <div class="tag">${offer?.label ?? 'Hosted MCP'}</div>
+          <div class="tag">${offer?.label ?? 'Hosted openADK'}</div>
           <h3>From anywhere</h3>
           <p>Connect to a hosted openFM server from any remote MCP client. Use your phone, web browser or laptop without running openFM yourself.</p>
           ${offer ? `<div class="price"><b>$100</b> ${offer.period}</div>
@@ -373,7 +373,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
           <p>Yes. openFM works directly with your real .fmp12 file. Start by asking your agent to explain what it finds. Before edits, confirm you have a current backup and ask to review the proposed changes.</p>
         </details>
         <details>
-          <summary>Why pay if the full MCP server is free?</summary>
+          <summary>Why pay if openADK is free?</summary>
           <p>You’re paying for hosting, not extra tools. With local setup, your computer runs openFM. With hosted access, we run it for you so your agent can connect even when that computer is off.</p>
         </details>
         <details>
