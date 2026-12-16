@@ -127,15 +127,23 @@ You can connect an agent harness to your local server in either of two ways:
 
 #### Option A: Direct Streamable HTTP MCP (`POST /mcp`)
 
-Mint a per-file Bearer token against a native FileMaker account using `POST /api/client/v1/agent-token`:
+Mint a per-file Bearer token against a native FileMaker account using `POST /api/client/v1/agent-token` (for a locally hosted `.fmp12` file, or pass `"kind":"fms-wire"` with `"host"` and `"file"` to bind a live remote FileMaker Server file over port 5003):
 
 ```bash
+# Local hosted .fmp12 file
 curl --cacert runtime/tls/ca.pem -X POST https://127.0.0.1:7443/api/client/v1/agent-token \
   -H "Content-Type: application/json" \
   -d '{"database":"MyApp","account":"Admin","password":"<your-fm-password>"}'
+
+# Or bind a live remote FileMaker Server file over port 5003 (fms-wire)
+curl --cacert runtime/tls/ca.pem -X POST https://127.0.0.1:7443/api/client/v1/agent-token \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"fms-wire","host":"fms.example.com","file":"MyApp","account":"Admin","password":"<your-fm-password>"}'
 ```
 
-The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to that single database and native FileMaker principal. Point your Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `https://127.0.0.1:7443/mcp` (JSON-RPC 2.0, protocol `2025-06-18` / `2025-03-26`, JSON responses only — no SSE stream, no query parameters, and browser `Origin` headers are rejected):
+The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to that single database and native FileMaker principal. Revoke a token early anytime with `DELETE /api/client/v1/agent-token` using the same `Authorization: Bearer <accessToken>` header.
+
+Point your Streamable HTTP MCP client (Claude Code, Codex, Cursor, etc.) at `https://127.0.0.1:7443/mcp` (JSON-RPC 2.0, protocol `2025-06-18` / `2025-03-26`, JSON responses only — no SSE stream, no query parameters, and browser `Origin` headers are rejected):
 
 ```json
 {
@@ -171,15 +179,16 @@ The agent can then work on that file directly using `openfm schema`, `openfm que
 `tools/list` dynamically exposes only the tools permitted for the signed-in FileMaker account:
 
 - **Read (all authorized accounts):** `get_capabilities`, `list_databases`, `inspect_schema`, `list_layouts`, `describe_layout`, `query_records`, `read_portal`, `read_value_list`
-- **Design inspection (`[Full Access]`):** `inspect_definition`, `inspect_calculation`, `inspect_script`, `list_scripts`, `evaluate_stored_calculation`
-- **Record writes (write-admitted on writable DB):** `create_record`, `update_record`, `delete_record`
-- **Native design writes (`[Full Access]` on writable DB):** `add_table`, `add_field`, `update_field_options`, `add_table_occurrence`, `add_relationship`, `set_field_calculation`, `upsert_script`, `upsert_layout_object`, `apply_design_transaction`
+- **UI Navigation & Live Browser Co-Pilot (all authorized accounts):** `ui_list_windows`, `ui_get_state`, `ui_open_layout`, `ui_find`, `ui_go_to_record`, `ui_click_button`, `ui_set_view_as`, `ui_set_global`, `ui_open_workspace`, `ui_close_window` (runs headless or steers an open `/app/` browser window when the **Agent** toggle is enabled, with live layout cache hot-reload)
+- **Design inspection, DDR & verification (`[Full Access]`):** `inspect_definition`, `inspect_calculation`, `inspect_script`, `list_scripts`, `evaluate_stored_calculation`, `verify_design_state`, `preview_design_transaction`, `export_solution_ddr`, `analyze_solution`
+- **Record writes & remote runtime (write-admitted on writable DB):** `create_record`, `update_record`, `delete_record` (local), plus `run_script`, `remote_create_record`, `remote_update_record`, `remote_delete_record` (remote FMS)
+- **Native design writes (`[Full Access]` on writable local `.fmp12` or live remote FMS):** full schema/graph/relationship/value-list CRUD, calculation/auto-enter/validation/lookup setters, full script/layout/object/part/theme authoring, custom functions, file options, external data sources, container directories, custom menus, Security (`upsert_account`, `upsert_privilege_set`, `upsert_extended_privilege`), and atomic `apply_design_transaction`
 
 ### Alpha notes
 
-- **Token lifetime:** Agent tokens are short-lived and stored in memory only (60-minute default lifetime, 30-minute idle timeout; server restarts invalidate active tokens; no OAuth or refresh flow yet).
-- **One token per database:** Each token is scoped to a single hosted `.fmp12` database and native FileMaker account.
-- **Generation pinning:** Writes performed through the same MCP session advance its generation automatically. If another client (PWA, OData, or another MCP session) writes to the file, the next MCP call returns `410` stale and revokes the token — re-mint a token (or use the CLI) to reconnect.
+- **Token lifetime:** Agent tokens are short-lived and stored in memory only (60-minute default lifetime, 30-minute idle timeout; server restarts invalidate active tokens; revoke early via `DELETE /api/client/v1/agent-token`; no OAuth or refresh flow yet).
+- **One token per database:** Each token is scoped to a single local `.fmp12` database or live remote FileMaker Server file (`fms-wire`) and one native FileMaker account.
+- **Generation pinning & hot-reload:** Local writes performed through the same MCP session advance its generation automatically (external writes to local files return `410` stale — re-mint to reconnect). On remote `fms-wire` connections, MCP design writes mark sibling browser bindings dirty so open layouts hot-reload without closing and reopening the file.
 
 ---
 
