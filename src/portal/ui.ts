@@ -239,6 +239,7 @@ export function renderPortalHtml(): string {
       <div style="text-align:center;font-size:13px;color:var(--muted);">
         <a href="/">&larr; Back to openFM</a>
       </div>
+      <p style="margin:0;text-align:center;font-size:11.5px;line-height:1.5;color:#64748b;">FileMaker and Claris are registered trademarks of Claris International Inc. openFM is an independent project and is not affiliated with, endorsed by, or sponsored by Claris International Inc. or Apple Inc.</p>
     </div>
   </div>
 

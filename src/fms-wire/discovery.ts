@@ -1,6 +1,6 @@
 // Native FileMaker Server file discovery via RCGetFileList (opcode 0x4d).
 // Verified live against FileMaker Server 21.1.1 and FileMaker Server 26.0.3 (with database filtering enabled).
-// Grounded in DBEngine.framework disassembly:
+// FileMaker Server port-5003 file-list discovery wire protocol.
 //   RCGetFileList::RCGetFileList @ 0xe6b444 initializes the 20-byte PasswordHash to 0x63 ('c') repeated;
 //   RCGetFileList::Call @ 0xdc0764 sets version (0x2b0) = 7;
 //   RCGetFileList::PerformPopAddition @ 0xdc46a8 pops u16(version), u16(flags), unistring, account, password, extension, NT auth.

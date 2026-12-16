@@ -390,6 +390,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
         </details>
       </div>
     </section>
+    <p style="margin:36px 0 0;padding-top:20px;border-top:1px solid rgba(148,163,184,.16);color:#64748b;font-size:12px;line-height:1.6;">FileMaker and Claris are registered trademarks of Claris International Inc. openFM is an independent project and is not affiliated with, endorsed by, or sponsored by Claris International Inc. or Apple Inc.</p>
   </main>
   <script>${COPY_SCRIPT}</script>
 </body>

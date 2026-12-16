@@ -1,5 +1,5 @@
 // Outbound CORBA/GIOP 1.2 client for FileMaker's IDL:RCFMP12:1.0 interface.
-// Object key and method shapes grounded in filemaker-reader/docs/fms-rea-findings.md & server/server.mjs.
+// Remote FileMaker Server GIOP/CDR interface definitions and object key framing.
 import { CdrReader, decodeMachineInfo, encodeMachineInfo } from './cdr.ts';
 import { FmsWireError } from './errors.ts';
 import { encodeGiopRequest, GIOP_MSG, GIOP_REPLY_STATUS, parseGiopReply } from './giop.ts';

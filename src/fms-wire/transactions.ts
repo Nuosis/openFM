@@ -1,12 +1,12 @@
 // FileMaker 20-byte transaction header + reverse-stack reader/writer for RCFMP12::Perform.
-// Grounded in filemaker-reader/docs/fms-rea-findings.md and server/server.mjs.
+// Wire transaction framing and lock-path encoding for FileMaker Server interoperability.
 import { FmsWireError, mapFmErrorCode } from './errors.ts';
 import type { FmsDownloadResult, FmsLoginResult, FmsOpenFileResult, FmsUploadActionMode, FmsUploadResult } from './types.ts';
 
 export const TX_HEADER_BYTES = 20;
 /**
  * Maximum HBAM targetKey length safe for RCUploadWithLock (0x5b).
- * Grounded in DBEngine.framework disassembly of `DBLockPathObj::DBLockPathObj(int, HBAbstractKey const&, int)`:
+ * Lock-path object encoding for native wire requests:
  * the inline lock path key at offset +0x14 is `HBKey<31>` (32 bytes total including length prefix).
  * Sending a key > 31 bytes via 0x5b overflows `DBLockPathObj` and crashes `fmserverd`; keys > 31 bytes
  * (such as collation-weight name index kvlong keys) MUST use `RCUploadToHost` (0x0d, `withLock: false`).
@@ -240,7 +240,7 @@ export function decodeDownloadReply(replyBuf: Buffer): FmsDownloadResult {
 
 /**
  * Encode RCUploadWithLock (0x5b) or RCUploadToHost (0x0d) request body.
- * Grounded in DBEngine.framework disassembly of RCUploadDownload::Perform,
+ * Upload/download wire transaction framing for catalog and record synchronization:
  * RCUploadToHost::PerformPopAddition, and RCUploadWithLock::PerformBeforeUpload.
  */
 export function encodeUploadRequest(params: {

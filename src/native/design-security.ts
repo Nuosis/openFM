@@ -29,7 +29,7 @@
 // byte 1 = default field access, 1 none / 2 view only / 3 modifiable. A "custom" set stores 00 01 at set level (new
 // tables: no access) and one entry per base table under child 5. Per-field bytes: 1 none, 2 view only, 3 modifiable.
 //
-// Integrity CRCs (DBEngine 19.6.3 arm64 disassembly, reproduced byte for byte on every member of every fixture):
+// Integrity CRCs for native .fmp12 security catalog compatibility:
 //   all are MD5; HBAbstractKey::UpdateCRC feeds the in-memory key [length][bytes] (a key n is [02 01 n]); unistrings
 //   are fed as UTF-16BE code units.
 //   account   = MD5( seed, key(id), k2[0] or 00, name, k6[0..31) if present, k3 text, [len]k10, [len]k11 )

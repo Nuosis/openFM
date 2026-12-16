@@ -330,7 +330,7 @@ function pathStartsWith(path: readonly Buffer[], prefix: readonly Buffer[]): boo
 }
 
 /**
- * Compile `CatalogEdit[]` into a 100% non-destructive, crash-proof wire upload plan grounded in `DBEngine.framework`:
+ * Compile `CatalogEdit[]` into a non-destructive wire upload plan for FileMaker Server interoperability:
  *  - Every `put` compiles to `actionMode=1` (`HBPosition::Put` -> `HBAMSlot::S_Put` -> `InsertAt` + `ForwardSchemaChanges`),
  *    which creates brand-new intermediate hierarchy paths automatically and updates existing leaves non-destructively.
  *  - Never emits `actionMode=2` or `actionMode=3` (`S_SlotUnpack` / `PutAnchor`), both of which crashed `fmserverd` on FMS 26.0.3.
