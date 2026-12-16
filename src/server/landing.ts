@@ -77,8 +77,8 @@ function renderLandingHtml(): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>openFM — An Agentic Development Kit for FileMaker</title>
-  <meta name="description" content="Build in your real FileMaker file with openFM, a source-available Agentic Development Kit (ADK). Connect your agent through MCP, free locally or hosted for access anywhere.">
+  <title>openFM — openADK, openHosting &amp; openClient for .fmp12 files</title>
+  <meta name="description" content="Keep your FileMaker apps. Drop the lock-in. openADK, openHosting, and openClient — native .fmp12 tools that respect your accounts, privileges, and encryption.">
   <link rel="icon" href="/assets/openfm-mark.svg">
   <style>
     :root {
@@ -230,9 +230,9 @@ function renderLandingHtml(): string {
   </header>
   <main>
     <section class="hero">
-      <div class="tag">Agentic Development Kit for FileMaker 18+</div>
-      <h1>Make FileMaker work<br><span>the way you do.</span></h1>
-      <p class="intro">Tell Claude, Codex or Cursor what you’d change. openFM gives your agent the tools to trace a problem, fix a script or build the button you’ve always wanted, directly in your FileMaker file.</p>
+      <div class="tag">openADK · openHosting · openClient</div>
+      <h1>Keep your FileMaker apps.<br><span>Drop the lock-in.</span></h1>
+      <p class="intro">openADK, openHosting, and openClient — native .fmp12 tools that respect your accounts, privileges, and encryption. That’s openFM.</p>
       <div class="actions">
         <a class="button primary" href="#local">Start free ↓</a>
         <a class="button" href="/portal/">Get hosted access →</a>
@@ -309,8 +309,8 @@ function renderLandingHtml(): string {
     </section>
     <section class="kit">
       <div class="tag">Source available · FSL-1.1-MIT</div>
-      <h2>An ADK you can <span>make your own.</span></h2>
-      <p>MCP connects your agent to FileMaker. The openFM Agentic Development Kit (ADK) gives it the tools to inspect your schema, preview changes and write scripts, fields and layouts. You can read the source, adapt the tools to your business and use them on paid client projects.</p>
+      <h2>openADK: a toolkit you can <span>make your own.</span></h2>
+      <p>MCP connects your agent to your .fmp12 file. openADK gives it the tools to inspect your schema, preview changes, run sandbox evals, and write scripts, fields and layouts with your native FileMaker security intact. Read the source, adapt it to your business, and use it on paid client projects.</p>
       <a href="https://github.com/Nuosis/openFM">Explore the source on GitHub ↗</a>
     </section>
     <section class="story">
@@ -358,7 +358,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
           ${offer ? `<div class="price"><b>$100</b> ${offer.period}</div>
           <p class="terms">${offer.terms}</p>` : '<p class="terms">Pricing is temporarily unavailable.</p>'}
           <a class="button primary" href="/portal/">Get hosted access →</a>
-          <small>Requires a reachable FileMaker Server.</small>
+          <small>Connect to a FileMaker Server or upload &amp; host .fmp12 files directly (including EAR).</small>
         </div>
       </div>
     </section>
@@ -382,7 +382,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
         </details>
         <details>
           <summary>How does openFM differ from the Claris FileMaker ADK?</summary>
-          <p>Claris offers its ADK through FileMaker Pro. With openFM, you can inspect and modify the kit itself, run it locally for free or use a hosted instance. It works with FileMaker 18 and later.</p>
+          <p>Claris offers its ADK through FileMaker Pro. With openFM (openADK, openHosting, and openClient), you can inspect and modify the source, run it locally for free, or use a hosted instance. Built independently for the .fmp12 format (FileMaker 18+ files) with native accounts, privileges, and EAR encryption respected.</p>
         </details>
         <details>
           <summary>What does the openFM license allow?</summary>
@@ -390,7 +390,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
         </details>
       </div>
     </section>
-    <p style="margin:36px 0 0;padding-top:20px;border-top:1px solid rgba(148,163,184,.16);color:#64748b;font-size:12px;line-height:1.6;">FileMaker and Claris are registered trademarks of Claris International Inc. openFM is an independent project and is not affiliated with, endorsed by, or sponsored by Claris International Inc. or Apple Inc.</p>
+    <p style="margin:36px 0 0;padding-top:20px;border-top:1px solid rgba(148,163,184,.16);color:#64748b;font-size:12px;line-height:1.6;">FileMaker and Claris are registered trademarks of Claris International Inc. openFM is an independent project and is not affiliated with, endorsed by, or sponsored by Claris International Inc. or Apple Inc. Software is provided “as is” under FSL-1.1-MIT without warranty; always maintain current backups before editing live .fmp12 files. Hosted access is subject to fair use and service availability.</p>
   </main>
   <script>${COPY_SCRIPT}</script>
 </body>
