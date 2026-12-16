@@ -559,20 +559,21 @@ export class ClientRouter {
       const acceptUntrustedTls = body.acceptUntrustedTls === true;
       const saved = this.s.portalStore!.getSavedHostCredentials(portalUser.id, hostId);
       if (!saved) throw notFound('Saved host not found');
+      const allowUntrusted = acceptUntrustedTls || saved.allowUntrustedTls;
       if (!saved.account || saved.secret === undefined) {
         return send(200, envelope(ctx.requestId, {
           hostId: saved.id,
           host: saved.host,
-          ...(saved.file ? { file: saved.file } : {}),
           ...(saved.account ? { account: saved.account } : {}),
           hasCredentials: false,
+          allowUntrustedTls: saved.allowUntrustedTls,
         }));
       }
       if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
       const remote = req.socket.remoteAddress ?? 'unknown';
       const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
       if (wait) throw tooMany(wait);
-      const conn = await this.s.fmsWire.createConnection(saved.host, acceptUntrustedTls);
+      const conn = await this.s.fmsWire.createConnection(saved.host, allowUntrusted);
       this.s.logs.event('fms-wire.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
       try {
         const listed = await this.s.fmsWire.listFiles(conn.connectionId, { account: saved.account, given: saved.secret });
@@ -583,9 +584,9 @@ export class ClientRouter {
           return send(200, envelope(ctx.requestId, {
             hostId: saved.id,
             host: saved.host,
-            ...(saved.file ? { file: saved.file } : {}),
             account: saved.account,
             hasCredentials: true,
+            allowUntrustedTls: allowUntrusted,
             serverVersion: conn.serverVersion,
             serverHost: conn.serverHost,
             port: conn.port,
@@ -599,9 +600,9 @@ export class ClientRouter {
         return send(200, envelope(ctx.requestId, {
           hostId: saved.id,
           host: saved.host,
-          ...(saved.file ? { file: saved.file } : {}),
           account: saved.account,
           hasCredentials: true,
+          allowUntrustedTls: allowUntrusted,
           connectionId: conn.connectionId,
           serverVersion: conn.serverVersion,
           serverHost: conn.serverHost,
@@ -715,7 +716,7 @@ export class ClientRouter {
             const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
             if (portalUser) {
               try {
-                this.s.portalStore?.upsertSavedHost(portalUser.id, { host: opened.hostLabel, file, account, connected: true });
+                this.s.portalStore?.upsertSavedHost(portalUser.id, { host: opened.hostLabel, account, connected: true });
               } catch { /* non-fatal auto-save */ }
             }
           } catch (e) {

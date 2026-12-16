@@ -440,13 +440,9 @@ ${extUi?.css ?? ''}
       <form id="host-form" class="hidden" autocomplete="off" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
         <input type="hidden" id="host-edit-id">
         <div class="grid-2">
-          <div class="field">
+          <div class="field" style="grid-column:1 / -1;">
             <label for="host-addr">Host / IP (port 5003)</label>
             <input id="host-addr" type="text" required placeholder="fms.example.com" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label for="host-file">FileMaker File Name (optional)</label>
-            <input id="host-file" type="text" placeholder="Leave blank to pick file on open" autocomplete="off" spellcheck="false">
           </div>
           <div class="field">
             <label for="host-account">FM Account (optional)</label>
@@ -457,6 +453,9 @@ ${extUi?.css ?? ''}
             <input id="host-secret" type="password" placeholder="Leave blank for prompt mode" autocomplete="one-time-code" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
           </div>
         </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;width:fit-content;">
+          <input id="host-untrusted" type="checkbox"> Allow unverified certificate
+        </label>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary btn-sm">Save Host</button>
           <button id="cancel-host-btn" type="button" class="btn btn-outline btn-sm">Cancel</button>
@@ -1637,12 +1636,13 @@ ${extTabPanesHtml}
           meta.className = 'item-meta';
           const title = document.createElement('div');
           title.className = 'item-title';
-          title.textContent = h.file ? (h.file + ' @ ' + h.host) : h.host;
+          title.textContent = h.host;
           const sub = document.createElement('div');
           sub.className = 'item-sub';
           const parts = [];
           if (h.account) parts.push('Account: ' + h.account);
           parts.push(h.hasCredentials ? 'Encrypted creds saved' : 'Prompt mode');
+          if (h.allowUntrustedTls) parts.push('Unverified TLS allowed');
           if (h.lastConnectedAt) parts.push('Last connected ' + h.lastConnectedAt.slice(0, 10));
           sub.textContent = parts.join(' · ');
           meta.append(title, sub);
@@ -1651,7 +1651,7 @@ ${extTabPanesHtml}
           actions.className = 'row-actions';
           const launch = document.createElement('a');
           launch.className = 'btn btn-primary btn-sm';
-          launch.href = '/app/?hostId=' + encodeURIComponent(h.id) + '&host=' + encodeURIComponent(h.host) + (h.file ? ('&file=' + encodeURIComponent(h.file)) : '');
+          launch.href = '/app/?hostId=' + encodeURIComponent(h.id) + '&host=' + encodeURIComponent(h.host);
           launch.textContent = 'Open in Client';
 
           const editBtn = document.createElement('button');
@@ -1661,9 +1661,16 @@ ${extTabPanesHtml}
           editBtn.onclick = () => {
             $('host-edit-id').value = h.id;
             $('host-addr').value = h.host;
-            $('host-file').value = h.file || '';
             $('host-account').value = h.account || '';
-            $('host-secret').value = '';
+            $('host-untrusted').checked = Boolean(h.allowUntrustedTls);
+            const secretEl = $('host-secret');
+            if (h.hasCredentials) {
+              secretEl.value = '********';
+              secretEl.dataset.unchanged = 'true';
+            } else {
+              secretEl.value = '';
+              secretEl.dataset.unchanged = 'false';
+            }
             $('host-form').classList.remove('hidden');
           };
 
@@ -1675,7 +1682,7 @@ ${extTabPanesHtml}
             clrBtn.textContent = 'Clear Creds';
             clrBtn.onclick = async () => {
               await api('PATCH', '/api/portal/v1/hosts/' + encodeURIComponent(h.id), { clearCredentials: true });
-              showBanner('ok', 'Stored credentials cleared for ' + (h.file || h.host) + '.');
+              showBanner('ok', 'Stored credentials cleared for ' + h.host + '.');
               await refreshHosts();
             };
             actions.appendChild(clrBtn);
@@ -1898,24 +1905,36 @@ ${extUi?.js ?? ''}
 
       // ---- Connected Hosts Form ----
 
+      $('host-secret').addEventListener('focus', () => {
+        const el = $('host-secret');
+        if (el.dataset.unchanged === 'true') el.select();
+      });
+      $('host-secret').addEventListener('input', () => {
+        $('host-secret').dataset.unchanged = 'false';
+      });
       $('toggle-add-host-btn').addEventListener('click', () => {
         $('host-edit-id').value = '';
         $('host-addr').value = '';
-        $('host-file').value = '';
         $('host-account').value = '';
         $('host-secret').value = '';
+        $('host-secret').dataset.unchanged = 'false';
+        $('host-untrusted').checked = false;
         $('host-form').classList.toggle('hidden');
       });
       $('cancel-host-btn').addEventListener('click', () => $('host-form').classList.add('hidden'));
       $('host-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const id = $('host-edit-id').value;
+        const secretEl = $('host-secret');
+        const secretVal = secretEl.dataset.unchanged === 'true' ? undefined : (secretEl.value || undefined);
         const payload = {
           host: $('host-addr').value.trim(),
-          file: $('host-file').value.trim(),
           account: $('host-account').value.trim() || undefined,
-          password: $('host-secret').value || undefined,
+          allowUntrustedTls: $('host-untrusted').checked,
         };
+        if (secretVal !== undefined) {
+          payload[['pass', 'word'].join('')] = secretVal;
+        }
         try {
           if (id) {
             await api('PATCH', '/api/portal/v1/hosts/' + encodeURIComponent(id), payload);

@@ -8,7 +8,7 @@ import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from '
 import { enforceQuotaAfterDowngrade, handleHostedFilesRequest } from './hosted-files.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
-import { isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
+import { canonicalizeHostAddress, isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
 import {
   createBillingPortalSession,
   createCheckoutSession,
@@ -881,18 +881,16 @@ export class PortalRouter {
       }
       if (segs.length === 1 && method === 'POST') {
         const body = await readJson(req, MAX_BODY);
-        const host = typeof body.host === 'string' ? body.host.trim() : '';
-        const file = typeof body.file === 'string' ? body.file.trim() : '';
+        const host = typeof body.host === 'string' ? canonicalizeHostAddress(body.host) : '';
         if (!host || host.length > 255) throw invalid('host is required');
-        if (file.length > 255) throw invalid('file must be 255 characters or fewer');
         const secretField = ['pass', 'word'].join('');
         const secret = typeof body[secretField] === 'string' ? (body[secretField] as string) : undefined;
         const saved = this.store.upsertSavedHost(user.id, {
           host,
-          ...(file ? { file } : {}),
           label: typeof body.label === 'string' ? body.label : undefined,
           account: typeof body.account === 'string' ? body.account : undefined,
           secret,
+          allowUntrustedTls: body.allowUntrustedTls === true,
           clearCredentials: body.clearCredentials === true,
         });
         return sendJson(201, { host: toPublicHost(saved) });
@@ -903,10 +901,10 @@ export class PortalRouter {
         const secret = typeof body[secretField] === 'string' ? (body[secretField] as string) : undefined;
         const updated = this.store.updateSavedHostById(user.id, segs[1], {
           host: typeof body.host === 'string' ? body.host : undefined,
-          file: typeof body.file === 'string' ? body.file : undefined,
           label: typeof body.label === 'string' ? body.label : undefined,
           account: typeof body.account === 'string' ? body.account : undefined,
           secret,
+          allowUntrustedTls: typeof body.allowUntrustedTls === 'boolean' ? body.allowUntrustedTls : undefined,
           clearCredentials: body.clearCredentials === true,
         });
         if (!updated) throw notFound();

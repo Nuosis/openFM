@@ -116,6 +116,8 @@ interface PendingSignIn {
   serverDetail: string;
   connectionId?: string;
   hostId?: string;
+  host?: string;
+  allowUntrustedTls?: boolean;
   account: string;
   given: string;
   files: string[];
@@ -518,6 +520,8 @@ function showFilePicker(p: PendingSignIn): void {
   ui.filesCancel.hidden = state.files.size === 0;
   ui.filesServerTitle.textContent = p.serverLabel;
   ui.filesSummary.textContent = p.serverDetail;
+  ui.filesChange.textContent = p.mode === 'saved-host' ? 'Change user' : 'Change';
+  ui.filesChange.disabled = false;
   ui.filesFilter.value = '';
   ui.filesFilter.hidden = p.files.length <= 6;
   ui.filesError.hidden = true;
@@ -569,39 +573,49 @@ async function openSelectedFile(): Promise<void> {
 
 ui.filesOpen.addEventListener('click', () => void openSelectedFile());
 ui.filesChange.addEventListener('click', () => {
+  const prev = pendingSignIn;
   pendingSavedHostId = null;
   clearPendingSignIn();
+  if (prev?.mode === 'saved-host') {
+    if (prev.host) ui.serverAddress.value = prev.host;
+    ui.fmsUntrusted.checked = prev.allowUntrustedTls === true;
+    ui.signinAccount.value = '';
+    syncTlsOptInVisibility();
+  }
   ui.signinCred.value = '';
   ui.signinAccount.focus();
 });
 
-function matchFileName(files: string[], target?: string): string | undefined {
-  const want = target?.trim().toLowerCase();
-  if (!want) return undefined;
-  const strip = (s: string) => s.toLowerCase().replace(/\.fmp12$/i, '');
-  const wantBase = strip(want);
-  return files.find((f) => f.toLowerCase() === want || strip(f) === wantBase);
-}
-
-async function connectSavedHost(hostId: string, acceptUntrustedTls = false): Promise<void> {
+async function connectSavedHost(hostId: string, acceptUntrustedTls = false, hostHint?: string): Promise<void> {
   pendingSavedHostId = hostId;
   clearPendingSignIn();
   ui.signinError.hidden = true;
   ui.fmsTlsWrap.classList.remove('highlight');
   ui.signinContinue.disabled = true;
   ui.signinContinue.textContent = 'Checking files…';
-  ui.signinStatus.textContent = 'Connecting to saved host and checking accessible files…';
-  ui.signinStatus.hidden = false;
+  ui.signinForm.hidden = true;
+  ui.filePicker.hidden = false;
+  ui.filesCancel.hidden = state.files.size === 0;
+  ui.filesServerTitle.textContent = hostHint || ui.serverAddress.value.trim() || 'Connecting…';
+  ui.filesSummary.textContent = 'Loading accessible files…';
+  ui.filesChange.textContent = 'Change user';
+  ui.filesChange.disabled = true;
+  ui.filesOpen.disabled = true;
+  ui.filesList.innerHTML = '';
+  ui.filesError.hidden = true;
   try {
     const res = await api.listSavedHostFiles(hostId, acceptUntrustedTls);
     const d = res.data;
     if (d.host) ui.serverAddress.value = d.host;
     if (d.account) ui.signinAccount.value = d.account;
+    ui.fmsUntrusted.checked = Boolean(d.allowUntrustedTls || acceptUntrustedTls);
     syncTlsOptInVisibility();
     ui.signinStatus.hidden = true;
 
     if (!d.hasCredentials) {
       pendingSavedHostId = null;
+      ui.filePicker.hidden = true;
+      ui.signinForm.hidden = false;
       if (!ui.signinAccount.value.trim()) ui.signinAccount.focus();
       else ui.signinCred.focus();
       return;
@@ -610,6 +624,8 @@ async function connectSavedHost(hostId: string, acceptUntrustedTls = false): Pro
     const files = (d.files ?? []).map((f) => f.name);
     if (files.length === 0 || !d.connectionId) {
       pendingSavedHostId = null;
+      ui.filePicker.hidden = true;
+      ui.signinForm.hidden = false;
       ui.signinError.textContent =
         (d.totalHosted ?? 0) === 0
           ? 'No hosted files returned by FileMaker Server.'
@@ -618,26 +634,27 @@ async function connectSavedHost(hostId: string, acceptUntrustedTls = false): Pro
       return;
     }
 
-    rememberConnectedHost(d.host, acceptUntrustedTls);
+    const allowUntrusted = Boolean(d.allowUntrustedTls || acceptUntrustedTls);
+    rememberConnectedHost(d.host, allowUntrusted);
     const tlsNote = d.tlsAuthorized ? '' : ' · Unverified TLS';
     const detail = `${d.serverVersion || 'FileMaker Server'}${tlsNote} · ${d.account || ''} · ${files.length} file${files.length === 1 ? '' : 's'} available`;
-    const matched = matchFileName(files, d.file);
     showFilePicker({
       mode: 'saved-host',
       hostId: d.hostId,
+      host: d.host,
+      allowUntrustedTls: allowUntrusted,
       serverLabel: d.serverHost || d.host,
       serverDetail: detail,
       connectionId: d.connectionId,
       account: d.account || '',
       given: '',
       files,
-      selectedFile: matched ?? files[0],
+      selectedFile: files[0],
     });
-    if (matched) {
-      await openSelectedFile();
-    }
   } catch (err) {
     ui.signinStatus.hidden = true;
+    ui.filePicker.hidden = true;
+    ui.signinForm.hidden = false;
     if (err instanceof ApiError && err.code === 'tls-untrusted') {
       ui.fmsTlsWrap.hidden = false;
       ui.fmsTlsWrap.classList.add('highlight');
@@ -649,6 +666,7 @@ async function connectSavedHost(hostId: string, acceptUntrustedTls = false): Pro
   } finally {
     ui.signinContinue.disabled = false;
     ui.signinContinue.textContent = 'Continue';
+    ui.filesChange.disabled = false;
   }
 }
 
@@ -671,11 +689,12 @@ function showSignIn(file?: string, message?: string): void {
   } else if (file && !ui.serverAddress.value.trim()) {
     ui.serverAddress.value = 'openFM';
   }
+  if (queryHostId && !message) {
+    void refreshSources();
+    void connectSavedHost(queryHostId, false, queryHost);
+    return;
+  }
   void refreshSources().then(() => {
-    if (queryHostId && !message) {
-      void connectSavedHost(queryHostId, ui.fmsUntrusted.checked);
-      return;
-    }
     if (!ui.signin.hidden && !ui.signinForm.hidden) {
       if (!ui.serverAddress.value.trim()) ui.serverAddress.focus();
       else if (!ui.signinAccount.value.trim()) ui.signinAccount.focus();

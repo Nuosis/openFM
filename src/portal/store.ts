@@ -92,6 +92,7 @@ export interface SavedHostRecord {
   label?: string;
   account?: string;
   encryptedPassword?: EncryptedBlob;
+  allowUntrustedTls?: boolean;
   lastConnectedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -100,10 +101,10 @@ export interface SavedHostRecord {
 export interface PublicSavedHost {
   id: string;
   host: string;
-  file?: string;
   label?: string;
   account?: string;
   hasCredentials: boolean;
+  allowUntrustedTls: boolean;
   lastConnectedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -259,14 +260,23 @@ export function maskEmail(email: string): string {
   return `${visible}${'*'.repeat(Math.max(1, local.length - visible.length))}@${domain}`;
 }
 
+export function canonicalizeHostAddress(raw: string): string {
+  return raw.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+}
+
+export function normalizeHostKey(raw: string): string {
+  const s = canonicalizeHostAddress(raw).toLowerCase();
+  return s.endsWith(':5003') ? s.slice(0, -5) : s;
+}
+
 export function toPublicHost(h: SavedHostRecord): PublicSavedHost {
   return {
     id: h.id,
     host: h.host,
-    ...(h.file ? { file: h.file } : {}),
     ...(h.label ? { label: h.label } : {}),
     ...(h.account ? { account: h.account } : {}),
     hasCredentials: Boolean(h.encryptedPassword),
+    allowUntrustedTls: Boolean(h.allowUntrustedTls),
     ...(h.lastConnectedAt ? { lastConnectedAt: h.lastConnectedAt } : {}),
     createdAt: h.createdAt,
     updatedAt: h.updatedAt,
@@ -907,7 +917,7 @@ export class PortalStore {
   getSavedHostCredentials(
     userId: string,
     hostId: string,
-  ): { id: string; host: string; file?: string; account?: string; secret?: string } | undefined {
+  ): { id: string; host: string; account?: string; secret?: string; allowUntrustedTls: boolean } | undefined {
     const row = this.getSavedHost(userId, hostId);
     if (!row) return undefined;
     let secret: string | undefined;
@@ -921,9 +931,9 @@ export class PortalStore {
     return {
       id: row.id,
       host: row.host,
-      ...(row.file ? { file: row.file } : {}),
       ...(row.account ? { account: row.account } : {}),
       ...(secret !== undefined ? { secret } : {}),
+      allowUntrustedTls: Boolean(row.allowUntrustedTls),
     };
   }
 
@@ -940,31 +950,33 @@ export class PortalStore {
     userId: string,
     input: {
       host: string;
-      file?: string;
       label?: string;
       account?: string;
       secret?: string;
+      allowUntrustedTls?: boolean;
       clearCredentials?: boolean;
       connected?: boolean;
     },
   ): SavedHostRecord {
-    const host = input.host.trim();
-    const file = (input.file ?? '').trim();
+    const host = canonicalizeHostAddress(input.host);
+    const hostKey = normalizeHostKey(host);
     const now = new Date().toISOString();
     let row = this.data.savedHosts.find(
-      (h) => h.userId === userId && h.host.toLowerCase() === host.toLowerCase() && (h.file ?? '').toLowerCase() === file.toLowerCase(),
+      (h) => h.userId === userId && normalizeHostKey(h.host) === hostKey,
     );
     if (!row) {
       row = {
         id: `hst_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
         userId,
         host,
-        ...(file ? { file } : {}),
         createdAt: now,
         updatedAt: now,
       };
       this.data.savedHosts.push(row);
+    } else if (!input.connected) {
+      row.host = host;
     }
+    delete row.file;
     if (input.label !== undefined) row.label = input.label.trim() || undefined;
     if (input.clearCredentials) {
       delete row.encryptedPassword;
@@ -980,6 +992,9 @@ export class PortalStore {
     if (input.secret !== undefined && input.secret.length > 0) {
       row.encryptedPassword = this.encryptSecret(input.secret);
     }
+    if (input.allowUntrustedTls === true && !isAutoConnectOnly) {
+      row.allowUntrustedTls = true;
+    }
     if (input.connected) row.lastConnectedAt = now;
     row.updatedAt = now;
     this.save();
@@ -989,16 +1004,15 @@ export class PortalStore {
   updateSavedHostById(
     userId: string,
     hostId: string,
-    patch: { host?: string; file?: string; label?: string; account?: string; secret?: string; clearCredentials?: boolean },
+    patch: { host?: string; label?: string; account?: string; secret?: string; allowUntrustedTls?: boolean; clearCredentials?: boolean },
   ): SavedHostRecord | undefined {
     const row = this.getSavedHost(userId, hostId);
     if (!row) return undefined;
-    if (patch.host !== undefined && patch.host.trim()) row.host = patch.host.trim();
-    if (patch.file !== undefined) {
-      const f = patch.file.trim();
-      if (f) row.file = f;
-      else delete row.file;
+    if (patch.host !== undefined) {
+      const nextHost = canonicalizeHostAddress(patch.host);
+      if (nextHost) row.host = nextHost;
     }
+    delete row.file;
     if (patch.label !== undefined) row.label = patch.label.trim() || undefined;
     if (patch.clearCredentials) {
       delete row.encryptedPassword;
@@ -1007,6 +1021,10 @@ export class PortalStore {
     if (patch.account !== undefined) row.account = patch.account.trim() || undefined;
     if (patch.secret !== undefined && patch.secret.length > 0) {
       row.encryptedPassword = this.encryptSecret(patch.secret);
+    }
+    if (patch.allowUntrustedTls !== undefined) {
+      if (patch.allowUntrustedTls) row.allowUntrustedTls = true;
+      else delete row.allowUntrustedTls;
     }
     row.updatedAt = new Date().toISOString();
     this.save();

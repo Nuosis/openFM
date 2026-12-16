@@ -191,9 +191,9 @@ export const listFmsFiles = (connectionId: string, account?: string, given?: str
 export interface SavedHostFilesResult {
   hostId: string;
   host: string;
-  file?: string;
   account?: string;
   hasCredentials: boolean;
+  allowUntrustedTls?: boolean;
   connectionId?: string;
   serverVersion?: string;
   serverHost?: string;
