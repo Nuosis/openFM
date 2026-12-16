@@ -371,14 +371,31 @@ export class HostedAppRouter {
       }
 
       if (subPath === '/auth/logout' && method === 'POST') {
-        this.checkSameOrigin(req);
+        const found = this.getSession(req, file.id);
+        if (found) {
+          this.sessions.delete(found.sess.tokenHash);
+        }
         const raw = getCookie(req, cookieName);
         if (raw) this.sessions.delete(hashToken(raw));
         return sendJson(
           200,
           { ok: true, redirect: `${basePath}/login` },
-          { 'Set-Cookie': appCookieHeader(cookieName, '', basePath, 0, isSecure) },
+          {
+            'Set-Cookie': appCookieHeader(cookieName, '', basePath, 0, isSecure),
+            ...(found?.via === 'bearer' ? { 'Access-Control-Allow-Origin': 'null' } : {}),
+          },
         );
+      }
+
+      if (subPath === '/auth/logout' && method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': 'null',
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+          'Access-Control-Max-Age': '600',
+        });
+        res.end();
+        return;
       }
 
       // ---- Scoped Database API (/api/*) ----
@@ -439,7 +456,7 @@ export class HostedAppRouter {
         const isHtml = extname(servePath).toLowerCase() === '.html';
         if (isHtml) {
           // Inject file-scoped API token for opaque-origin sandboxed bundle; never exposes portal cookies.
-          const bootstrap = `<script>window.__OPENFM_APP__=${JSON.stringify({ basePath, token: found.rawToken, account: found.sess.account, dbName: file.dbName })};</script>`;
+          const bootstrap = `<script>window.__OPENFM_APP__=${JSON.stringify({ origin: this.origin, basePath, apiBase: `${this.origin}${basePath}/api`, token: found.rawToken, account: found.sess.account, dbName: file.dbName })};</script>`;
           const html = buf.toString('utf8');
           const injected = html.includes('</head>') ? html.replace('</head>', `${bootstrap}</head>`) : `${bootstrap}${html}`;
           buf = Buffer.from(injected, 'utf8');
