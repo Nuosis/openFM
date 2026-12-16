@@ -11,6 +11,7 @@ export interface PortalUser {
   email: string;
   name?: string;
   company?: string;
+  orgSlug?: string;
   plan: PortalPlan;
   entitlementKind?: 'lifetime' | 'annual' | 'monthly';
   stripeCustomerId?: string;
@@ -142,6 +143,8 @@ export interface PublicHostedFile {
   generation?: number;
   openedAt?: string;
   refusedMessage?: string;
+  appUrl?: string;
+  hasCustomWebApp?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -180,6 +183,37 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 export const hashSecret = (raw: string): string => createHash('sha256').update(raw, 'utf8').digest('hex');
+
+const RESERVED_ORG_SLUGS = new Set([
+  'app',
+  'portal',
+  'auth',
+  'api',
+  'fmi',
+  'mcp',
+  'health',
+  'assets',
+  'static',
+  'admin',
+  'login',
+  'logout',
+  'favicon.ico',
+  'robots.txt',
+]);
+
+export function sanitizeOrgSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 40);
+}
+
+export function isValidOrgSlug(slug: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{1,39}$/.test(slug) && !RESERVED_ORG_SLUGS.has(slug);
+}
 
 export function normalizeEmail(raw: string): string {
   return raw.trim().toLowerCase();
@@ -355,27 +389,68 @@ export class PortalStore {
     let user = this.data.users.find((u) => u.email === email);
     if (!user) {
       const now = new Date().toISOString();
-      user = { id: `usr_${randomUUID().replace(/-/g, '').slice(0, 16)}`, email, plan: defaultPlan, createdAt: now, updatedAt: now };
+      const id = `usr_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const orgSlug = this.allocateOrgSlug(email.split('@')[0] || id, id);
+      user = { id, email, orgSlug, plan: defaultPlan, createdAt: now, updatedAt: now };
       this.data.users.push(user);
+      this.save();
+    } else if (!user.orgSlug) {
+      user.orgSlug = this.allocateOrgSlug(user.company || user.email.split('@')[0] || user.id, user.id);
       this.save();
     }
     return user;
   }
 
+  private allocateOrgSlug(seed: string, excludeUserId?: string): string {
+    const taken = new Set(
+      this.data.users
+        .filter((u) => u.id !== excludeUserId && u.orgSlug)
+        .map((u) => u.orgSlug!.toLowerCase()),
+    );
+    const base = sanitizeOrgSlug(seed);
+    if (base && isValidOrgSlug(base) && !taken.has(base)) return base;
+    const prefix = base && base.length >= 2 && !RESERVED_ORG_SLUGS.has(base) ? base.slice(0, 32) : 'org';
+    for (let i = 0; i < 32; i++) {
+      const suffix = randomBytes(3).toString('hex');
+      const candidate = `${prefix}-${suffix}`;
+      if (isValidOrgSlug(candidate) && !taken.has(candidate)) return candidate;
+    }
+    return `org-${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+
+  ensureUserOrgSlug(userId: string): string {
+    const user = this.getUserById(userId);
+    if (!user) return '';
+    if (user.orgSlug && isValidOrgSlug(user.orgSlug)) return user.orgSlug;
+    user.orgSlug = this.allocateOrgSlug(user.company || user.email.split('@')[0] || user.id, user.id);
+    this.save();
+    return user.orgSlug;
+  }
+
   getUserById(userId: string): PortalUser | undefined {
-    return this.data.users.find((u) => u.id === userId);
+    const u = this.data.users.find((x) => x.id === userId);
+    if (u && !u.orgSlug) {
+      u.orgSlug = this.allocateOrgSlug(u.company || u.email.split('@')[0] || u.id, u.id);
+      this.save();
+    }
+    return u;
   }
 
   getUserByEmail(rawEmail: string): PortalUser | undefined {
     const email = normalizeEmail(rawEmail);
-    return this.data.users.find((u) => u.email === email);
+    const u = this.data.users.find((x) => x.email === email);
+    if (u && !u.orgSlug) {
+      u.orgSlug = this.allocateOrgSlug(u.company || u.email.split('@')[0] || u.id, u.id);
+      this.save();
+    }
+    return u;
   }
 
   listUsers(): PortalUser[] {
     return [...this.data.users];
   }
 
-  updateUserProfile(userId: string, patch: { name?: string; company?: string }): PortalUser | undefined {
+  updateUserProfile(userId: string, patch: { name?: string; company?: string; orgSlug?: string }): PortalUser | undefined {
     const user = this.data.users.find((u) => u.id === userId);
     if (!user) return undefined;
     if (patch.name !== undefined) {
@@ -386,9 +461,38 @@ export class PortalStore {
       const cleaned = patch.company.trim().slice(0, 100);
       user.company = cleaned || undefined;
     }
+    if (patch.orgSlug !== undefined) {
+      const cleaned = sanitizeOrgSlug(patch.orgSlug);
+      if (!isValidOrgSlug(cleaned)) {
+        throw new Error('Org ID must be 2-40 lowercase letters, numbers, or hyphens and cannot be a reserved name');
+      }
+      const conflict = this.data.users.find((u) => u.id !== userId && u.orgSlug?.toLowerCase() === cleaned);
+      if (conflict) {
+        throw new Error(`Org ID "${cleaned}" is already in use`);
+      }
+      user.orgSlug = cleaned;
+    } else if (!user.orgSlug) {
+      user.orgSlug = this.allocateOrgSlug(user.company || user.email.split('@')[0] || user.id, user.id);
+    }
     user.updatedAt = new Date().toISOString();
     this.save();
     return user;
+  }
+
+  findHostedFileByOrgAndSlug(orgSegment: string, fileSegment: string): { user: PortalUser; file: HostedFileRecord } | undefined {
+    const orgLower = orgSegment.trim().toLowerCase();
+    const fileLower = fileSegment.trim().toLowerCase();
+    if (!orgLower || !fileLower) return undefined;
+    const user = this.data.users.find(
+      (u) => u.orgSlug?.toLowerCase() === orgLower || u.id.toLowerCase() === orgLower,
+    );
+    if (!user) return undefined;
+    const files = (this.data.hostedFiles ?? []).filter((f) => f.userId === user.id);
+    const file =
+      files.find((f) => f.dbName.toLowerCase() === fileLower) ??
+      files.find((f) => f.displayName.toLowerCase() === fileLower);
+    if (!file) return undefined;
+    return { user, file };
   }
 
   listFulfilledCheckoutsForUser(userId: string): FulfilledCheckoutRecord[] {

@@ -626,6 +626,14 @@ ${extTabPanesHtml}
               <label for="profile-company">Company / Organization</label>
               <input id="profile-company" type="text" maxlength="100" placeholder="Optional">
             </div>
+            <div class="field">
+              <label for="profile-org-slug">Org ID (App URL Slug)</label>
+              <input id="profile-org-slug" type="text" maxlength="40" placeholder="e.g. clarity" style="font-family:var(--mono);font-size:13px;">
+            </div>
+            <div class="field">
+              <label for="profile-app-url-preview">Customer App URL Pattern</label>
+              <input id="profile-app-url-preview" type="text" readonly style="font-family:var(--mono);font-size:12.5px;">
+            </div>
           </div>
           <div class="row-actions">
             <button id="profile-save-btn" type="submit" class="btn btn-primary btn-sm">Save Changes</button>
@@ -947,6 +955,8 @@ ${extTabPanesHtml}
         $('profile-id').value = currentUser.id || '';
         $('profile-name').value = currentUser.name || '';
         $('profile-company').value = currentUser.company || '';
+        $('profile-org-slug').value = currentUser.orgSlug || '';
+        $('profile-app-url-preview').value = window.location.origin + '/' + (currentUser.orgSlug || '<orgid>') + '/<filename>/login';
         $('profile-created').textContent = currentUser.createdAt ? ('Member since ' + currentUser.createdAt.slice(0, 10)) : '';
 
         if (passkeySupported()) {
@@ -1105,6 +1115,11 @@ ${extTabPanesHtml}
 
       // ---- Settings: Profile ----
 
+      $('profile-org-slug').addEventListener('input', () => {
+        const s = $('profile-org-slug').value.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-') || '<orgid>';
+        $('profile-app-url-preview').value = window.location.origin + '/' + s + '/<filename>/login';
+      });
+
       $('profile-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const btn = $('profile-save-btn');
@@ -1113,9 +1128,11 @@ ${extTabPanesHtml}
           await api('PATCH', '/api/portal/v1/account', {
             name: $('profile-name').value.trim(),
             company: $('profile-company').value.trim(),
+            orgSlug: $('profile-org-slug').value.trim() || undefined,
           });
           showBanner('ok', 'User profile updated.');
           await refreshAccount();
+          await refreshHostedFiles();
         } catch (err) {
           showBanner('err', err.message || 'Could not update profile.');
         } finally {
@@ -1200,10 +1217,18 @@ ${extTabPanesHtml}
             titleRow.appendChild(roBadge);
           }
 
+          if (f.hasCustomWebApp) {
+            const uiBadge = document.createElement('span');
+            uiBadge.className = 'badge badge-dev';
+            uiBadge.textContent = 'Custom UI';
+            titleRow.appendChild(uiBadge);
+          }
+
           const sub = document.createElement('div');
           sub.className = 'item-sub';
           const parts = ['DB: ' + f.dbName, formatBytes(f.sizeBytes)];
           if (f.generation !== undefined) parts.push('Gen ' + f.generation);
+          if (f.appUrl) parts.push(window.location.host + f.appUrl);
           if (f.encrypted && f.earHint) parts.push('Hint: ' + f.earHint);
           if (f.refusedMessage) parts.push('Error: ' + f.refusedMessage);
           sub.textContent = parts.join(' · ');
@@ -1250,9 +1275,19 @@ ${extTabPanesHtml}
               actions.appendChild(extBtn);
             }
 
+            if (f.appUrl) {
+              const appBtn = document.createElement('a');
+              appBtn.className = 'btn btn-primary btn-sm';
+              appBtn.textContent = 'Open App';
+              appBtn.href = f.appUrl;
+              appBtn.target = '_blank';
+              appBtn.rel = 'noopener';
+              actions.appendChild(appBtn);
+            }
+
             const openBtn = document.createElement('a');
-            openBtn.className = 'btn btn-primary btn-sm';
-            openBtn.textContent = 'Open in Client';
+            openBtn.className = 'btn btn-outline btn-sm';
+            openBtn.textContent = 'Dev Client';
             openBtn.href = '/app/?db=' + encodeURIComponent(f.dbName);
             actions.appendChild(openBtn);
           }

@@ -14,10 +14,12 @@ import {
   openSync,
   readSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { FmpDatabase, fileSource } from '../../vendor/fmp12-reader/src/index.ts';
 import { ClientError, invalid, notFound } from '../client-api/errors.ts';
 import { readJson } from '../client-api/router.ts';
@@ -25,11 +27,29 @@ import { inspectFmp12Header, verifyEarKey } from '../native/ear.ts';
 import type { AdminDatabaseStatus, Host } from '../native/host.ts';
 import { syncDirectory } from '../native/recover.ts';
 import type { Logs } from '../server/logs.ts';
-import { toPublicHostedFile, type HostedFileRecord, type PortalStore, type PortalUser } from './store.ts';
+import { toPublicHostedFile, type HostedFileRecord, type PortalStore, type PortalUser, type PublicHostedFile } from './store.ts';
 import type { HostedExtension } from '../extensions/hosted-plugin.ts';
+import { customWebAppDir, hasCustomWebAppBundle } from './hosted-app.ts';
 
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB
 const MAX_JSON_BODY = 32_768;
+const MAX_WEB_APP_JSON_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+function enrichHostedFile(
+  rec: HostedFileRecord,
+  live: AdminDatabaseStatus | undefined,
+  user: PortalUser,
+  store: PortalStore,
+  hostingRoot: string,
+): PublicHostedFile {
+  const pub = toPublicHostedFile(rec, live);
+  const orgSlug = user.orgSlug || store.ensureUserOrgSlug(user.id);
+  return {
+    ...pub,
+    appUrl: `/${encodeURIComponent(orgSlug)}/${encodeURIComponent(rec.dbName)}/login`,
+    hasCustomWebApp: hasCustomWebAppBundle(hostingRoot, user.id, rec.id),
+  };
+}
 
 export interface HostedFilesDeps {
   host: Host;
@@ -217,7 +237,9 @@ export async function handleHostedFilesRequest(
   // GET /api/portal/v1/hosted-files
   if (path === '/api/portal/v1/hosted-files' && method === 'GET') {
     const live = statusMap(host);
-    const files = store.listHostedFiles(user.id).map((rec) => toPublicHostedFile(rec, live.get(rec.dbName.toLowerCase())));
+    const files = store
+      .listHostedFiles(user.id)
+      .map((rec) => enrichHostedFile(rec, live.get(rec.dbName.toLowerCase()), user, store, hostingRoot));
     sendJson(200, { files });
     return true;
   }
@@ -278,7 +300,7 @@ export async function handleHostedFilesRequest(
         encrypted: rec.encrypted,
         sizeBytes,
       });
-      sendJson(201, { file: toPublicHostedFile(rec, status) });
+      sendJson(201, { file: enrichHostedFile(rec, status, user, store, hostingRoot) });
       return true;
     } catch (err) {
       if (destPath) {
@@ -303,7 +325,7 @@ export async function handleHostedFilesRequest(
   }
 
   // Per-file routes: /api/portal/v1/hosted-files/:id[/action]
-  const m = path.match(/^\/api\/portal\/v1\/hosted-files\/(hf_[a-f0-9]+)(?:\/(unlock|power|lock|replace|download))?$/);
+  const m = path.match(/^\/api\/portal\/v1\/hosted-files\/(hf_[a-f0-9]+)(?:\/(unlock|power|lock|replace|download|web-app))?$/);
   if (!m) return false;
 
   const fileId = m[1];
@@ -538,6 +560,64 @@ export async function handleHostedFilesRequest(
     return true;
   }
 
+  // POST /api/portal/v1/hosted-files/:id/web-app — publish custom static frontend bundle
+  if (action === 'web-app' && method === 'POST') {
+    const body = await readJson(req, MAX_WEB_APP_JSON_BYTES);
+    const filesObj = body.files;
+    if (!filesObj || typeof filesObj !== 'object' || Array.isArray(filesObj)) {
+      throw invalid('files must be a JSON object mapping relative paths to UTF-8 text contents');
+    }
+    const entries = Object.entries(filesObj as Record<string, unknown>);
+    if (entries.length === 0 || entries.length > 50) {
+      throw invalid('Provide between 1 and 50 web app files');
+    }
+    let hasIndex = false;
+    let totalBytes = 0;
+    const validated: Array<{ rel: string; buf: Buffer }> = [];
+    for (const [rawRel, rawContent] of entries) {
+      if (typeof rawContent !== 'string') throw invalid(`File "${rawRel}" content must be a string`);
+      const rel = rawRel.replace(/^\/+/, '').trim();
+      if (!rel || rel.includes('..') || rel.includes('\\') || !/^[A-Za-z0-9._/-]{1,160}$/.test(rel)) {
+        throw invalid(`Invalid web app file path: "${rawRel}"`);
+      }
+      if (rel === 'index.html') hasIndex = true;
+      const buf = Buffer.from(rawContent, 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > MAX_WEB_APP_JSON_BYTES) {
+        throw new ClientError(413, 'payload-too-large', 'Web app bundle exceeds 5 MiB limit');
+      }
+      validated.push({ rel, buf });
+    }
+    if (!hasIndex) throw invalid('Web app bundle must include index.html');
+
+    const appDir = customWebAppDir(hostingRoot, user.id, rec.id);
+    const resolvedRoot = resolve(appDir);
+    rmSync(resolvedRoot, { recursive: true, force: true });
+    mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
+    for (const { rel, buf } of validated) {
+      const target = resolve(resolvedRoot, rel);
+      if (target !== resolvedRoot && !target.startsWith(resolvedRoot + sep)) {
+        throw invalid(`Unsafe web app file path: "${rel}"`);
+      }
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, buf, { mode: 0o600 });
+    }
+    logs.event('portal.hosted.web-app.published', { userId: user.id, fileId: rec.id, dbName: rec.dbName, fileCount: validated.length, bytes: totalBytes });
+    const live = statusMap(host).get(rec.dbName.toLowerCase());
+    sendJson(200, { ok: true, fileCount: validated.length, file: enrichHostedFile(rec, live, user, store, hostingRoot) });
+    return true;
+  }
+
+  // DELETE /api/portal/v1/hosted-files/:id/web-app — revert to built-in customer web app
+  if (action === 'web-app' && method === 'DELETE') {
+    const appDir = customWebAppDir(hostingRoot, user.id, rec.id);
+    rmSync(appDir, { recursive: true, force: true });
+    logs.event('portal.hosted.web-app.removed', { userId: user.id, fileId: rec.id, dbName: rec.dbName });
+    const live = statusMap(host).get(rec.dbName.toLowerCase());
+    sendJson(200, { ok: true, file: enrichHostedFile(rec, live, user, store, hostingRoot) });
+    return true;
+  }
+
   // DELETE /api/portal/v1/hosted-files/:id
   if (!action && method === 'DELETE') {
     const existing = statusMap(host).get(rec.dbName.toLowerCase());
@@ -546,6 +626,7 @@ export async function handleHostedFilesRequest(
     } else if (existsSync(fullPath)) {
       try { unlinkSync(fullPath); } catch { /* ignore */ }
     }
+    try { rmSync(customWebAppDir(hostingRoot, user.id, rec.id), { recursive: true, force: true }); } catch { /* ignore */ }
     store.deleteHostedFile(user.id, rec.id);
     logs.event('portal.hosted.deleted', { userId: user.id, fileId: rec.id, dbName: rec.dbName });
     sendJson(200, { ok: true, id: rec.id });

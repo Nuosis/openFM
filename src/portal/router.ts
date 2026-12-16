@@ -221,6 +221,7 @@ export class PortalRouter {
           email: user.email,
           ...(user.name ? { name: user.name } : {}),
           ...(user.company ? { company: user.company } : {}),
+          orgSlug: user.orgSlug || this.store.ensureUserOrgSlug(user.id),
           plan: user.plan,
           ...(user.entitlementKind ? { entitlementKind: user.entitlementKind } : {}),
           ...(user.billingSuspended ? { billingSuspended: true } : {}),
@@ -481,6 +482,7 @@ export class PortalRouter {
           email: user.email,
           ...(user.name ? { name: user.name } : {}),
           ...(user.company ? { company: user.company } : {}),
+          orgSlug: user.orgSlug || this.store.ensureUserOrgSlug(user.id),
           plan: user.plan,
           ...(user.entitlementKind ? { entitlementKind: user.entitlementKind } : {}),
           ...(user.billingSuspended ? { billingSuspended: true } : {}),
@@ -498,10 +500,16 @@ export class PortalRouter {
       const body = await readJson(req, MAX_BODY);
       const name = typeof body.name === 'string' ? body.name : undefined;
       const company = typeof body.company === 'string' ? body.company : undefined;
-      if (name === undefined && company === undefined) {
-        throw invalid('Provide name or company to update');
+      const orgSlug = typeof body.orgSlug === 'string' ? body.orgSlug : undefined;
+      if (name === undefined && company === undefined && orgSlug === undefined) {
+        throw invalid('Provide name, company, or orgSlug to update');
       }
-      const updated = this.store.updateUserProfile(user.id, { name, company });
+      let updated: PortalUser | undefined;
+      try {
+        updated = this.store.updateUserProfile(user.id, { name, company, orgSlug });
+      } catch (e) {
+        throw invalid(e instanceof Error ? e.message : 'Invalid profile update');
+      }
       if (!updated) throw notFound();
       this.logs.event('portal.profile.updated', { userId: user.id });
       return sendJson(200, {
@@ -510,6 +518,7 @@ export class PortalRouter {
           email: updated.email,
           ...(updated.name ? { name: updated.name } : {}),
           ...(updated.company ? { company: updated.company } : {}),
+          orgSlug: updated.orgSlug || this.store.ensureUserOrgSlug(updated.id),
           plan: updated.plan,
           ...(updated.entitlementKind ? { entitlementKind: updated.entitlementKind } : {}),
           createdAt: updated.createdAt,

@@ -14,6 +14,7 @@ import { UiNavigationBridge } from '../agent/ui-bridge.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { PortalStore } from '../portal/store.ts';
 import { PortalRouter } from '../portal/router.ts';
+import { HostedAppRouter } from '../portal/hosted-app.ts';
 import { restorePersistedHostedFiles } from '../portal/hosted-files.ts';
 import { loadHostedExtension } from '../extensions/hosted-plugin.ts';
 import { serveShell } from './shell.ts';
@@ -116,6 +117,13 @@ const portal = new PortalRouter({
   hostingRoot: config.hostingRoot,
   hostedExtension,
 });
+const hostedApps = new HostedAppRouter({
+  host,
+  hostingRoot: config.hostingRoot,
+  store: portalStore,
+  origin,
+  logs,
+});
 const shared: Shared = {
   host, fmsWire, uiBridge, config, logs, ops, origin,
   sessions,
@@ -143,7 +151,10 @@ const server = createServer({ ...tlsOptions(config.tls), requestTimeout: 300_000
     : path === '/mcp' ? agent.handle(req, res)
     : path === '/portal' || path === '/portal/' || path.startsWith('/auth/') || path.startsWith('/api/portal/v1/') ? portal.handle(req, res)
     : path === '/app' || path.startsWith('/app/') ? serveShell(req, res, logs)
-    : router.handle(req, res);
+    : (() => {
+        const appRoute = hostedApps.resolveRoute(path);
+        return appRoute ? hostedApps.handle(req, res, appRoute) : router.handle(req, res);
+      })();
   handler.catch(() => {
     if (!res.headersSent) res.writeHead(500).end();
   });
