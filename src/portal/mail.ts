@@ -1,11 +1,12 @@
 // Pluggable magic-link mailer for openFM Developer Portal.
 // Supports Clarity backend send_system_mail, a generic HTTP webhook, or a local JSONL sink file for evals/dev.
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export interface PortalMailConfig {
   clarityBackendUrl?: string;
   clarityBackendToken?: string;
+  clarityBackendTokenFile?: string;
   webhookUrl?: string;
   sinkFile?: string;
 }
@@ -31,16 +32,19 @@ export async function sendMagicLinkEmail(cfg: PortalMailConfig | undefined, inpu
   }
 
   const clarityUrl = cfg?.clarityBackendUrl ?? process.env.OPENFM_CLARITY_MAIL_URL;
-  const clarityToken = cfg?.clarityBackendToken ?? process.env.OPENFM_CLARITY_MAIL_TOKEN;
+  let clarityToken = cfg?.clarityBackendToken ?? process.env.OPENFM_CLARITY_MAIL_TOKEN;
+  if (!clarityToken && cfg?.clarityBackendTokenFile && existsSync(cfg.clarityBackendTokenFile)) {
+    clarityToken = readFileSync(cfg.clarityBackendTokenFile, 'utf8').trim() || undefined;
+  }
   if (clarityUrl) {
     try {
       const res = await fetch(clarityUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(clarityToken ? { Authorization: `Bearer ${clarityToken}` } : {}),
+          ...(clarityToken ? { 'X-API-Key': clarityToken } : {}),
         },
-        body: JSON.stringify({ to: [{ email: input.email }], subject, text }),
+        body: JSON.stringify({ to: [{ email: input.email }], subject, text, from_name: 'openFM' }),
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) return { ok: false, via: 'clarity-backend', error: `Mail service returned HTTP ${res.status}` };
