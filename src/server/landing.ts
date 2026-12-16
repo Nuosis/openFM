@@ -63,222 +63,170 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>openFM</title>
+  <title>openFM | Your AI agent for FileMaker</title>
+  <meta name="description" content="Connect your AI agent to FileMaker 18+ to trace scripts, fix calculations and build new workflows. Self-host for free or use hosted MCP Dev Access.">
   <link rel="icon" type="image/svg+xml" href="/assets/openfm-mark.svg">
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #0f172a;
-      --surface-alt: #111c35;
-      --border: rgba(148, 163, 184, 0.18);
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-2: #2dd4bf;
-      --online: #34d399;
-      --online-bg: rgba(16, 185, 129, 0.14);
-      --online-border: rgba(52, 211, 153, 0.35);
+      color-scheme: dark;
+      --surface: #0c0d10;
+      --border: #262933;
+      --muted: #abb4c4;
+      --blue: #88baff;
     }
     * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      min-height: 100%;
-      background:
-        radial-gradient(900px 460px at 15% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
-        radial-gradient(760px 420px at 90% 10%, rgba(45, 212, 191, 0.09), transparent 55%),
-        var(--bg);
-      color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
-      -webkit-font-smoothing: antialiased;
-    }
     body {
+      margin: auto;
+      padding: 0 clamp(16px, 5vw, 64px);
+      max-width: 1240px;
+      background: #000;
+      color: #f3f5f8;
+      font: 1rem/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    header, nav, footer, .actions, .price {
       display: flex;
       align-items: center;
-      justify-content: center;
-      padding: 2rem 1.25rem;
-    }
-    main {
-      width: 100%;
-      max-width: 680px;
-      background: linear-gradient(180deg, rgba(17, 28, 53, 0.92), rgba(15, 23, 42, 0.96));
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      padding: 2.25rem;
-      box-shadow: 0 24px 64px rgba(2, 6, 23, 0.65);
-    }
-    header {
-      display: flex;
       flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 1rem;
-      padding-bottom: 1.5rem;
-      border-bottom: 1px solid var(--border);
+      gap: 16px 24px;
     }
-    .logo {
-      display: block;
-      width: 280px;
-      max-width: 100%;
-      height: auto;
-    }
-    .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      padding: 0.4rem 0.85rem;
-      border-radius: 999px;
-      background: var(--online-bg);
-      border: 1px solid var(--online-border);
-      color: var(--online);
-      font-size: 0.875rem;
-      font-weight: 600;
-      letter-spacing: 0.01em;
-    }
-    .status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--online);
-      box-shadow: 0 0 10px rgba(52, 211, 153, 0.85);
-    }
-    .meta {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 0.9rem;
-      margin: 1.5rem 0;
-    }
-    .stat {
-      background: rgba(11, 17, 32, 0.65);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 0.9rem 1.1rem;
-    }
-    .stat-label {
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-      margin-bottom: 0.35rem;
-    }
-    .stat-value {
-      font-size: 1.05rem;
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: var(--text);
-    }
-    .section-title {
-      margin: 1.5rem 0 0.75rem;
-      font-size: 0.8rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-    }
-    .endpoints {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: grid;
-      gap: 0.65rem;
-    }
-    .endpoints li {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.85rem 1rem;
-      border-radius: 12px;
-      background: rgba(11, 17, 32, 0.55);
-      border: 1px solid var(--border);
-    }
-    .endpoints code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.9rem;
-      color: var(--accent);
-    }
-    .endpoints span {
-      font-size: 0.875rem;
-      color: var(--muted);
-    }
-    .actions {
-      margin-top: 1.75rem;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.85rem;
-    }
-    .cta {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 0.8rem 1.45rem;
-      border-radius: 12px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.95rem;
-      color: #06131f;
-      background: linear-gradient(135deg, var(--accent-2), var(--accent));
-      box-shadow: 0 10px 26px rgba(56, 189, 248, 0.25);
-    }
-    .cta:hover {
-      filter: brightness(1.06);
-    }
-    .health-link {
-      color: var(--muted);
-      text-decoration: none;
-      font-size: 0.875rem;
-      padding: 0.5rem 0.75rem;
+    header, .price { justify-content: space-between; }
+    header, footer { padding: 24px 0; font-size: .94rem; }
+    header a, .actions a, .online { text-decoration: none; }
+    a { color: var(--blue); text-underline-offset: 4px; }
+    a:hover { color: white; text-decoration: underline; }
+    a:focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }
+    .button {
+      display: inline-block;
       border-radius: 8px;
-      border: 1px solid var(--border);
+      background: #2563eb;
+      color: white;
+      font-weight: 600;
+      padding: 12px 24px;
     }
-    .health-link:hover {
-      color: var(--text);
-      border-color: rgba(148, 163, 184, 0.4);
-    }
-    @media (max-width: 520px) {
-      main { padding: 1.5rem; }
-      .meta { grid-template-columns: 1fr; }
+    .button:hover { background: #1d4ed8; text-decoration: none; }
+    section, footer { border-top: 1px solid var(--border); }
+    section { padding: clamp(40px, 6vw, 64px) 0; }
+    .hero, .grid, .comparison { display: grid; gap: 32px 48px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hero { grid-template-columns: 1.25fr 1fr; align-items: center; }
+    h1, h2, h3, p, blockquote, dl, dd { margin: 0; }
+    h1, h2, h3, strong { font-weight: 600; line-height: 1.12; text-wrap: balance; }
+    h1 { font-size: clamp(2.5rem, 6vw, 4.75rem); letter-spacing: -.055em; }
+    h1 span { color: var(--blue); }
+    h2 { font-size: clamp(1.8rem, 4vw, 2.5rem); letter-spacing: -.04em; margin-bottom: 32px; }
+    h3 { font-size: 1.25rem; letter-spacing: -.02em; }
+    p, footer, dt { color: var(--muted); }
+    p { margin-top: 12px; max-width: 58ch; }
+    .hero p { margin: 24px 0 32px; font-size: 1.15rem; max-width: 44ch; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: clamp(20px, 3vw, 32px); }
+    blockquote { font-size: 1.25rem; line-height: 1.4; border-left: 3px solid #3b82f6; padding-left: 16px; }
+    dl { margin-top: 24px; font-size: .94rem; }
+    dl div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border); }
+    dd { font-weight: 500; }
+    dl div:last-child { padding-bottom: 0; }
+    dl div:last-child dd { color: #74e5ba; }
+    .comparison { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .price strong { font-size: 1.5rem; color: var(--blue); }
+    .price small { font-size: 1rem; font-weight: 400; }
+    .panel p { margin: 20px 0; }
+    .license { max-width: none; margin-top: 24px; font-size: .94rem; }
+    .online { border: 1px solid #215441; border-radius: 24px; padding: 4px 12px; color: #74e5ba; background: #081d17; }
+    footer { font-variant-numeric: tabular-nums; }
+    @media (max-width: 800px) {
+      .hero, .comparison, .grid { grid-template-columns: 1fr; }
+      nav { gap: 16px; }
     }
   </style>
 </head>
 <body>
+  <header>
+    <img src="/assets/openfm-logo-dark.svg" alt="openFM" width="160" height="40">
+    <nav aria-label="Main">
+      <a href="#pricing">Pricing</a>
+      <a href="https://github.com/Nuosis/openFM">GitHub</a>
+      <a href="/portal/">Sign in</a>
+    </nav>
+  </header>
   <main>
-    <header>
-      <img class="logo" src="/assets/openfm-logo-dark.svg" alt="openFM" width="280" height="70">
-      <div class="status-pill" role="status" aria-live="polite">
-        <span class="status-dot" aria-hidden="true"></span>
-        Online
+    <section class="hero">
+      <div>
+        <h1>Become a <span>FileMaker process wizard.</span></h1>
+        <p>You know how your business runs. Tell your AI agent what should work differently. With openFM, it can read your data and build the change right in FileMaker.</p>
+        <div class="actions">
+          <a class="button" href="/portal/">Get started</a>
+          <a href="/app/">Open openFM Client</a>
+        </div>
       </div>
-    </header>
-
-    <section class="meta" aria-label="Server status">
-      <div class="stat">
-        <div class="stat-label">Version</div>
-        <div class="stat-value">v${ver}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Uptime</div>
-        <div class="stat-value">${up}</div>
+      <div class="panel">
+        <blockquote>“I keep a sticky note for every quote I need to chase. Can we put that on the quote itself?”</blockquote>
+        <dl aria-label="Example FileMaker changes">
+          <div><dt>New field</dt><dd>Follow-up date</dd></div>
+          <div><dt>Button on quote layout</dt><dd>Follow up in 7 days</dd></div>
+          <div><dt>Script</dt><dd>Set date to today + 7</dd></div>
+          <div><dt>Calculated reminder</dt><dd>Follow up today</dd></div>
+        </dl>
       </div>
     </section>
-
-    <h2 class="section-title">Endpoints</h2>
-    <ul class="endpoints">
-      <li><code>/portal/</code><span>Developer Portal &amp; Sign In</span></li>
-      <li><code>/app/</code><span>Web App (PWA)</span></li>
-      <li><code>/fmi/odata/v4/{db}</code><span>FileMaker OData v4 API</span></li>
-      <li><code>/mcp</code><span>Model Context Protocol (JSON-RPC)</span></li>
-      <li><code>/fmi/admin/api/v2</code><span>Server Admin API</span></li>
-    </ul>
-
-    <div class="actions">
-      <a class="cta" href="/portal/">Developer Portal</a>
-      <a class="cta" href="/app/" style="background:transparent;border:1px solid #2b3140;">Open openFM App</a>
-      <a class="health-link" href="/health">/health</a>
-    </div>
+    <section>
+      <h2>What needs fixing in FileMaker?</h2>
+      <div class="grid">
+        <article>
+          <h3>Build your process wish list</h3>
+          <p>Still tracking callbacks in a spreadsheet? Ask your agent to add a table for calls, fields for notes and a button on the customer layout.</p>
+        </article>
+        <article>
+          <h3>Troubleshoot and repair</h3>
+          <p>When an invoice total looks wrong, trace the live record back to the calculation. Test the fix on a copy against an invoice you know is right.</p>
+        </article>
+        <article>
+          <h3>Untangle legacy spaghetti</h3>
+          <p>Three buttons mark a job complete. Compare their scripts, keep the rules your team still needs and give everyone one clear way to close a job.</p>
+        </article>
+        <article>
+          <h3>Understand an inherited file</h3>
+          <p>Inherited a file or forgotten how you built it five years ago? Export a Database Design Report (DDR) and ask which fields, scripts and calculations decide who gets a discount.</p>
+        </article>
+      </div>
+    </section>
+    <section>
+      <h2>openFM or FileMaker ADK?</h2>
+      <div class="comparison">
+        <article>
+          <h3>Keep your version</h3>
+          <p>openFM works with FileMaker 18 and later. Claris offers its <a href="https://www.claris.com/filemaker/agentic-development/">Agentic Development Kit</a> in a FileMaker Pro preview. After the preview, Claris requires the latest version of FileMaker 2026.</p>
+        </article>
+        <article>
+          <h3>Skip the desktop install</h3>
+          <p>Instead of installing the ADK preview, sign in, generate a key and download the Skill and setup guide. Hosted openFM connects your agent to your existing FileMaker Server.</p>
+        </article>
+        <article>
+          <h3>Change the tools, too</h3>
+          <p>Read the openFM source, adapt it or self-host it. Send a fix on <a href="https://github.com/Nuosis/openFM">GitHub</a> or ask your agent to submit a bug report or pull request.</p>
+        </article>
+      </div>
+    </section>
+    <section id="pricing">
+      <h2>Pricing</h2>
+      <div class="grid">
+        <article class="panel">
+          <div class="price"><h3>Self-hosted CLI kit</h3><strong>Free</strong></div>
+          <p>Run openFM on your machine. Give your agent the portal’s setup prompt and start with a copy of your FileMaker file.</p>
+          <a href="/portal/">Get the free kit</a>
+        </article>
+        <article class="panel">
+          <div class="price"><h3>Hosted MCP Dev Access</h3><strong>$100<small>/seat/mo</small></strong></div>
+          <p>For developers and agencies working on live client systems. We run the MCP connection. You keep your FileMaker Server.</p>
+          <a href="/portal/">Get Dev Access</a>
+        </article>
+      </div>
+      <p class="license">Design changes require Full Access. Back up your file before making changes.</p>
+      <p class="license"><a href="https://github.com/Nuosis/openFM/blob/main/LICENSE">FSL-1.1-MIT</a> lets you use and modify openFM for free in your business and for paid client work. You can’t resell it as a competing product or service. Each version becomes open source under MIT after two years.</p>
+    </section>
   </main>
+  <footer aria-label="Server status">
+    <a class="online" href="/health"><span role="status" aria-live="polite">Online</span></a>
+    <span>Version v${ver}</span>
+    <span>Uptime ${up}</span>
+  </footer>
 </body>
 </html>
 `;
