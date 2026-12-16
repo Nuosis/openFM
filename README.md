@@ -107,6 +107,23 @@ openfm --url https://127.0.0.1:7443 --ca runtime/tls/ca.pem -d MyApp -a Admin sc
 
 ---
 
+## Self-Hosting Hardware & Sizing
+
+`openFM` runs as a single lightweight Node.js 26 process with zero external database or JVM runtime dependencies. Primary resource drivers are `.fmp12` file size during in-memory write/EAR candidate builds and fast SSD/NVMe headroom for immutable generation clones, atomic write staging, and sandbox eval clones.
+
+*(Engineering estimates for typical business `.fmp12` files up to ~250–500 MB each; not formal load-test SLAs.)*
+
+| Deployment Profile | Minimum | Recommended | Notes |
+| --- | --- | --- | --- |
+| **1 file, up to 5 active users** | **1 vCPU · 1 GB RAM · 10 GB NVMe** | **2 vCPU · 2 GB RAM · 20 GB NVMe** | 2 GB RAM recommended if the file exceeds ~200 MB or uses EAR writes / sandbox evals. |
+| **Up to 3 files, 20 active users** | **2 vCPU · 2 GB RAM · 20 GB NVMe** | **4 vCPU · 4 GB RAM · 40 GB NVMe** | Handles concurrent OData/Client API reads, calc evaluation, TLS, and EAR writes smoothly. |
+
+**Scaling rules of thumb:**
+- **RAM:** Budget at least `512 MB + (3 × largest single .fmp12 file size)` when using **EAR writes** or **Sandbox Evals** (e.g., a 1 GB EAR file needs 4 GB RAM even for 5 users).
+- **Storage:** Keep at least **5× total `.fmp12` file size** free on SSD/NVMe (live files + generation clones + atomic staging + eval sandboxes + logs). Filesystems with copy-on-write reflinks (APFS, XFS, Btrfs) make generation clones instant with minimal extra disk usage.
+
+---
+
 ## Connecting an Agent Harness / MCP Client (Alpha)
 
 The recommended alpha workflow is **local-first**: run your own local openFM server over the `.fmp12` file copies you want to work on, connect your agent harness to that local server, and give the agent native FileMaker credentials only for the specific files it should access. Every read, record edit, and design change is enforced against that account's native FileMaker privilege set.
