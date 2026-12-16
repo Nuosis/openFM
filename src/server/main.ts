@@ -1,6 +1,6 @@
 // Entry point: node src/server/main.ts --config runtime/config.json
 import { createServer } from 'node:https';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { Host } from '../native/host.ts';
 import { Router } from '../odata/router.ts';
 import { AgentRouter } from '../agent/router.ts';
@@ -15,6 +15,7 @@ import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { PortalStore } from '../portal/store.ts';
 import { PortalRouter } from '../portal/router.ts';
 import { restorePersistedHostedFiles } from '../portal/hosted-files.ts';
+import { loadHostedExtension } from '../extensions/hosted-plugin.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
 import { loadConfig } from './config.ts';
@@ -90,7 +91,21 @@ const sessionSweepTimer = setInterval(() => {
 }, 30_000);
 sessionSweepTimer.unref();
 const portalStore = new PortalStore(config.portal!.dataFile!, config.portal!.keyFile!);
+const hostedExtension = await loadHostedExtension({
+  portalDataDir: dirname(config.portal!.dataFile!),
+  encryptSecret: (plain) => portalStore.encryptSecret(plain),
+  decryptSecret: (blob) => portalStore.decryptSecret(blob),
+});
+if (hostedExtension) {
+  portalStore.onHostedFileDeleted((userId, fileId) => hostedExtension.onHostedFileDeleted?.(userId, fileId));
+  logs.event('server.hosted-extension', { id: hostedExtension.id });
+}
 await restorePersistedHostedFiles(host, config.hostingRoot, portalStore, logs);
+const workspaceDir = arg('--workspace')
+  ? resolve(arg('--workspace')!)
+  : process.env.OPENFM_WORKSPACE_DIR?.trim()
+    ? resolve(process.env.OPENFM_WORKSPACE_DIR.trim())
+    : localBootstrap?.hostingRoot;
 const portal = new PortalRouter({
   store: portalStore,
   origin,
@@ -99,6 +114,7 @@ const portal = new PortalRouter({
   stripe: config.portal?.stripe,
   host,
   hostingRoot: config.hostingRoot,
+  hostedExtension,
 });
 const shared: Shared = {
   host, fmsWire, uiBridge, config, logs, ops, origin,
@@ -106,6 +122,9 @@ const shared: Shared = {
   accountLimiter: new FailureLimiter(config.limits.failuresPerMinute),
   ipLimiter: new FailureLimiter(config.limits.failuresPerMinute * 10),
   portalStore,
+  hostedExtension,
+  workspaceDir,
+  localWorkspaceAuthorized: Boolean(localBootstrap || arg('--workspace') || process.env.OPENFM_WORKSPACE_DIR?.trim()),
 };
 const client = new ClientRouter(shared);
 const agent = new AgentRouter(shared);

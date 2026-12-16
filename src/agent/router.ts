@@ -37,6 +37,27 @@ import {
   UnknownBestPracticesTopicError,
 } from './best-practices.ts';
 import {
+  DEVELOPMENT_PROCESS_INITIALIZE_INSTRUCTIONS,
+  DEVELOPMENT_PROCESS_PROMPTS,
+  DEVELOPMENT_PROCESS_RESOURCES,
+  DEVELOPMENT_PROCESS_TOOL_NAME,
+  getDevelopmentProcessPrompt,
+  getDevelopmentProcessTopic,
+  readDevelopmentProcessResource,
+  UnknownDevelopmentProcessTopicError,
+} from './development-process.ts';
+import {
+  readLocalWorkspaceContext,
+  saveLocalWorkspaceContext,
+  updateLocalWorkspacePreferences,
+  WORKSPACE_CONTEXT_URI,
+  WORKSPACE_PREFERENCES_URI,
+  WORKSPACE_RESOURCES,
+  WORKSPACE_TOOL_DEFS,
+  WORKSPACE_TOOL_NAMES,
+  type WorkspacePreferences,
+} from './workspace.ts';
+import {
   callTool,
   DESIGN_VERIFY_NAMES,
   DESIGN_VERIFY_TOOL_DEFS,
@@ -106,6 +127,54 @@ export class AgentRouter {
     return m?.[1];
   }
 
+  private resolveWorkspaceDir(): string {
+    return this.s.workspaceDir ?? this.s.config.hostingRoot;
+  }
+
+  private resolveDefaultTargetId(binding: Binding | undefined, targetIdArg?: string): string {
+    if (targetIdArg && targetIdArg.trim()) return targetIdArg.trim();
+    return binding?.dbId ?? 'default';
+  }
+
+  private canAccessLocalWorkspace(binding: Binding | undefined, ctx: { requestId: string; db?: string; account?: string; generation?: number }, drop: () => void): boolean {
+    if (!this.s.localWorkspaceAuthorized || !binding || isRemoteBinding(binding)) return false;
+    const lease = useBinding(this.s, binding, ctx, drop);
+    try {
+      const adm = designAdmission(lease.snapshot, binding.principal);
+      return adm.ok;
+    } finally {
+      lease.release();
+    }
+  }
+
+  private assertWorkspaceAuthorized(
+    portalAuth: { user: PortalUser; key: ApiKeyRecord } | undefined,
+    binding: Binding | undefined,
+    ctx: { requestId: string; db?: string; account?: string; generation?: number },
+    drop: () => void,
+  ): void {
+    if (portalAuth && this.s.portalStore) return;
+    if (this.canAccessLocalWorkspace(binding, ctx, drop)) return;
+    throw new ClientError(
+      403,
+      'forbidden',
+      'Workspace access requires a personal hosted API key or local serve mode with Full Access privileges.',
+    );
+  }
+
+  private getWorkspaceSnapshot(
+    portalAuth: { user: PortalUser; key: ApiKeyRecord } | undefined,
+    binding: Binding | undefined,
+    targetIdArg?: string,
+  ) {
+    const kaiAvailable = Boolean(portalAuth && this.s.hostedExtension?.mcpTools.some((t) => t.name.startsWith('kai_')));
+    const targetId = this.resolveDefaultTargetId(binding, targetIdArg);
+    if (portalAuth && this.s.portalStore) {
+      return this.s.portalStore.getWorkspaceContext(portalAuth.user.id, targetId, kaiAvailable);
+    }
+    return readLocalWorkspaceContext(this.resolveWorkspaceDir(), targetId, kaiAvailable);
+  }
+
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const started = performance.now();
     const ctx = { requestId: randomUUID(), route: '/mcp', db: undefined as string | undefined, account: undefined as string | undefined, generation: undefined as number | undefined };
@@ -168,23 +237,54 @@ export class AgentRouter {
               protocolVersion: version,
               capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
               serverInfo: { name: 'fm-rebuild', version: '0.1.0' },
-              instructions: `Authenticated native FileMaker access (browse, inspect, and record create/update/delete where authorized).\n\n${BEST_PRACTICES_INITIALIZE_INSTRUCTIONS}`,
+              instructions: `Authenticated native FileMaker access (browse, inspect, and record create/update/delete where authorized).\n\n${BEST_PRACTICES_INITIALIZE_INSTRUCTIONS}\n\n${DEVELOPMENT_PROCESS_INITIALIZE_INSTRUCTIONS}`,
             },
           });
         }
         case 'ping':
           return send(200, { jsonrpc: '2.0', id: body.id, result: {} });
-        case 'resources/list':
-          return send(200, { jsonrpc: '2.0', id: body.id, result: { resources: BEST_PRACTICES_RESOURCES } });
+        case 'resources/list': {
+          const canWs = Boolean(portalAuth && this.s.portalStore) || this.canAccessLocalWorkspace(binding, ctx, drop);
+          return send(200, {
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              resources: [
+                ...BEST_PRACTICES_RESOURCES,
+                ...DEVELOPMENT_PROCESS_RESOURCES,
+                ...(canWs ? WORKSPACE_RESOURCES : []),
+              ],
+            },
+          });
+        }
         case 'resources/read': {
           const p = body.params as { uri?: unknown } | undefined;
           if (typeof p?.uri !== 'string' || !p.uri) return send(200, rpcError(body.id, -32602, 'resources/read requires a string uri'));
-          const content = readBestPracticesResource(p.uri);
+          if (p.uri === WORKSPACE_CONTEXT_URI || p.uri === WORKSPACE_PREFERENCES_URI) {
+            try {
+              this.assertWorkspaceAuthorized(portalAuth, binding, ctx, drop);
+            } catch (e) {
+              const err = asClientError(e) ?? new ClientError(403, 'forbidden', 'Workspace access denied');
+              return send(200, rpcError(body.id, -32001, err.message, { status: err.status, code: err.code }));
+            }
+            const snap = this.getWorkspaceSnapshot(portalAuth, binding);
+            const payload = p.uri === WORKSPACE_PREFERENCES_URI ? snap.preferences : snap;
+            return send(200, {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { contents: [{ uri: p.uri, mimeType: 'application/json', text: json(payload) }] },
+            });
+          }
+          const content = readBestPracticesResource(p.uri) ?? readDevelopmentProcessResource(p.uri);
           if (!content) return send(200, rpcError(body.id, -32002, `Resource not found: ${p.uri}`));
           return send(200, { jsonrpc: '2.0', id: body.id, result: { contents: [content] } });
         }
         case 'prompts/list':
-          return send(200, { jsonrpc: '2.0', id: body.id, result: { prompts: BEST_PRACTICES_PROMPTS } });
+          return send(200, {
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { prompts: [...BEST_PRACTICES_PROMPTS, ...DEVELOPMENT_PROCESS_PROMPTS] },
+          });
         case 'prompts/get': {
           const p = body.params as { name?: unknown; arguments?: unknown } | undefined;
           if (typeof p?.name !== 'string' || !p.name) return send(200, rpcError(body.id, -32602, 'prompts/get requires a prompt name'));
@@ -193,16 +293,20 @@ export class AgentRouter {
             return send(200, rpcError(body.id, -32602, 'prompts/get arguments must be an object'));
           }
           try {
-            const prompt = getBestPracticesPrompt(p.name, pArgs as Record<string, string | undefined> | undefined);
+            const typedArgs = pArgs as Record<string, string | undefined> | undefined;
+            const prompt = getBestPracticesPrompt(p.name, typedArgs) ?? getDevelopmentProcessPrompt(p.name, typedArgs);
             if (!prompt) return send(200, rpcError(body.id, -32602, `Unknown prompt: ${p.name}`));
             return send(200, { jsonrpc: '2.0', id: body.id, result: prompt });
           } catch (e) {
-            if (e instanceof UnknownBestPracticesTopicError) return send(200, rpcError(body.id, -32602, e.message));
+            if (e instanceof UnknownBestPracticesTopicError || e instanceof UnknownDevelopmentProcessTopicError) {
+              return send(200, rpcError(body.id, -32602, e.message));
+            }
             throw e;
           }
         }
         case 'tools/list': {
-          const portalTools = portalAuth ? PORTAL_HOST_TOOL_DEFS : [];
+          const extTools = portalAuth && this.s.hostedExtension ? this.s.hostedExtension.mcpTools : [];
+          const portalTools = portalAuth ? [...PORTAL_HOST_TOOL_DEFS, ...extTools] : [];
           if (portalAuth || !binding) {
             // Advertise a stable catalog for personal API keys regardless of active host binding
             // so clients that cache tools/list can invoke any FileMaker tool after connect_saved_host
@@ -210,6 +314,7 @@ export class AgentRouter {
             const configReadOnly = this.s.config.readOnly === true;
             const tools = [
               ...portalTools,
+              ...(portalAuth ? WORKSPACE_TOOL_DEFS : []),
               ...FEEDBACK_TOOL_DEFS,
               ...TOOLS,
               ...UI_NAV_TOOL_DEFS,
@@ -231,8 +336,10 @@ export class AgentRouter {
             const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly, designWriteAllowed };
             const canWrite = this.s.ops.writeAdmitted(rc);
             const canDesign = this.s.ops.designAdmitted(rc);
+            const canLocalWs = Boolean(this.s.localWorkspaceAuthorized && !remote && canDesign);
             const tools = [
               ...portalTools,
+              ...(canLocalWs ? WORKSPACE_TOOL_DEFS : []),
               ...FEEDBACK_TOOL_DEFS,
               ...TOOLS,
               ...UI_NAV_TOOL_DEFS,
@@ -295,6 +402,97 @@ export class AgentRouter {
               return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
             } catch (e) {
               const err = asClientError(e) ?? new ClientError(500, 'internal', e instanceof Error ? e.message : 'GitHub submission failed');
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+            }
+          }
+          if (p.name === DEVELOPMENT_PROCESS_TOOL_NAME) {
+            try {
+              const rawArgs = args as Record<string, unknown>;
+              if (rawArgs.topic !== undefined && typeof rawArgs.topic !== 'string') {
+                throw new ClientError(400, 'invalid-request', 'topic must be a string');
+              }
+              const data = getDevelopmentProcessTopic(rawArgs.topic as string | undefined);
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+            } catch (e) {
+              const err = asClientError(e) ?? new ClientError(400, 'invalid-request', e instanceof Error ? e.message : 'Invalid topic');
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+            }
+          }
+          if (WORKSPACE_TOOL_NAMES.has(p.name)) {
+            try {
+              this.assertWorkspaceAuthorized(portalAuth, binding, ctx, drop);
+              const rawArgs = args as Record<string, unknown>;
+              const targetId = this.resolveDefaultTargetId(
+                binding,
+                typeof rawArgs.targetId === 'string' ? rawArgs.targetId : undefined,
+              );
+              let data: unknown;
+              if (p.name === 'workspace_get_context') {
+                data = this.getWorkspaceSnapshot(portalAuth, binding, targetId);
+              } else if (p.name === 'workspace_update_preferences') {
+                const scope = rawArgs.scope === 'global' ? 'global' : 'project';
+                const replace = rawArgs.replace === true;
+                if (portalAuth && this.s.portalStore) {
+                  data = this.s.portalStore.updateWorkspacePreferences(
+                    portalAuth.user.id,
+                    scope,
+                    targetId,
+                    rawArgs.preferences as WorkspacePreferences,
+                    replace,
+                  );
+                } else {
+                  data = updateLocalWorkspacePreferences(
+                    this.resolveWorkspaceDir(),
+                    scope,
+                    rawArgs.preferences as WorkspacePreferences,
+                    replace,
+                  );
+                }
+              } else if (p.name === 'workspace_save_context') {
+                const mode = rawArgs.mode === 'append' || rawArgs.mode === 'upsert-section' ? rawArgs.mode : 'replace';
+                const section = typeof rawArgs.section === 'string' ? rawArgs.section : undefined;
+                if (portalAuth && this.s.portalStore) {
+                  data = this.s.portalStore.saveWorkspaceContext(portalAuth.user.id, targetId, {
+                    markdown: rawArgs.markdown as string,
+                    mode,
+                    section,
+                  });
+                } else {
+                  data = saveLocalWorkspaceContext(this.resolveWorkspaceDir(), {
+                    markdown: rawArgs.markdown as string,
+                    mode,
+                    section,
+                  });
+                }
+              }
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+            } catch (e) {
+              const status = (e as { status?: number }).status ?? 400;
+              const code = (e as { code?: string }).code ?? 'invalid-request';
+              const err = asClientError(e) ?? new ClientError(status, code, e instanceof Error ? e.message : 'Workspace tool failed');
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+            }
+          }
+          if (this.s.hostedExtension?.mcpTools.some((t) => t.name === p.name)) {
+            try {
+              if (!portalAuth || !this.s.portalStore) throw new ClientError(403, 'forbidden', 'Hosted extension tools require a personal API key');
+              const data = await this.s.hostedExtension.handleMcpTool(p.name, args as Record<string, unknown>, {
+                user: portalAuth.user,
+                host: this.s.host,
+                hostingRoot: this.s.config.hostingRoot,
+                store: this.s.portalStore,
+                logs: this.s.logs,
+                requestId: ctx.requestId,
+              });
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+            } catch (e) {
+              const err = asClientError(e) ?? new ClientError(500, 'internal', e instanceof Error ? e.message : 'Hosted extension tool failed');
               const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
               return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
             }

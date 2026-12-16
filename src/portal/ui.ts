@@ -1,9 +1,21 @@
-// Self-contained CIG-style dark-mode Developer Portal HTML/CSS/JS (/portal/).
-// Passwordless email magic link + WebAuthn passkey sign-in, free local CLI copy-paste kit,
-// paid API key + downloadable Skill/Setup kit, auto-saved hosts + optional encrypted creds,
-// and one-click /app/ client launch.
+// Self-contained dark-mode Developer Portal HTML/CSS/JS (/portal/).
+// Passwordless email magic link + WebAuthn passkey sign-in, and three unified sections:
+// Client (connected hosts), Server (files on/off, logs, Kai, Eval Suite), and Settings (billing, invoices, user info, API keys).
 
-export function renderPortalHtml(): string {
+import type { HostedExtensionPortalUi } from '../extensions/hosted-plugin.ts';
+
+export function renderPortalHtml(extUi?: HostedExtensionPortalUi): string {
+  const extTabs = extUi?.serverTabs ?? [];
+  const allServerTabsJson = JSON.stringify(['files', 'logs', ...extTabs.map((t) => t.id)]);
+  const extTabButtonsHtml = extTabs
+    .map((t) => `        <button id="server-tab-${t.id}" type="button" class="sub-tab" role="tab" aria-selected="false" data-server-tab="${t.id}">${t.label}</button>`)
+    .join('\n');
+  const extTabPanesHtml = extTabs
+    .map((t) => `      <div id="server-pane-${t.id}" class="hidden" style="display:flex;flex-direction:column;gap:14px;">\n${t.paneHtml}\n      </div>`)
+    .join('\n');
+  const extRowActionsJson = JSON.stringify(
+    extTabs.filter((t) => t.rowActionLabel).map((t) => ({ id: t.id, label: t.rowActionLabel! })),
+  );
   return `<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -35,7 +47,7 @@ export function renderPortalHtml(): string {
     a:hover { text-decoration: underline; }
     .hidden { display: none !important; }
 
-    /* CIG-style centered sign-in card */
+    /* Centered sign-in card */
     .signin-wrap {
       min-height: 100vh;
       display: flex;
@@ -62,17 +74,38 @@ export function renderPortalHtml(): string {
 
     .field { display: flex; flex-direction: column; gap: 6px; }
     .field label { font-size: 13px; color: var(--muted); font-weight: 500; }
-    .field input, .field textarea {
+    .field input, .field textarea, .portal-input {
       width: 100%;
       background: #07080a;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 11px 12px;
+      padding: 10px 12px;
       font-size: 14px;
       font-family: inherit;
     }
-    .field input:focus, .field textarea:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+    .field input:read-only { color: var(--muted); cursor: default; }
+    .field input:focus, .field textarea:focus, .portal-input:focus, .portal-select:focus {
+      outline: 2px solid var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* Consistent select control with custom chevron */
+    .portal-select {
+      appearance: none;
+      -webkit-appearance: none;
+      background-color: #07080a;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%2398a1b2' d='M2.2 4.2L6 8l3.8-3.8-.9-.9L6 6.2 3.1 3.3z'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 12px center;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 34px 10px 12px;
+      font-size: 13.5px;
+      font-family: inherit;
+      cursor: pointer;
+    }
 
     .btn {
       display: inline-flex;
@@ -80,13 +113,13 @@ export function renderPortalHtml(): string {
       justify-content: center;
       gap: 8px;
       border-radius: 8px;
-      padding: 11px 16px;
+      padding: 10px 16px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
       border: 1px solid transparent;
       text-decoration: none !important;
-      transition: background 0.15s, border-color 0.15s;
+      transition: background-color 0.15s ease-out, border-color 0.15s ease-out;
     }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-primary { background: var(--accent); color: #fff; }
@@ -117,20 +150,118 @@ export function renderPortalHtml(): string {
     .alert-warn { background: #271b07; border-color: #6b4509; color: #fde68a; }
     .alert-err { background: #2a1013; border-color: #6b1d24; color: #fecaca; }
 
-    /* Dashboard */
-    .dash-wrap { max-width: 960px; margin: 0 auto; padding: 28px 20px 64px; display: flex; flex-direction: column; gap: 20px; }
+    /* Unified Portal Shell */
+    .dash-wrap { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 18px; }
     .topbar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding-bottom: 16px;
+      padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
     }
-    .topbar-left { display: flex; align-items: center; gap: 14px; }
-    .topbar-left img { width: 150px; height: auto; }
+    .topbar-left { display: flex; align-items: center; gap: 12px; }
+    .topbar-left img { width: 144px; height: auto; }
     .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    /* Primary 3-Section Unified Nav */
+    .section-nav {
+      display: flex;
+      gap: 6px;
+      padding: 5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      width: fit-content;
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+    .section-tab {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 8px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s ease-out, color 0.15s ease-out;
+    }
+    .section-tab:hover { color: var(--text); }
+    .section-tab.active {
+      background: var(--surface-2);
+      border-color: #363c4d;
+      color: var(--text);
+    }
+
+    /* Secondary Sub-Navigation inside Server & Settings */
+    .sub-nav {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    .sub-tab {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s ease-out, border-color 0.15s ease-out, color 0.15s ease-out;
+    }
+    .sub-tab:hover { color: var(--text); border-color: #3f4556; }
+    .sub-tab.active {
+      background: #14223d;
+      border-color: var(--accent);
+      color: #dbeafe;
+    }
+
+    /* Power On/Off Switch */
+    .power-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px 4px 6px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .power-switch:disabled { opacity: 0.45; cursor: not-allowed; }
+    .power-track {
+      width: 30px;
+      height: 16px;
+      border-radius: 999px;
+      background: #272b36;
+      position: relative;
+      display: inline-block;
+      transition: background-color 0.15s ease-out;
+    }
+    .power-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #cbd5e1;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.15s ease-out;
+    }
+    .power-switch[aria-checked="true"] {
+      border-color: #1c5a35;
+      color: #86efac;
+    }
+    .power-switch[aria-checked="true"] .power-track { background: #16a34a; }
+    .power-switch[aria-checked="true"] .power-thumb { transform: translateX(14px); background: #fff; }
+
     .badge {
       display: inline-flex;
       align-items: center;
@@ -144,18 +275,21 @@ export function renderPortalHtml(): string {
     .badge-dev { background: #0d223f; border-color: #1e4b8a; color: #93c5fd; }
     .badge-free { background: #191c24; color: #cbd5e1; }
     .badge-ok { background: #0d2618; border-color: #1f5c39; color: #86efac; }
+    .badge-warn { background: #271b07; border-color: #6b4509; color: #fde68a; }
+    .badge-err { background: #2a1013; border-color: #6b1d24; color: #fecaca; }
 
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 22px 24px;
+      padding: 20px 22px;
       display: flex;
       flex-direction: column;
       gap: 14px;
     }
     .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
     .card h2 { margin: 0; font-size: 18px; font-weight: 600; }
+    .card h3 { margin: 0; font-size: 15px; font-weight: 600; }
     .card p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
 
     .code-box {
@@ -189,7 +323,32 @@ export function renderPortalHtml(): string {
     .item-title { font-weight: 600; font-size: 14px; }
     .item-sub { font-size: 12.5px; color: var(--muted); font-family: var(--mono); }
 
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+
+    .stat-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .stat-val { font-size: 16px; font-weight: 600; color: var(--text); }
+
+    .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .data-table th, .data-table td {
+      border-bottom: 1px solid var(--border);
+      padding: 10px 10px;
+      text-align: left;
+      vertical-align: middle;
+    }
+    .data-table th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .data-table tbody tr:last-child td { border-bottom: none; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: #08090c; }
+
     .secret-reveal {
       background: #0c2215;
       border: 1px solid #1c5a35;
@@ -200,6 +359,7 @@ export function renderPortalHtml(): string {
       gap: 8px;
     }
     .secret-reveal code { font-family: var(--mono); font-size: 13px; color: #86efac; word-break: break-all; }
+${extUi?.css ?? ''}
   </style>
 </head>
 <body>
@@ -251,100 +411,31 @@ export function renderPortalHtml(): string {
         <span id="plan-badge" class="badge badge-free">Free</span>
       </div>
       <div class="topbar-right">
-        <span id="user-email" style="font-size:13px;color:var(--muted);"></span>
-        <button id="enroll-passkey-btn" type="button" class="btn btn-outline btn-sm hidden">Add passkey</button>
-        <a href="/app/" class="btn btn-outline btn-sm">Open Client</a>
+        <span id="user-identity" style="font-size:13px;color:var(--muted);"></span>
         <button id="signout-btn" type="button" class="btn btn-outline btn-sm">Sign out</button>
       </div>
     </header>
 
+    <!-- Primary Unified 3-Section Navigation -->
+    <nav class="section-nav" role="tablist" aria-label="Portal sections">
+      <button id="nav-client" type="button" class="section-tab active" role="tab" aria-selected="true" data-section="client">Client</button>
+      <button id="nav-server" type="button" class="section-tab" role="tab" aria-selected="false" data-section="server">Server</button>
+      <button id="nav-settings" type="button" class="section-tab" role="tab" aria-selected="false" data-section="settings">Settings</button>
+    </nav>
+
     <div id="portal-banner" class="alert hidden"></div>
 
-    <!-- Free Tier: Copy-Paste Agent Prompt for Local CLI & Server -->
-    <section id="free-kit-card" class="card hidden">
+    <!-- ========================================================= -->
+    <!-- SECTION 1: CLIENT (Connected Hosts)                       -->
+    <!-- ========================================================= -->
+    <section id="section-client" class="card" role="tabpanel" aria-labelledby="nav-client">
       <div class="card-head">
-        <h2>Free Self-Hosted &amp; Local CLI Agent Kit</h2>
-        <span class="badge badge-free">$0 · Self-Hosted (FSL-1.1-MIT)</span>
-      </div>
-      <p>Copy and paste this prompt into Claude Code, Codex, or Cursor so your agent installs the <code>openfm</code> CLI, spins up a local <code>openfm serve</code> instance, and connects to your local <code>.fmp12</code> files for free.</p>
-      <pre id="free-prompt-box" class="code-box"></pre>
-      <div class="row-actions">
-        <button id="copy-free-prompt-btn" type="button" class="btn btn-primary btn-sm">Copy for Agent</button>
-        <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
-        <a href="https://github.com/Nuosis/openFM" target="_blank" rel="noopener" class="btn btn-outline btn-sm">GitHub Repo &amp; Issues</a>
-      </div>
-      <p style="font-size:13px;">Want to connect from your phone, tablet or computer? <a href="/#start">See current remote MCP pricing</a>.</p>
-    </section>
-
-    <!-- Paid Dev Tier: API Key & Downloadable Harness Kit -->
-    <section id="dev-kit-card" class="card hidden">
-      <div class="card-head">
-        <h2>Hosted MCP API Keys &amp; Harness Kit</h2>
-        <span class="badge badge-dev">Dev Access</span>
-      </div>
-      <p>Generate a personal API key to stream openFM MCP directly from Claude Mobile, Claude.ai, Claude Desktop, Claude Code, Codex, or Cursor. Download the Skill and Setup file to point your coding harness at this server.</p>
-
-      <div class="row-actions">
-        <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
-        <a href="/api/portal/v1/downloads/setup" class="btn btn-outline btn-sm" download="openfm-mcp-setup.md">Download Setup &amp; API Config</a>
-      </div>
-
-      <form id="create-key-form" class="row-actions" style="margin-top:4px;">
-        <input id="key-name-input" type="text" placeholder="Key label (e.g. Claude Code MacBook)" style="flex:1;min-width:200px;background:#07080a;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13.5px;">
-        <button type="submit" class="btn btn-primary btn-sm">Generate API Key</button>
-      </form>
-
-      <div id="new-key-reveal" class="secret-reveal hidden">
-        <div style="font-size:13px;font-weight:600;color:#bbf7d0;">Copy your new API key now — it will not be shown again:</div>
-        <code id="new-key-value"></code>
+        <h2>Connected Hosts</h2>
         <div class="row-actions">
-          <button id="copy-new-key-btn" type="button" class="btn btn-primary btn-sm">Copy API Key</button>
+          <a href="/app/" class="btn btn-outline btn-sm">Open Client</a>
+          <button id="toggle-add-host-btn" type="button" class="btn btn-primary btn-sm">+ Add Host</button>
         </div>
       </div>
-
-      <div id="api-keys-list" class="list"></div>
-    </section>
-
-    <!-- Hosted .fmp12 Files (Core Server Hosting + EAR Support) -->
-    <section id="hosted-files-card" class="card">
-      <div class="card-head">
-        <h2>Hosted FileMaker Files</h2>
-        <button id="toggle-upload-hosted-btn" type="button" class="btn btn-primary btn-sm">Upload .fmp12</button>
-      </div>
-      <p>Host and serve standard or Encryption at Rest (EAR) .fmp12 files directly from your openFM account. Once unlocked, EAR files survive Stop/Start power cycles and server restarts without re-entering your encryption key.</p>
-
-      <form id="hosted-upload-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
-        <div class="grid-2">
-          <div class="field">
-            <label for="hosted-file-input">.fmp12 File</label>
-            <input id="hosted-file-input" type="file" accept=".fmp12" required>
-          </div>
-          <div class="field">
-            <label for="hosted-name-input">Display Name (optional)</label>
-            <input id="hosted-name-input" type="text" placeholder="Defaults to filename">
-          </div>
-        </div>
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;">
-          <input id="hosted-readonly-input" type="checkbox">
-          <span>Serve in Read-Only mode</span>
-        </label>
-        <div class="row-actions">
-          <button id="hosted-upload-submit" type="submit" class="btn btn-primary btn-sm">Upload &amp; Host</button>
-          <button id="cancel-hosted-upload-btn" type="button" class="btn btn-outline btn-sm">Cancel</button>
-        </div>
-      </form>
-
-      <input id="hosted-replace-input" type="file" accept=".fmp12" class="hidden">
-      <div id="hosted-files-list" class="list"></div>
-    </section>
-
-    <!-- Saved FileMaker Server Hosts & Optional Encrypted Credentials -->
-    <section class="card">
-      <div class="card-head">
-        <h2>Saved FileMaker Hosts</h2>
-        <button id="toggle-add-host-btn" type="button" class="btn btn-outline btn-sm">Add Host</button>
-      </div>
-      <p>Hosts you connect to are saved here automatically. Credentials are optional — save them encrypted in your account for zero-prompt Claude Mobile/web access, or leave them blank to pass credentials per session. Launch any host in the openFM web client whenever you want, or keep using FileMaker Pro.</p>
 
       <form id="host-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
         <input type="hidden" id="host-edit-id">
@@ -363,7 +454,7 @@ export function renderPortalHtml(): string {
           </div>
           <div class="field">
             <label for="host-secret">FM Password (optional, encrypted)</label>
-            <input id="host-secret" type="password" placeholder="Leave blank for Keychain/prompt mode" autocomplete="new-password">
+            <input id="host-secret" type="password" placeholder="Leave blank for prompt mode" autocomplete="new-password">
           </div>
         </div>
         <div class="row-actions">
@@ -374,6 +465,227 @@ export function renderPortalHtml(): string {
 
       <div id="hosts-list" class="list"></div>
     </section>
+
+    <!-- ========================================================= -->
+    <!-- SECTION 2: SERVER (Files, Logs, Kai, Eval Suite)          -->
+    <!-- ========================================================= -->
+    <section id="section-server" class="card hidden" role="tabpanel" aria-labelledby="nav-server">
+      <nav class="sub-nav" role="tablist" aria-label="Server sections">
+        <button id="server-tab-files" type="button" class="sub-tab active" role="tab" aria-selected="true" data-server-tab="files">Files</button>
+        <button id="server-tab-logs" type="button" class="sub-tab" role="tab" aria-selected="false" data-server-tab="logs">Logs</button>
+${extTabButtonsHtml}
+      </nav>
+
+      <!-- Server Sub-tab 1: Files -->
+      <div id="server-pane-files" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card-head">
+          <h2>Hosted Files</h2>
+          <button id="toggle-upload-hosted-btn" type="button" class="btn btn-primary btn-sm">Upload .fmp12</button>
+        </div>
+
+        <form id="hosted-upload-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+          <div class="grid-2">
+            <div class="field">
+              <label for="hosted-file-input">.fmp12 File</label>
+              <input id="hosted-file-input" type="file" accept=".fmp12" required>
+            </div>
+            <div class="field">
+              <label for="hosted-name-input">Display Name (optional)</label>
+              <input id="hosted-name-input" type="text" placeholder="Defaults to filename">
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;">
+            <input id="hosted-readonly-input" type="checkbox">
+            <span>Serve in Read-Only mode</span>
+          </label>
+          <div class="row-actions">
+            <button id="hosted-upload-submit" type="submit" class="btn btn-primary btn-sm">Upload &amp; Host</button>
+            <button id="cancel-hosted-upload-btn" type="button" class="btn btn-outline btn-sm">Cancel</button>
+          </div>
+        </form>
+
+        <input id="hosted-replace-input" type="file" accept=".fmp12" class="hidden">
+        <div id="hosted-files-list" class="list"></div>
+      </div>
+
+      <!-- Server Sub-tab 2: Logs -->
+      <div id="server-pane-logs" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card-head">
+          <h2>Server Logs</h2>
+          <div class="row-actions">
+            <select id="logs-stream-filter" class="portal-select" aria-label="Log stream filter">
+              <option value="all">All streams</option>
+              <option value="event">Events</option>
+              <option value="access">Access</option>
+              <option value="audit">Audit</option>
+            </select>
+            <select id="logs-file-filter" class="portal-select" aria-label="Log file filter">
+              <option value="">All hosted files</option>
+            </select>
+            <button id="logs-refresh-btn" type="button" class="btn btn-outline btn-sm">Refresh</button>
+          </div>
+        </div>
+        <div id="server-logs-wrap" class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:165px;">Time</th>
+                <th style="width:82px;">Stream</th>
+                <th style="width:150px;">File</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="server-logs-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+${extTabPanesHtml}
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- SECTION 3: SETTINGS (Billing, Invoices, User Info, Keys)  -->
+    <!-- ========================================================= -->
+    <section id="section-settings" class="card hidden" role="tabpanel" aria-labelledby="nav-settings">
+      <nav class="sub-nav" role="tablist" aria-label="Settings sections">
+        <button id="settings-tab-billing" type="button" class="sub-tab active" role="tab" aria-selected="true" data-settings-tab="billing">Billing</button>
+        <button id="settings-tab-invoices" type="button" class="sub-tab" role="tab" aria-selected="false" data-settings-tab="invoices">Invoices</button>
+        <button id="settings-tab-profile" type="button" class="sub-tab" role="tab" aria-selected="false" data-settings-tab="profile">User Info</button>
+        <button id="settings-tab-api-keys" type="button" class="sub-tab" role="tab" aria-selected="false" data-settings-tab="api-keys">API Keys</button>
+      </nav>
+
+      <!-- Settings Sub-tab 1: Billing -->
+      <div id="settings-pane-billing" style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card-head">
+          <h2>Billing</h2>
+          <div class="row-actions">
+            <button id="billing-portal-btn" type="button" class="btn btn-outline btn-sm hidden">Manage Billing</button>
+            <button id="billing-upgrade-btn" type="button" class="btn btn-primary btn-sm hidden">Upgrade to Dev Access</button>
+            <a id="billing-pricing-link" href="/#start" class="btn btn-primary btn-sm hidden">View Pricing</a>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="stat-box">
+            <span class="stat-label">Plan</span>
+            <span id="billing-plan-val" class="stat-val">-</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Entitlement</span>
+            <span id="billing-entitlement-val" class="stat-val">-</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Status</span>
+            <span id="billing-status-val" class="stat-val">-</span>
+          </div>
+        </div>
+        <div id="billing-note" class="item-sub"></div>
+      </div>
+
+      <!-- Settings Sub-tab 2: Invoices -->
+      <div id="settings-pane-invoices" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card-head">
+          <h2>Invoices</h2>
+          <button id="invoices-refresh-btn" type="button" class="btn btn-outline btn-sm">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Description</th>
+                <th>Amount</th>
+                <th>Status</th>
+                <th>Receipt</th>
+              </tr>
+            </thead>
+            <tbody id="invoices-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Settings Sub-tab 3: User Info -->
+      <div id="settings-pane-profile" class="hidden" style="display:flex;flex-direction:column;gap:18px;">
+        <div class="card-head">
+          <h2>User Info</h2>
+        </div>
+        <form id="profile-form" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="grid-2">
+            <div class="field">
+              <label for="profile-email">Email</label>
+              <input id="profile-email" type="email" readonly>
+            </div>
+            <div class="field">
+              <label for="profile-id">Account ID</label>
+              <input id="profile-id" type="text" readonly style="font-family:var(--mono);font-size:13px;">
+            </div>
+            <div class="field">
+              <label for="profile-name">Display Name</label>
+              <input id="profile-name" type="text" maxlength="100" placeholder="Your name">
+            </div>
+            <div class="field">
+              <label for="profile-company">Company / Organization</label>
+              <input id="profile-company" type="text" maxlength="100" placeholder="Optional">
+            </div>
+          </div>
+          <div class="row-actions">
+            <button id="profile-save-btn" type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+            <span id="profile-created" class="item-sub"></span>
+          </div>
+        </form>
+
+        <div style="border-top:1px solid var(--border);padding-top:16px;display:flex;flex-direction:column;gap:12px;">
+          <div class="card-head">
+            <h3>Passkeys</h3>
+            <button id="enroll-passkey-btn" type="button" class="btn btn-outline btn-sm hidden">Add Passkey</button>
+          </div>
+          <div id="passkeys-list" class="list"></div>
+        </div>
+      </div>
+
+      <!-- Settings Sub-tab 4: API Keys -->
+      <div id="settings-pane-api-keys" class="hidden" style="display:flex;flex-direction:column;gap:16px;">
+        <!-- Paid Dev Tier: API Keys & Harness Kit -->
+        <div id="dev-kit-card" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="card-head">
+            <h2>API Keys</h2>
+            <div class="row-actions">
+              <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
+              <a href="/api/portal/v1/downloads/setup" class="btn btn-outline btn-sm" download="openfm-mcp-setup.md">Download Setup &amp; API Config</a>
+            </div>
+          </div>
+
+          <form id="create-key-form" class="row-actions">
+            <input id="key-name-input" type="text" class="portal-input" placeholder="Key label (e.g. Claude Code MacBook)" style="flex:1;min-width:200px;">
+            <button type="submit" class="btn btn-primary btn-sm">Generate API Key</button>
+          </form>
+
+          <div id="new-key-reveal" class="secret-reveal hidden">
+            <div style="font-size:13px;font-weight:600;color:#bbf7d0;">Copy your new API key now — it will not be shown again:</div>
+            <code id="new-key-value"></code>
+            <div class="row-actions">
+              <button id="copy-new-key-btn" type="button" class="btn btn-primary btn-sm">Copy API Key</button>
+            </div>
+          </div>
+
+          <div id="api-keys-list" class="list"></div>
+        </div>
+
+        <!-- Free Tier: Local CLI Agent Kit -->
+        <div id="free-kit-card" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="card-head">
+            <h2>API Keys &amp; Local CLI Kit</h2>
+            <span class="badge badge-free">Free Plan</span>
+          </div>
+          <p>Hosted MCP API keys require Dev Access. Use the local CLI agent kit for free self-hosted access, or upgrade in Billing.</p>
+          <pre id="free-prompt-box" class="code-box"></pre>
+          <div class="row-actions">
+            <button id="copy-free-prompt-btn" type="button" class="btn btn-primary btn-sm">Copy for Agent</button>
+            <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
+            <a href="https://github.com/Nuosis/openFM" target="_blank" rel="noopener" class="btn btn-outline btn-sm">GitHub Repo</a>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <script>
@@ -382,13 +694,31 @@ export function renderPortalHtml(): string {
       const signinView = $('signin-view');
       const dashView = $('dash-view');
       const banner = $('portal-banner');
+
       let currentUser = null;
+      let currentPasskeys = [];
+      let cachedHostedFiles = [];
       let freePromptText = '';
+      let activeSection = 'client';
+      let activeServerTab = 'files';
+      let activeSettingsTab = 'billing';
+
+      let bannerTimer = null;
 
       function showBanner(kind, text) {
+        if (bannerTimer) {
+          clearTimeout(bannerTimer);
+          bannerTimer = null;
+        }
         banner.className = 'alert ' + (kind === 'ok' ? 'alert-ok' : kind === 'warn' ? 'alert-warn' : 'alert-err');
         banner.textContent = text;
         banner.classList.remove('hidden');
+        if (kind === 'ok') {
+          bannerTimer = setTimeout(() => {
+            banner.classList.add('hidden');
+            bannerTimer = null;
+          }, 3000);
+        }
       }
 
       function b64urlToBuf(v) {
@@ -428,6 +758,119 @@ export function renderPortalHtml(): string {
         return typeof window.PublicKeyCredential !== 'undefined' && !!navigator.credentials;
       }
 
+      function formatBytes(n) {
+        if (!Number.isFinite(n) || n <= 0) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+
+      function formatCurrency(cents, currency) {
+        const amt = (Number(cents || 0) / 100).toFixed(2);
+        return '$' + amt + ' ' + String(currency || 'USD').toUpperCase();
+      }
+
+      // ---- Unified Section & Sub-Tab Routing ----
+
+      function updateHash() {
+        let target = '#' + activeSection;
+        if (activeSection === 'server') target = '#server/' + activeServerTab;
+        if (activeSection === 'settings') target = '#settings/' + activeSettingsTab;
+        if (window.location.hash !== target) {
+          history.replaceState(null, '', target);
+        }
+      }
+
+      function switchSection(section, subTab) {
+        if (!['client', 'server', 'settings'].includes(section)) section = 'client';
+        activeSection = section;
+        for (const s of ['client', 'server', 'settings']) {
+          const navBtn = $('nav-' + s);
+          const panel = $('section-' + s);
+          if (navBtn) {
+            navBtn.classList.toggle('active', s === section);
+            navBtn.setAttribute('aria-selected', s === section ? 'true' : 'false');
+          }
+          if (panel) panel.classList.toggle('hidden', s !== section);
+        }
+        if (section === 'server') {
+          switchServerTab(subTab || activeServerTab, true);
+        } else if (section === 'settings') {
+          switchSettingsTab(subTab || activeSettingsTab, true);
+        } else {
+          updateHash();
+        }
+      }
+
+      const SERVER_TABS = ${allServerTabsJson};
+      function switchServerTab(tab, skipSectionCheck) {
+        if (!SERVER_TABS.includes(tab)) tab = 'files';
+        activeServerTab = tab;
+        if (!skipSectionCheck && activeSection !== 'server') {
+          switchSection('server', tab);
+          return;
+        }
+        for (const t of SERVER_TABS) {
+          const btn = $('server-tab-' + t);
+          const pane = $('server-pane-' + t);
+          if (btn) {
+            btn.classList.toggle('active', t === tab);
+            btn.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+          }
+          if (pane) pane.classList.toggle('hidden', t !== tab);
+        }
+        updateHash();
+        if (tab === 'logs') refreshServerLogs().catch(() => {});
+        ${extUi?.onServerTabChangeJs ?? ''}
+      }
+
+      function switchSettingsTab(tab, skipSectionCheck) {
+        if (!['billing', 'invoices', 'profile', 'api-keys'].includes(tab)) tab = 'billing';
+        activeSettingsTab = tab;
+        if (!skipSectionCheck && activeSection !== 'settings') {
+          switchSection('settings', tab);
+          return;
+        }
+        for (const t of ['billing', 'invoices', 'profile', 'api-keys']) {
+          const btn = $('settings-tab-' + t);
+          const pane = $('settings-pane-' + t);
+          if (btn) {
+            btn.classList.toggle('active', t === tab);
+            btn.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+          }
+          if (pane) pane.classList.toggle('hidden', t !== tab);
+        }
+        updateHash();
+        if (tab === 'billing' || tab === 'invoices') refreshBilling().catch(() => {});
+      }
+
+      function applyRouteFromHash() {
+        const raw = (window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
+        if (!raw) {
+          switchSection('client');
+          return;
+        }
+        const [sec, sub] = raw.split('/');
+        if (sec === 'server') switchSection('server', sub || 'files');
+        else if (sec === 'settings') switchSection('settings', sub || 'billing');
+        else switchSection('client');
+      }
+
+      document.querySelectorAll('[data-section]').forEach((btn) => {
+        btn.addEventListener('click', () => switchSection(btn.getAttribute('data-section')));
+      });
+      document.querySelectorAll('[data-server-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => switchServerTab(btn.getAttribute('data-server-tab')));
+      });
+      document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => switchSettingsTab(btn.getAttribute('data-settings-tab')));
+      });
+      window.addEventListener('hashchange', () => {
+        if (currentUser) applyRouteFromHash();
+      });
+
+      // ---- Initial Load ----
+
       async function loadState() {
         const params = new URLSearchParams(window.location.search);
         if (params.get('auth') === 'invalid') {
@@ -458,6 +901,7 @@ export function renderPortalHtml(): string {
           $('passkey-block').classList.add('hidden');
           $('setup-form').classList.remove('hidden');
         }
+
         const sess = await api('GET', '/auth/session');
         if (!sess.authenticated) {
           signinView.classList.remove('hidden');
@@ -467,7 +911,25 @@ export function renderPortalHtml(): string {
         currentUser = sess.user;
         signinView.classList.add('hidden');
         dashView.classList.remove('hidden');
-        $('user-email').textContent = currentUser.email;
+
+        await refreshAccount();
+        await Promise.all([
+          refreshHosts(),
+          refreshHostedFiles(),
+          refreshBilling(),
+          currentUser.plan === 'dev' ? refreshApiKeys() : Promise.resolve(),
+        ]);
+        applyRouteFromHash();
+      }
+
+      async function refreshAccount() {
+        const acct = await api('GET', '/api/portal/v1/account');
+        currentUser = acct.user;
+        currentPasskeys = acct.passkeys || [];
+        freePromptText = acct.freeLocalAgentPrompt || '';
+        $('free-prompt-box').textContent = freePromptText;
+
+        $('user-identity').textContent = currentUser.name ? (currentUser.name + ' (' + currentUser.email + ')') : currentUser.email;
         const badge = $('plan-badge');
         if (currentUser.plan === 'dev') {
           badge.textContent = 'Dev Access';
@@ -480,39 +942,206 @@ export function renderPortalHtml(): string {
           $('free-kit-card').classList.remove('hidden');
           $('dev-kit-card').classList.add('hidden');
         }
-        if (passkeySupported() && !currentUser.hasPasskey) {
+
+        $('profile-email').value = currentUser.email || '';
+        $('profile-id').value = currentUser.id || '';
+        $('profile-name').value = currentUser.name || '';
+        $('profile-company').value = currentUser.company || '';
+        $('profile-created').textContent = currentUser.createdAt ? ('Member since ' + currentUser.createdAt.slice(0, 10)) : '';
+
+        if (passkeySupported()) {
           $('enroll-passkey-btn').classList.remove('hidden');
         } else {
           $('enroll-passkey-btn').classList.add('hidden');
         }
-        const acct = await api('GET', '/api/portal/v1/account');
-        freePromptText = acct.freeLocalAgentPrompt || '';
-        $('free-prompt-box').textContent = freePromptText;
-        if (currentUser.plan === 'dev') await refreshApiKeys();
-        await refreshHostedFiles();
-        await refreshHosts();
+        renderPasskeys();
       }
 
-      function formatBytes(n) {
-        if (!Number.isFinite(n) || n <= 0) return '0 B';
-        if (n < 1024) return n + ' B';
-        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      function renderPasskeys() {
+        const list = $('passkeys-list');
+        list.innerHTML = '';
+        if (!currentPasskeys || currentPasskeys.length === 0) {
+          const p = document.createElement('p');
+          p.textContent = 'No passkeys enrolled yet.';
+          list.appendChild(p);
+          return;
+        }
+        for (const pk of currentPasskeys) {
+          const div = document.createElement('div');
+          div.className = 'item';
+          const meta = document.createElement('div');
+          meta.className = 'item-meta';
+          const title = document.createElement('div');
+          title.className = 'item-title';
+          title.textContent = pk.label || 'Passkey';
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          sub.textContent = 'Added ' + (pk.createdAt ? pk.createdAt.slice(0, 10) : '');
+          meta.append(title, sub);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger btn-sm';
+          delBtn.textContent = 'Remove';
+          delBtn.onclick = async () => {
+            try {
+              await api('DELETE', '/api/portal/v1/passkeys/' + encodeURIComponent(pk.id));
+              showBanner('ok', 'Passkey removed.');
+              await refreshAccount();
+            } catch (err) {
+              showBanner('err', err.message || 'Could not remove passkey.');
+            }
+          };
+          div.append(meta, delBtn);
+          list.appendChild(div);
+        }
       }
+
+      // ---- Settings: Billing & Invoices ----
+
+      async function refreshBilling() {
+        const res = await api('GET', '/api/portal/v1/billing');
+        $('billing-plan-val').textContent = res.plan === 'dev' ? 'Dev Access' : 'Free';
+        const entMap = { lifetime: 'Founding Lifetime', annual: 'Annual', monthly: 'Monthly' };
+        $('billing-entitlement-val').textContent = res.entitlementKind ? (entMap[res.entitlementKind] || res.entitlementKind) : 'Free';
+        $('billing-status-val').textContent = res.billingSuspended ? 'Suspended' : (res.plan === 'dev' ? 'Active' : 'Free');
+
+        $('billing-portal-btn').classList.toggle('hidden', !(res.hasStripeCustomer && res.stripeConfigured));
+        $('billing-upgrade-btn').classList.toggle('hidden', !(res.plan !== 'dev' && res.stripeConfigured));
+        $('billing-pricing-link').classList.toggle('hidden', !(res.plan !== 'dev' && !res.stripeConfigured));
+
+        if (res.plan === 'dev' && res.entitlementKind === 'lifetime') {
+          $('billing-note').textContent = 'One-time Founding Lifetime access — no recurring charges.';
+        } else if (res.billingSuspended) {
+          $('billing-note').textContent = 'Billing is currently suspended. Update your payment method to restore Dev Access.';
+        } else {
+          $('billing-note').textContent = '';
+        }
+
+        const tbody = $('invoices-body');
+        tbody.innerHTML = '';
+        const invoices = res.invoices || [];
+        if (invoices.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 5;
+          td.style.color = 'var(--muted)';
+          td.textContent = 'No invoices or receipts yet.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const inv of invoices) {
+          const tr = document.createElement('tr');
+          const tdDate = document.createElement('td');
+          tdDate.style.fontFamily = 'var(--mono)';
+          tdDate.textContent = inv.createdAt ? inv.createdAt.slice(0, 10) : '-';
+
+          const tdDesc = document.createElement('td');
+          tdDesc.textContent = inv.description || 'openFM Hosted ADK';
+
+          const tdAmt = document.createElement('td');
+          tdAmt.style.fontFamily = 'var(--mono)';
+          tdAmt.textContent = formatCurrency(inv.amountCents, inv.currency);
+
+          const tdStatus = document.createElement('td');
+          const pill = document.createElement('span');
+          pill.className = inv.status === 'paid' ? 'pill-pass' : 'pill-stale';
+          pill.textContent = String(inv.status || 'unknown').toUpperCase();
+          tdStatus.appendChild(pill);
+
+          const tdLink = document.createElement('td');
+          if (inv.hostedUrl) {
+            const a = document.createElement('a');
+            a.href = inv.hostedUrl;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = 'View Invoice';
+            tdLink.appendChild(a);
+          } else if (inv.pdfUrl) {
+            const a = document.createElement('a');
+            a.href = inv.pdfUrl;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = 'PDF';
+            tdLink.appendChild(a);
+          } else {
+            tdLink.className = 'item-sub';
+            tdLink.textContent = inv.number || inv.id;
+          }
+
+          tr.append(tdDate, tdDesc, tdAmt, tdStatus, tdLink);
+          tbody.appendChild(tr);
+        }
+      }
+
+      $('invoices-refresh-btn').addEventListener('click', () => refreshBilling().catch(() => {}));
+
+      $('billing-portal-btn').addEventListener('click', async () => {
+        const btn = $('billing-portal-btn');
+        btn.disabled = true;
+        try {
+          const res = await api('POST', '/api/portal/v1/billing/portal', {});
+          if (res.url) window.location.href = res.url;
+        } catch (err) {
+          showBanner('err', err.message || 'Could not open billing portal.');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $('billing-upgrade-btn').addEventListener('click', async () => {
+        const btn = $('billing-upgrade-btn');
+        btn.disabled = true;
+        try {
+          const res = await api('POST', '/api/portal/v1/billing/checkout', {});
+          if (res.checkoutUrl) window.location.href = res.checkoutUrl;
+        } catch (err) {
+          showBanner('err', err.message || 'Could not start checkout.');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // ---- Settings: Profile ----
+
+      $('profile-form').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const btn = $('profile-save-btn');
+        btn.disabled = true;
+        try {
+          await api('PATCH', '/api/portal/v1/account', {
+            name: $('profile-name').value.trim(),
+            company: $('profile-company').value.trim(),
+          });
+          showBanner('ok', 'User profile updated.');
+          await refreshAccount();
+        } catch (err) {
+          showBanner('err', err.message || 'Could not update profile.');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // ---- Server: Hosted Files (On/Off, EAR, Actions) ----
 
       let replaceTargetId = null;
 
       async function refreshHostedFiles() {
         const res = await api('GET', '/api/portal/v1/hosted-files');
+        cachedHostedFiles = res.files || [];
         const list = $('hosted-files-list');
         list.innerHTML = '';
-        if (!res.files || res.files.length === 0) {
+
+        if (cachedHostedFiles.length === 0) {
           const p = document.createElement('p');
-          p.textContent = 'No hosted .fmp12 files yet. Click Upload .fmp12 to host a database.';
+          p.textContent = 'No hosted .fmp12 files yet. Upload a database to start serving.';
           list.appendChild(p);
+          syncHostedFileSelectors();
           return;
         }
-        for (const f of res.files) {
+
+        for (const f of cachedHostedFiles) {
           const wrap = document.createElement('div');
           wrap.className = 'item';
           wrap.style.flexDirection = 'column';
@@ -542,47 +1171,32 @@ export function renderPortalHtml(): string {
           titleRow.appendChild(nameSpan);
 
           const statusBadge = document.createElement('span');
-          statusBadge.className = 'badge';
           if (f.status === 'serving') {
+            statusBadge.className = 'badge badge-ok';
             statusBadge.textContent = 'Serving';
-            statusBadge.style.background = '#0c2215';
-            statusBadge.style.borderColor = '#1c5a35';
-            statusBadge.style.color = '#86efac';
           } else if (f.status === 'locked') {
+            statusBadge.className = 'badge badge-warn';
             statusBadge.textContent = 'Locked (EAR)';
-            statusBadge.style.background = '#271b07';
-            statusBadge.style.borderColor = '#6b4509';
-            statusBadge.style.color = '#fde68a';
           } else if (f.status === 'refused') {
+            statusBadge.className = 'badge badge-err';
             statusBadge.textContent = 'Refused';
-            statusBadge.style.background = '#2a1013';
-            statusBadge.style.borderColor = '#6b1d24';
-            statusBadge.style.color = '#fecaca';
           } else {
+            statusBadge.className = 'badge badge-free';
             statusBadge.textContent = 'Stopped';
-            statusBadge.style.background = '#181b22';
-            statusBadge.style.borderColor = '#2e3340';
-            statusBadge.style.color = '#98a1b2';
           }
           titleRow.appendChild(statusBadge);
 
           if (f.encrypted) {
             const earBadge = document.createElement('span');
-            earBadge.className = 'badge';
+            earBadge.className = 'badge badge-dev';
             earBadge.textContent = f.hasStoredEarKey ? 'EAR · Unlocked' : 'EAR';
-            earBadge.style.background = '#141a2b';
-            earBadge.style.borderColor = '#28395e';
-            earBadge.style.color = '#93c5fd';
             titleRow.appendChild(earBadge);
           }
 
           if (f.readOnly) {
             const roBadge = document.createElement('span');
-            roBadge.className = 'badge';
+            roBadge.className = 'badge badge-warn';
             roBadge.textContent = 'Read-Only';
-            roBadge.style.background = '#1f1c12';
-            roBadge.style.borderColor = '#52441b';
-            roBadge.style.color = '#fcd34d';
             titleRow.appendChild(roBadge);
           }
 
@@ -594,48 +1208,53 @@ export function renderPortalHtml(): string {
           if (f.refusedMessage) parts.push('Error: ' + f.refusedMessage);
           sub.textContent = parts.join(' · ');
 
-          meta.appendChild(titleRow);
-          meta.appendChild(sub);
+          meta.append(titleRow, sub);
 
           const actions = document.createElement('div');
           actions.className = 'row-actions';
 
+          // On / Off Power Switch
+          const canToggle = f.status === 'serving' || f.status === 'stopped' || (f.status === 'refused' && (!f.encrypted || f.hasStoredEarKey));
+          const sw = document.createElement('button');
+          sw.type = 'button';
+          sw.className = 'power-switch';
+          sw.setAttribute('role', 'switch');
+          sw.setAttribute('aria-checked', f.status === 'serving' ? 'true' : 'false');
+          sw.setAttribute('aria-label', 'Toggle hosting for ' + f.displayName);
+          sw.disabled = !canToggle;
+          sw.innerHTML = '<span class="power-track"><span class="power-thumb"></span></span><span>' + (f.status === 'serving' ? 'On' : 'Off') + '</span>';
+          sw.addEventListener('click', async () => {
+            sw.disabled = true;
+            const action = f.status === 'serving' ? 'stop' : 'start';
+            try {
+              await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/power', { action });
+              showBanner('ok', f.displayName + (action === 'start' ? ' is now serving.' : ' stopped.'));
+              await refreshHostedFiles();
+            } catch (err) {
+              showBanner('err', err.message || 'Could not toggle hosting state.');
+              sw.disabled = false;
+            }
+          });
+          actions.appendChild(sw);
+
           if (f.status === 'serving') {
+            for (const act of ${extRowActionsJson}) {
+              const extBtn = document.createElement('button');
+              extBtn.type = 'button';
+              extBtn.className = 'btn btn-outline btn-sm';
+              extBtn.textContent = act.label;
+              extBtn.addEventListener('click', async () => {
+                const tabId = act.id;
+                ${extUi?.onRowActionClickJs ?? ''}
+              });
+              actions.appendChild(extBtn);
+            }
+
             const openBtn = document.createElement('a');
             openBtn.className = 'btn btn-primary btn-sm';
             openBtn.textContent = 'Open in Client';
             openBtn.href = '/app/?db=' + encodeURIComponent(f.dbName);
             actions.appendChild(openBtn);
-
-            const stopBtn = document.createElement('button');
-            stopBtn.type = 'button';
-            stopBtn.className = 'btn btn-outline btn-sm';
-            stopBtn.textContent = 'Stop Serving';
-            stopBtn.addEventListener('click', async () => {
-              try {
-                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/power', { action: 'stop' });
-                showBanner('ok', f.displayName + ' stopped.');
-                await refreshHostedFiles();
-              } catch (err) {
-                showBanner('err', err.message || 'Could not stop file.');
-              }
-            });
-            actions.appendChild(stopBtn);
-          } else if (f.status === 'stopped' || (f.status === 'refused' && (!f.encrypted || f.hasStoredEarKey))) {
-            const startBtn = document.createElement('button');
-            startBtn.type = 'button';
-            startBtn.className = 'btn btn-primary btn-sm';
-            startBtn.textContent = 'Start Serving';
-            startBtn.addEventListener('click', async () => {
-              try {
-                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/power', { action: 'start' });
-                showBanner('ok', f.displayName + ' is now serving.');
-                await refreshHostedFiles();
-              } catch (err) {
-                showBanner('err', err.message || 'Could not start file.');
-              }
-            });
-            actions.appendChild(startBtn);
           }
 
           const roBtn = document.createElement('button');
@@ -702,34 +1321,27 @@ export function renderPortalHtml(): string {
           });
           actions.appendChild(delBtn);
 
-          top.appendChild(meta);
-          top.appendChild(actions);
+          top.append(meta, actions);
           wrap.appendChild(top);
 
           if (f.encrypted && f.status === 'locked') {
             const unlockForm = document.createElement('form');
             unlockForm.className = 'row-actions';
-            unlockForm.style.paddingTop = '6px';
+            unlockForm.style.paddingTop = '8px';
             unlockForm.style.borderTop = '1px solid var(--border)';
             const inp = document.createElement('input');
             inp.type = 'password';
             inp.required = true;
             inp.autocomplete = 'off';
-            inp.placeholder = f.earHint ? 'Enter EAR encryption key (Hint: ' + f.earHint + ')' : 'Enter EAR encryption key';
+            inp.className = 'portal-input';
             inp.style.flex = '1';
             inp.style.minWidth = '220px';
-            inp.style.background = '#07080a';
-            inp.style.color = 'var(--text)';
-            inp.style.border = '1px solid var(--border)';
-            inp.style.borderRadius = '8px';
-            inp.style.padding = '8px 11px';
-            inp.style.fontSize = '13.5px';
+            inp.placeholder = f.earHint ? 'Enter EAR encryption key (Hint: ' + f.earHint + ')' : 'Enter EAR encryption key';
             const btn = document.createElement('button');
             btn.type = 'submit';
             btn.className = 'btn btn-primary btn-sm';
             btn.textContent = 'Unlock & Serve';
-            unlockForm.appendChild(inp);
-            unlockForm.appendChild(btn);
+            unlockForm.append(inp, btn);
             unlockForm.addEventListener('submit', async (ev) => {
               ev.preventDefault();
               const val = inp.value;
@@ -738,7 +1350,7 @@ export function renderPortalHtml(): string {
               try {
                 await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/unlock', { earKey: val });
                 inp.value = '';
-                showBanner('ok', f.displayName + ' unlocked and serving. Power cycles will no longer require re-authentication.');
+                showBanner('ok', f.displayName + ' unlocked and serving.');
                 await refreshHostedFiles();
               } catch (err) {
                 showBanner('err', err.message || 'Incorrect EAR encryption key.');
@@ -751,7 +1363,64 @@ export function renderPortalHtml(): string {
 
           list.appendChild(wrap);
         }
+        syncHostedFileSelectors();
       }
+
+      // ---- Server: Logs ----
+
+      async function refreshServerLogs() {
+        const stream = $('logs-stream-filter').value || 'all';
+        const fileId = $('logs-file-filter').value || '';
+        const q = new URLSearchParams({ stream, limit: '100' });
+        if (fileId) q.set('fileId', fileId);
+        const res = await api('GET', '/api/portal/v1/server/logs?' + q.toString());
+        const tbody = $('server-logs-body');
+        tbody.innerHTML = '';
+        const entries = res.entries || [];
+        if (entries.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 4;
+          td.style.color = 'var(--muted)';
+          td.textContent = 'No server log entries match this filter.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const e of entries) {
+          const tr = document.createElement('tr');
+          const tdTs = document.createElement('td');
+          tdTs.style.fontFamily = 'var(--mono)';
+          tdTs.style.fontSize = '12px';
+          tdTs.style.color = 'var(--muted)';
+          tdTs.textContent = e.ts ? new Date(e.ts).toLocaleString() : '-';
+
+          const tdStream = document.createElement('td');
+          const badge = document.createElement('span');
+          badge.className = e.stream === 'audit' ? 'badge badge-warn' : e.stream === 'access' ? 'badge badge-dev' : 'badge badge-free';
+          badge.textContent = String(e.stream || 'event');
+          tdStream.appendChild(badge);
+
+          const tdFile = document.createElement('td');
+          tdFile.style.fontFamily = 'var(--mono)';
+          tdFile.style.fontSize = '12px';
+          tdFile.textContent = e.fileName || e.dbName || '-';
+
+          const tdSum = document.createElement('td');
+          tdSum.style.fontFamily = 'var(--mono)';
+          tdSum.style.fontSize = '12px';
+          tdSum.textContent = e.summary || e.type || '';
+
+          tr.append(tdTs, tdStream, tdFile, tdSum);
+          tbody.appendChild(tr);
+        }
+      }
+
+      $('logs-stream-filter').addEventListener('change', () => refreshServerLogs().catch(() => {}));
+      $('logs-file-filter').addEventListener('change', () => refreshServerLogs().catch(() => {}));
+      $('logs-refresh-btn').addEventListener('click', () => refreshServerLogs().catch(() => {}));
+
+      // ---- Settings: API Keys ----
 
       async function refreshApiKeys() {
         const res = await api('GET', '/api/portal/v1/api-keys');
@@ -759,7 +1428,7 @@ export function renderPortalHtml(): string {
         list.innerHTML = '';
         if (!res.keys || res.keys.length === 0) {
           const p = document.createElement('p');
-          p.textContent = 'No active API keys yet. Generate one above to connect your MCP client.';
+          p.textContent = 'No active API keys yet.';
           list.appendChild(p);
           return;
         }
@@ -773,7 +1442,9 @@ export function renderPortalHtml(): string {
           title.textContent = k.name;
           const sub = document.createElement('div');
           sub.className = 'item-sub';
-          sub.textContent = k.prefix + '... · created ' + k.createdAt.slice(0, 10);
+          const parts = [k.prefix + '...', 'created ' + k.createdAt.slice(0, 10)];
+          if (k.lastUsedAt) parts.push('last used ' + k.lastUsedAt.slice(0, 10));
+          sub.textContent = parts.join(' · ');
           meta.append(title, sub);
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -789,13 +1460,15 @@ export function renderPortalHtml(): string {
         }
       }
 
+      // ---- Client: Connected Hosts ----
+
       async function refreshHosts() {
         const res = await api('GET', '/api/portal/v1/hosts');
         const list = $('hosts-list');
         list.innerHTML = '';
         if (!res.hosts || res.hosts.length === 0) {
           const p = document.createElement('p');
-          p.textContent = 'No saved hosts yet. Connect to a FileMaker Server or click Add Host above.';
+          p.textContent = 'No connected hosts yet. Add a host or connect through the web client.';
           list.appendChild(p);
           return;
         }
@@ -809,7 +1482,11 @@ export function renderPortalHtml(): string {
           title.textContent = h.file + ' @ ' + h.host;
           const sub = document.createElement('div');
           sub.className = 'item-sub';
-          sub.textContent = (h.account ? 'Account: ' + h.account + ' · ' : '') + (h.hasCredentials ? 'Encrypted creds saved' : 'No stored password');
+          const parts = [];
+          if (h.account) parts.push('Account: ' + h.account);
+          parts.push(h.hasCredentials ? 'Encrypted creds saved' : 'Prompt mode');
+          if (h.lastConnectedAt) parts.push('Last connected ' + h.lastConnectedAt.slice(0, 10));
+          sub.textContent = parts.join(' · ');
           meta.append(title, sub);
 
           const actions = document.createElement('div');
@@ -843,7 +1520,7 @@ export function renderPortalHtml(): string {
               showBanner('ok', 'Stored credentials cleared for ' + h.file + '.');
               await refreshHosts();
             };
-            actions.append(clrBtn);
+            actions.appendChild(clrBtn);
           }
 
           const delBtn = document.createElement('button');
@@ -852,23 +1529,23 @@ export function renderPortalHtml(): string {
           delBtn.textContent = 'Delete';
           delBtn.onclick = async () => {
             await api('DELETE', '/api/portal/v1/hosts/' + encodeURIComponent(h.id));
-            showBanner('ok', 'Removed saved host ' + h.host + '.');
+            showBanner('ok', 'Removed host ' + h.host + '.');
             await refreshHosts();
           };
-          actions.append(delBtn);
+          actions.appendChild(delBtn);
 
           div.append(meta, actions);
           list.appendChild(div);
         }
       }
 
-      // Toggle Setup / Email form
+      // ---- Auth Handlers ----
+
       $('show-setup-btn').addEventListener('click', () => {
         $('setup-form').classList.remove('hidden');
         $('login-email').focus();
       });
 
-      // Setup / Email submit -> returning paid customer gets magic link; new customer goes to Stripe
       $('setup-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const email = $('login-email').value.trim();
@@ -897,7 +1574,6 @@ export function renderPortalHtml(): string {
         }
       });
 
-      // Passkey sign-in
       $('passkey-btn').addEventListener('click', async () => {
         const errEl = $('passkey-err');
         errEl.classList.add('hidden');
@@ -923,7 +1599,6 @@ export function renderPortalHtml(): string {
         }
       });
 
-      // Enroll passkey
       $('enroll-passkey-btn').addEventListener('click', async () => {
         try {
           const begin = await api('POST', '/auth/passkey/register/begin', {});
@@ -940,20 +1615,18 @@ export function renderPortalHtml(): string {
             attestationObject: bufToB64url(cred.response.attestationObject),
             label: 'Browser Passkey',
           });
-          showBanner('ok', 'Passkey enrolled for passwordless sign-in.');
-          $('enroll-passkey-btn').classList.add('hidden');
+          showBanner('ok', 'Passkey enrolled.');
+          await refreshAccount();
         } catch (err) {
           showBanner('err', err.message || 'Could not enroll passkey.');
         }
       });
 
-      // Sign out
       $('signout-btn').addEventListener('click', async () => {
         await api('POST', '/auth/signout', {});
         window.location.href = '/portal/';
       });
 
-      // Copy free prompt
       $('copy-free-prompt-btn').addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(freePromptText);
@@ -964,7 +1637,6 @@ export function renderPortalHtml(): string {
         }
       });
 
-      // Create API key
       $('create-key-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         try {
@@ -991,7 +1663,10 @@ export function renderPortalHtml(): string {
         }
       });
 
-      // Hosted files upload & atomic replace
+${extUi?.js ?? ''}
+
+      // ---- Hosted Files Upload & Replace ----
+
       $('toggle-upload-hosted-btn').addEventListener('click', () => {
         $('hosted-upload-form').classList.toggle('hidden');
       });
@@ -1063,7 +1738,8 @@ export function renderPortalHtml(): string {
         }
       });
 
-      // Saved hosts form
+      // ---- Connected Hosts Form ----
+
       $('toggle-add-host-btn').addEventListener('click', () => {
         $('host-edit-id').value = '';
         $('host-addr').value = '';
@@ -1085,7 +1761,7 @@ export function renderPortalHtml(): string {
         try {
           if (id) {
             await api('PATCH', '/api/portal/v1/hosts/' + encodeURIComponent(id), payload);
-            showBanner('ok', 'Saved host updated.');
+            showBanner('ok', 'Host updated.');
           } else {
             await api('POST', '/api/portal/v1/hosts', payload);
             showBanner('ok', 'Host saved.');

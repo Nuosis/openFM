@@ -9,6 +9,8 @@ export type PortalPlan = 'free' | 'dev';
 export interface PortalUser {
   id: string;
   email: string;
+  name?: string;
+  company?: string;
   plan: PortalPlan;
   entitlementKind?: 'lifetime' | 'annual' | 'monthly';
   stripeCustomerId?: string;
@@ -99,6 +101,18 @@ export interface FulfilledCheckoutRecord {
   fulfilledAt: string;
 }
 
+import {
+  assertNoSecrets,
+  computeMissingFields,
+  deepMergePreferences,
+  isPlainObject,
+  upsertMarkdownSection,
+  WorkspaceValidationError,
+  type WorkspaceContextSnapshot,
+  type WorkspacePreferences,
+  type WorkspaceProfileData,
+} from '../agent/workspace.ts';
+
 export interface HostedFileRecord {
   id: string;
   userId: string;
@@ -132,6 +146,12 @@ export interface PublicHostedFile {
   updatedAt: string;
 }
 
+export interface WorkspaceProfileRecord extends WorkspaceProfileData {
+  userId: string;
+  /** '__global__' for user-level defaults, or a hostedFileId / database targetId for project scope. */
+  targetId: string;
+}
+
 interface PortalDbData {
   version: 1;
   users: PortalUser[];
@@ -142,6 +162,9 @@ interface PortalDbData {
   savedHosts: SavedHostRecord[];
   fulfilledCheckouts?: FulfilledCheckoutRecord[];
   hostedFiles?: HostedFileRecord[];
+  workspaceProfiles?: WorkspaceProfileRecord[];
+  /** Preserve any legacy/extension top-level fields in portal.json across saves. */
+  [legacyKey: string]: unknown;
 }
 
 interface WebAuthnChallenge {
@@ -235,9 +258,14 @@ export class PortalStore {
   private data: PortalDbData;
   private readonly challenges = new Map<string, WebAuthnChallenge>();
   private readonly keyRevokeListeners: Array<(keyId: string) => void> = [];
+  private readonly hostedFileDeletedListeners: Array<(userId: string, fileId: string) => void> = [];
 
   onKeyRevoked(listener: (keyId: string) => void): void {
     this.keyRevokeListeners.push(listener);
+  }
+
+  onHostedFileDeleted(listener: (userId: string, fileId: string) => void): void {
+    this.hostedFileDeletedListeners.push(listener);
   }
 
   private emitKeyRevoked(keyId: string): void {
@@ -280,10 +308,12 @@ export class PortalStore {
         savedHosts: [],
         fulfilledCheckouts: [],
         hostedFiles: [],
+        workspaceProfiles: [],
       };
     }
     const parsed = JSON.parse(readFileSync(this.dataFile, 'utf8')) as Partial<PortalDbData>;
     return {
+      ...parsed,
       version: 1,
       users: Array.isArray(parsed.users) ? parsed.users : [],
       magicLinks: Array.isArray(parsed.magicLinks) ? parsed.magicLinks : [],
@@ -293,6 +323,7 @@ export class PortalStore {
       savedHosts: Array.isArray(parsed.savedHosts) ? parsed.savedHosts : [],
       fulfilledCheckouts: Array.isArray(parsed.fulfilledCheckouts) ? parsed.fulfilledCheckouts : [],
       hostedFiles: Array.isArray(parsed.hostedFiles) ? parsed.hostedFiles : [],
+      workspaceProfiles: Array.isArray(parsed.workspaceProfiles) ? parsed.workspaceProfiles : [],
     };
   }
 
@@ -342,6 +373,28 @@ export class PortalStore {
 
   listUsers(): PortalUser[] {
     return [...this.data.users];
+  }
+
+  updateUserProfile(userId: string, patch: { name?: string; company?: string }): PortalUser | undefined {
+    const user = this.data.users.find((u) => u.id === userId);
+    if (!user) return undefined;
+    if (patch.name !== undefined) {
+      const cleaned = patch.name.trim().slice(0, 100);
+      user.name = cleaned || undefined;
+    }
+    if (patch.company !== undefined) {
+      const cleaned = patch.company.trim().slice(0, 100);
+      user.company = cleaned || undefined;
+    }
+    user.updatedAt = new Date().toISOString();
+    this.save();
+    return user;
+  }
+
+  listFulfilledCheckoutsForUser(userId: string): FulfilledCheckoutRecord[] {
+    return (this.data.fulfilledCheckouts ?? [])
+      .filter((c) => c.userId === userId)
+      .sort((a, b) => b.fulfilledAt.localeCompare(a.fulfilledAt));
   }
 
   setUserPlan(userIdOrEmail: string, plan: PortalPlan, opts?: { billingSuspended?: boolean }): PortalUser | undefined {
@@ -535,6 +588,14 @@ export class PortalStore {
       pk.signCount = signCount;
       this.save();
     }
+  }
+
+  deletePasskey(userId: string, passkeyId: string): boolean {
+    const before = this.data.passkeys.length;
+    this.data.passkeys = this.data.passkeys.filter((p) => !(p.id === passkeyId && p.userId === userId));
+    if (this.data.passkeys.length === before) return false;
+    this.save();
+    return true;
   }
 
   // ---- API Keys ----
@@ -798,7 +859,103 @@ export class PortalStore {
     const idx = this.data.hostedFiles.findIndex((f) => f.id === fileId && f.userId === userId);
     if (idx < 0) return undefined;
     const [removed] = this.data.hostedFiles.splice(idx, 1);
+    this.data.workspaceProfiles = (this.data.workspaceProfiles ?? []).filter(
+      (p) => !(p.userId === userId && p.targetId === fileId),
+    );
     this.save();
+    for (const fn of this.hostedFileDeletedListeners) {
+      try {
+        fn(userId, fileId);
+      } catch {
+        // listener errors must not abort hosted-file deletion
+      }
+    }
     return removed;
+  }
+
+  // ---- Hosted .openfm Workspace Preferences & Context ----
+
+  private getWorkspaceProfile(userId: string, targetId: string): WorkspaceProfileRecord | undefined {
+    return (this.data.workspaceProfiles ?? []).find((p) => p.userId === userId && p.targetId === targetId);
+  }
+
+  getWorkspaceContext(userId: string, targetId: string, kaiAvailable: boolean): WorkspaceContextSnapshot {
+    const globalRec = this.getWorkspaceProfile(userId, '__global__');
+    const projRec = this.getWorkspaceProfile(userId, targetId);
+    const globalPreferences = globalRec?.preferences ?? {};
+    const projectPreferences = projRec?.preferences ?? {};
+    const contextMarkdown = projRec?.contextMarkdown ?? '';
+    const preferences = deepMergePreferences(globalPreferences, projectPreferences);
+    const initialized = Boolean(projRec && (Object.keys(projectPreferences).length > 0 || contextMarkdown.trim().length > 0));
+    return {
+      mode: 'hosted',
+      targetId,
+      initialized,
+      preferences,
+      globalPreferences,
+      projectPreferences,
+      contextMarkdown,
+      missingFields: computeMissingFields(preferences, contextMarkdown),
+      kaiAvailable,
+    };
+  }
+
+  updateWorkspacePreferences(
+    userId: string,
+    scope: 'project' | 'global',
+    targetId: string,
+    patch: WorkspacePreferences,
+    replace = false,
+  ): { scope: 'project' | 'global'; targetId: string; preferences: WorkspacePreferences } {
+    if (!isPlainObject(patch)) throw new WorkspaceValidationError('preferences must be an object');
+    assertNoSecrets(patch, 'preferences');
+    const key = scope === 'global' ? '__global__' : targetId;
+    this.data.workspaceProfiles ??= [];
+    let rec = this.getWorkspaceProfile(userId, key);
+    const base = replace ? {} : (rec?.preferences ?? {});
+    const next: WorkspacePreferences = { version: 1, ...deepMergePreferences(base, patch) };
+    const now = new Date().toISOString();
+    if (rec) {
+      rec.preferences = next;
+      rec.updatedAt = now;
+    } else {
+      rec = { userId, targetId: key, preferences: next, contextMarkdown: '', updatedAt: now };
+      this.data.workspaceProfiles.push(rec);
+    }
+    this.save();
+    return { scope, targetId: key, preferences: next };
+  }
+
+  saveWorkspaceContext(
+    userId: string,
+    targetId: string,
+    input: { markdown: string; mode?: 'replace' | 'append' | 'upsert-section'; section?: string },
+  ): { targetId: string; bytes: number; contextMarkdown: string } {
+    if (typeof input.markdown !== 'string') throw new WorkspaceValidationError('markdown must be a string');
+    if (input.markdown.length > 65_536) throw new WorkspaceValidationError('markdown exceeds 64 KiB limit');
+    assertNoSecrets(input.markdown, 'context.md');
+    this.data.workspaceProfiles ??= [];
+    let rec = this.getWorkspaceProfile(userId, targetId);
+    const existing = rec?.contextMarkdown ?? '';
+    const mode = input.mode ?? 'replace';
+    let next: string;
+    if (mode === 'append') {
+      next = existing.trim() ? `${existing.trimEnd()}\n\n${input.markdown.trim()}\n` : `${input.markdown.trim()}\n`;
+    } else if (mode === 'upsert-section') {
+      if (!input.section?.trim()) throw new WorkspaceValidationError('section is required when mode is upsert-section');
+      next = upsertMarkdownSection(existing, input.section, input.markdown);
+    } else {
+      next = `${input.markdown.trimEnd()}\n`;
+    }
+    const now = new Date().toISOString();
+    if (rec) {
+      rec.contextMarkdown = next;
+      rec.updatedAt = now;
+    } else {
+      rec = { userId, targetId, preferences: {}, contextMarkdown: next, updatedAt: now };
+      this.data.workspaceProfiles.push(rec);
+    }
+    this.save();
+    return { targetId, bytes: Buffer.byteLength(next, 'utf8'), contextMarkdown: next };
   }
 }

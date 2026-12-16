@@ -1,4 +1,5 @@
 # Native files, run copies and private credentials never enter Git
+/extensions/
 /fixtures/
 /runtime/
 *.fmp12

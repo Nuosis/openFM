@@ -10,6 +10,12 @@ import {
   getBestPracticesTopic,
   UnknownBestPracticesTopicError,
 } from './best-practices.ts';
+import {
+  DEVELOPMENT_PROCESS_TOOL_DEF,
+  DEVELOPMENT_PROCESS_TOOL_NAME,
+  getDevelopmentProcessTopic,
+  UnknownDevelopmentProcessTopicError,
+} from './development-process.ts';
 import { SOLUTION_DDR_DOMAINS } from '../read/solution-ddr.ts';
 import { ANALYSIS_SCOPES } from '../read/solution-analysis.ts';
 
@@ -35,6 +41,7 @@ export const TOOLS: ToolDef[] = [
   { name: 'read_portal', description: 'Related rows of one portal for one parent record of a view.', inputSchema: obj({ viewId: { type: 'string', maxLength: 100 }, recordId: id, objectId: id, cursor }, ['viewId', 'recordId', 'objectId']), annotations: READ },
   { name: 'read_value_list', description: 'Entries of one value list in the context of a view.', inputSchema: obj({ viewId: { type: 'string', maxLength: 100 }, listId: id, cursor }, ['viewId', 'listId']), annotations: READ },
   BEST_PRACTICES_TOOL_DEF,
+  DEVELOPMENT_PROCESS_TOOL_DEF,
 ];
 
 const INSPECT = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false, capability: 'inspect' as const };
@@ -1440,6 +1447,15 @@ export async function callTool(ops: ReadOperations, ctx: ReadRequestContext, bin
         return getBestPracticesTopic(args.topic as string | undefined);
       } catch (e) {
         if (e instanceof UnknownBestPracticesTopicError) throw invalid(e.message);
+        throw e;
+      }
+    }
+    case DEVELOPMENT_PROCESS_TOOL_NAME: {
+      if (args.topic !== undefined && typeof args.topic !== 'string') throw invalid('topic must be a string');
+      try {
+        return getDevelopmentProcessTopic(args.topic as string | undefined);
+      } catch (e) {
+        if (e instanceof UnknownDevelopmentProcessTopicError) throw invalid(e.message);
         throw e;
       }
     }

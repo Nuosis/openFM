@@ -186,6 +186,91 @@ export function validateStripeSessionObject(data: {
   };
 }
 
+export interface StripeInvoiceSummary {
+  id: string;
+  number?: string;
+  description: string;
+  amountCents: number;
+  currency: string;
+  status: string;
+  createdAt: string;
+  hostedUrl?: string;
+  pdfUrl?: string;
+  source: 'stripe' | 'checkout';
+}
+
+export async function listCustomerInvoices(
+  cfg: PortalStripeConfig | undefined,
+  customerId: string,
+): Promise<StripeInvoiceSummary[]> {
+  const secretKey = resolveStripeSecretKey(cfg);
+  if (!secretKey || !customerId) return [];
+  const res = await fetch(
+    `${resolveApiBase(cfg)}/v1/invoices?customer=${encodeURIComponent(customerId)}&limit=20`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${secretKey}` },
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    data?: Array<{
+      id?: string;
+      number?: string | null;
+      status?: string | null;
+      currency?: string | null;
+      amount_paid?: number;
+      amount_due?: number;
+      created?: number;
+      hosted_invoice_url?: string | null;
+      invoice_pdf?: string | null;
+      lines?: { data?: Array<{ description?: string | null }> };
+    }>;
+  };
+  if (!res.ok || !Array.isArray(data.data)) return [];
+  return data.data
+    .filter((inv) => typeof inv.id === 'string')
+    .map((inv) => ({
+      id: inv.id!,
+      ...(inv.number ? { number: inv.number } : {}),
+      description: inv.lines?.data?.[0]?.description || 'openFM Hosted ADK',
+      amountCents: typeof inv.amount_paid === 'number' && inv.amount_paid > 0 ? inv.amount_paid : Number(inv.amount_due ?? 0),
+      currency: String(inv.currency ?? 'usd').toUpperCase(),
+      status: String(inv.status ?? 'unknown'),
+      createdAt: inv.created ? new Date(inv.created * 1000).toISOString() : new Date().toISOString(),
+      ...(inv.hosted_invoice_url ? { hostedUrl: inv.hosted_invoice_url } : {}),
+      ...(inv.invoice_pdf ? { pdfUrl: inv.invoice_pdf } : {}),
+      source: 'stripe' as const,
+    }));
+}
+
+export async function createBillingPortalSession(
+  cfg: PortalStripeConfig | undefined,
+  params: { customerId: string; returnUrl: string },
+): Promise<{ url: string }> {
+  const secretKey = resolveStripeSecretKey(cfg);
+  if (!secretKey) {
+    throw new Error('Stripe billing portal is not configured on this server');
+  }
+  const form = new URLSearchParams();
+  form.set('customer', params.customerId);
+  form.set('return_url', params.returnUrl);
+  const res = await fetch(`${resolveApiBase(cfg)}/v1/billing_portal/sessions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secretKey}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const data = (await res.json().catch(() => ({}))) as { url?: string; error?: { message?: string } };
+  if (!res.ok || !data.url) {
+    throw new Error(data.error?.message || `Stripe billing portal returned HTTP ${res.status}`);
+  }
+  return { url: data.url };
+}
+
 export function verifyStripeWebhookSignature(rawBody: Buffer, sigHeader: string | undefined, webhookSecret: string): boolean {
   if (!sigHeader || !webhookSecret) return false;
   let timestamp = '';

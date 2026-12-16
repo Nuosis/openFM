@@ -3,22 +3,26 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { ClientError, asClientError, denied, invalid, notFound, unauthenticated } from '../client-api/errors.ts';
 import { readJson } from '../client-api/router.ts';
-import type { Logs } from '../server/logs.ts';
+import type { Logs, LogStream } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
 import { handleHostedFilesRequest } from './hosted-files.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { isValidEmail, maskEmail, PortalStore, toPublicHost, type PortalUser } from './store.ts';
 import {
+  createBillingPortalSession,
   createCheckoutSession,
+  listCustomerInvoices,
   resolveStripeSecretKey,
   resolveStripeWebhookSecret,
   retrieveCheckoutSession,
   validateStripeSessionObject,
   verifyStripeWebhookSignature,
   type PortalStripeConfig,
+  type StripeInvoiceSummary,
 } from './stripe.ts';
 import { renderPortalHtml } from './ui.ts';
+import type { HostedExtension } from '../extensions/hosted-plugin.ts';
 import { verifyAssertion, verifyRegistration } from './webauthn.ts';
 
 export const PORTAL_COOKIE = 'openfm_portal';
@@ -32,6 +36,7 @@ export interface PortalRouterOptions {
   stripe?: PortalStripeConfig;
   host?: Host;
   hostingRoot?: string;
+  hostedExtension?: HostedExtension;
 }
 
 function getCookie(req: IncomingMessage, name: string): string | undefined {
@@ -58,6 +63,30 @@ function rpIdFromOrigin(origin: string): string {
   }
 }
 
+function summarizeLogEntry(stream: LogStream, e: Record<string, unknown>): string {
+  if (stream === 'access') {
+    const parts = [`${String(e.method ?? 'GET')} ${String(e.route ?? '/')}`, `HTTP ${String(e.status ?? 0)}`];
+    if (typeof e.ms === 'number') parts.push(`${e.ms} ms`);
+    if (typeof e.error === 'string' && e.error) parts.push(e.error);
+    return parts.join(' · ');
+  }
+  if (stream === 'audit') {
+    const parts = [String(e.stage ?? 'auth'), String(e.decision ?? 'unknown')];
+    if (typeof e.operation === 'string') parts.push(e.operation);
+    if (typeof e.table === 'string') parts.push(e.table);
+    if (typeof e.reason === 'string') parts.push(e.reason);
+    return parts.join(' · ');
+  }
+  const type = String(e.type ?? 'event');
+  const details: string[] = [];
+  if (typeof e.dbName === 'string') details.push(e.dbName);
+  if (typeof e.action === 'string') details.push(e.action);
+  if (typeof e.readOnly === 'boolean') details.push(e.readOnly ? 'read-only' : 'read-write');
+  if (typeof e.method === 'string') details.push(e.method);
+  if (typeof e.error === 'string') details.push(e.error);
+  return details.length ? `${type} (${details.join(', ')})` : type;
+}
+
 export class PortalRouter {
   readonly store: PortalStore;
   private readonly origin: string;
@@ -66,6 +95,7 @@ export class PortalRouter {
   private readonly stripe?: PortalStripeConfig;
   private readonly host?: Host;
   private readonly hostingRoot?: string;
+  private readonly hostedExtension?: HostedExtension;
 
   constructor(opts: PortalRouterOptions) {
     this.store = opts.store;
@@ -75,6 +105,7 @@ export class PortalRouter {
     this.stripe = opts.stripe;
     this.host = opts.host;
     this.hostingRoot = opts.hostingRoot;
+    this.hostedExtension = opts.hostedExtension;
   }
 
   /** Resolve authenticated portal user from browser session cookie (returns undefined if unauthenticated). */
@@ -128,7 +159,7 @@ export class PortalRouter {
         if (method !== 'GET' && method !== 'HEAD') {
           return sendJson(405, { detail: 'Method not allowed' }, { Allow: 'GET, HEAD' });
         }
-        const html = Buffer.from(renderPortalHtml(), 'utf8');
+        const html = Buffer.from(renderPortalHtml(this.hostedExtension?.portalUi), 'utf8');
         res.writeHead(200, {
           'Content-Type': 'text/html;charset=utf-8',
           'Content-Length': String(html.length),
@@ -185,7 +216,17 @@ export class PortalRouter {
       const passkeys = this.store.listPasskeys(user.id);
       return sendJson(200, {
         authenticated: true,
-        user: { id: user.id, email: user.email, plan: user.plan, hasPasskey: passkeys.length > 0, createdAt: user.createdAt },
+        user: {
+          id: user.id,
+          email: user.email,
+          ...(user.name ? { name: user.name } : {}),
+          ...(user.company ? { company: user.company } : {}),
+          plan: user.plan,
+          ...(user.entitlementKind ? { entitlementKind: user.entitlementKind } : {}),
+          ...(user.billingSuspended ? { billingSuspended: true } : {}),
+          hasPasskey: passkeys.length > 0,
+          createdAt: user.createdAt,
+        },
       });
     }
 
@@ -421,7 +462,7 @@ export class PortalRouter {
         res,
         url,
         user,
-        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs },
+        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs, hostedExtension: this.hostedExtension },
         sendJson,
       );
       if (handled) return;
@@ -429,11 +470,226 @@ export class PortalRouter {
     }
 
     if (segs[0] === 'account' && segs.length === 1 && method === 'GET') {
+      const passkeys = this.store.listPasskeys(user.id).map((p) => ({
+        id: p.id,
+        label: p.label,
+        createdAt: p.createdAt,
+      }));
       return sendJson(200, {
-        user: { id: user.id, email: user.email, plan: user.plan, createdAt: user.createdAt },
+        user: {
+          id: user.id,
+          email: user.email,
+          ...(user.name ? { name: user.name } : {}),
+          ...(user.company ? { company: user.company } : {}),
+          plan: user.plan,
+          ...(user.entitlementKind ? { entitlementKind: user.entitlementKind } : {}),
+          ...(user.billingSuspended ? { billingSuspended: true } : {}),
+          hasPasskey: passkeys.length > 0,
+          createdAt: user.createdAt,
+          updatedAt: user.updatedAt,
+        },
+        passkeys,
         mcpUrl: `${origin}/mcp`,
         freeLocalAgentPrompt: buildFreeLocalAgentPrompt(origin),
       });
+    }
+
+    if (segs[0] === 'account' && segs.length === 1 && method === 'PATCH') {
+      const body = await readJson(req, MAX_BODY);
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      const company = typeof body.company === 'string' ? body.company : undefined;
+      if (name === undefined && company === undefined) {
+        throw invalid('Provide name or company to update');
+      }
+      const updated = this.store.updateUserProfile(user.id, { name, company });
+      if (!updated) throw notFound();
+      this.logs.event('portal.profile.updated', { userId: user.id });
+      return sendJson(200, {
+        user: {
+          id: updated.id,
+          email: updated.email,
+          ...(updated.name ? { name: updated.name } : {}),
+          ...(updated.company ? { company: updated.company } : {}),
+          plan: updated.plan,
+          ...(updated.entitlementKind ? { entitlementKind: updated.entitlementKind } : {}),
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        },
+      });
+    }
+
+    if (segs[0] === 'passkeys' && segs.length === 2 && method === 'DELETE') {
+      const ok = this.store.deletePasskey(user.id, segs[1]);
+      if (!ok) throw notFound('Passkey not found');
+      this.logs.event('portal.passkey.removed', { userId: user.id, passkeyId: segs[1] });
+      return sendJson(200, { ok: true });
+    }
+
+    if (segs[0] === 'billing') {
+      const stripeConfigured = Boolean(resolveStripeSecretKey(this.stripe));
+      if (segs.length === 1 && method === 'GET') {
+        const invoices: StripeInvoiceSummary[] = [];
+        if (stripeConfigured && user.stripeCustomerId) {
+          try {
+            const stripeInvoices = await listCustomerInvoices(this.stripe, user.stripeCustomerId);
+            invoices.push(...stripeInvoices);
+          } catch {
+            // Fall back cleanly to local fulfilled checkout receipts
+          }
+        }
+        const checkouts = this.store.listFulfilledCheckoutsForUser(user.id);
+        for (const c of checkouts) {
+          const cohortLabel =
+            c.cohort === 'lifetime'
+              ? 'Founding Lifetime Access'
+              : c.cohort === 'annual'
+                ? 'Founding Annual Access'
+                : c.cohort === 'monthly'
+                  ? 'Monthly Seat'
+                  : 'Hosted ADK Access';
+          invoices.push({
+            id: c.sessionId,
+            number: c.sessionId.slice(0, 18),
+            description: `openFM Hosted ADK — ${cohortLabel}`,
+            amountCents: 10000,
+            currency: 'USD',
+            status: 'paid',
+            createdAt: c.fulfilledAt,
+            source: 'checkout',
+          });
+        }
+        invoices.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return sendJson(200, {
+          plan: user.plan,
+          entitlementKind: user.entitlementKind ?? (user.plan === 'dev' ? 'lifetime' : undefined),
+          billingSuspended: Boolean(user.billingSuspended),
+          hasStripeCustomer: Boolean(user.stripeCustomerId),
+          hasStripeSubscription: Boolean(user.stripeSubscriptionId),
+          stripeConfigured,
+          invoices,
+        });
+      }
+
+      if (segs.length === 2 && segs[1] === 'portal' && method === 'POST') {
+        if (!stripeConfigured) {
+          throw new ClientError(503, 'billing-unconfigured', 'Stripe billing portal is not configured on this server');
+        }
+        if (!user.stripeCustomerId) {
+          throw invalid('No Stripe billing profile is attached to this account yet');
+        }
+        const canonicalOrigin = this.requireCanonicalOrigin();
+        try {
+          const session = await createBillingPortalSession(this.stripe, {
+            customerId: user.stripeCustomerId,
+            returnUrl: `${canonicalOrigin}/portal/#settings/billing`,
+          });
+          return sendJson(200, { url: session.url });
+        } catch (e) {
+          throw new ClientError(503, 'billing-portal-unavailable', e instanceof Error ? e.message : 'Could not open Stripe billing portal');
+        }
+      }
+
+      if (segs.length === 2 && segs[1] === 'checkout' && method === 'POST') {
+        if (user.plan === 'dev') {
+          throw invalid('Account already has Dev Access');
+        }
+        if (!stripeConfigured) {
+          throw new ClientError(503, 'checkout-unavailable', 'Stripe checkout is not configured on this server');
+        }
+        const canonicalOrigin = this.requireCanonicalOrigin();
+        try {
+          const checkout = await createCheckoutSession(this.stripe, {
+            email: user.email,
+            origin: canonicalOrigin,
+            confirmedSales: this.store.getConfirmedSalesCount(),
+          });
+          this.logs.event('portal.checkout.created', { userId: user.id, sessionId: checkout.id });
+          return sendJson(200, { checkoutUrl: checkout.url, sessionId: checkout.id });
+        } catch (e) {
+          throw new ClientError(503, 'checkout-unavailable', e instanceof Error ? e.message : 'Could not start Stripe checkout');
+        }
+      }
+      throw notFound();
+    }
+
+    if (segs[0] === 'server' && segs[1] === 'logs' && segs.length === 2 && method === 'GET') {
+      const streamParam = (url.searchParams.get('stream') ?? 'all').toLowerCase();
+      if (!['all', 'event', 'access', 'audit'].includes(streamParam)) {
+        throw invalid('stream must be all, event, access, or audit');
+      }
+      const limitRaw = Number(url.searchParams.get('limit') ?? '100');
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(250, Math.floor(limitRaw))) : 100;
+      const fileIdFilter = url.searchParams.get('fileId')?.trim() || '';
+
+      const allUserFiles = this.store.listHostedFiles(user.id);
+      let scopedFiles = allUserFiles;
+      if (fileIdFilter) {
+        const match = allUserFiles.find((f) => f.id === fileIdFilter);
+        if (!match) throw notFound('Hosted file not found');
+        scopedFiles = [match];
+      }
+
+      const fileById = new Map(scopedFiles.map((f) => [f.id, f]));
+      const fileByLowerDbName = new Map(scopedFiles.map((f) => [f.dbName.toLowerCase(), f]));
+      const opaqueToFile = new Map<string, (typeof scopedFiles)[number]>();
+      for (const f of scopedFiles) {
+        opaqueToFile.set(this.logs.id('db', f.dbName.toLowerCase()), f);
+      }
+
+      const streams: LogStream[] =
+        streamParam === 'all' ? ['event', 'access', 'audit'] : [streamParam as LogStream];
+      const collected: Array<Record<string, unknown>> = [];
+
+      for (const s of streams) {
+        const rawEntries = this.logs.readRecent(s, 400);
+        for (const e of rawEntries) {
+          const entryTs = typeof e.ts === 'string' ? e.ts : '';
+          if (s === 'event') {
+            // Never disclose an event explicitly owned by another user or another file ID.
+            if (typeof e.userId === 'string' && e.userId !== user.id) continue;
+            if (typeof e.fileId === 'string' && !fileById.has(e.fileId)) continue;
+
+            const matchedById = typeof e.fileId === 'string' ? fileById.get(e.fileId) : undefined;
+            const matchedByName =
+              !matchedById && typeof e.dbName === 'string'
+                ? fileByLowerDbName.get(e.dbName.toLowerCase())
+                : undefined;
+            const matchedFile =
+              matchedById ??
+              (matchedByName && entryTs && entryTs >= matchedByName.createdAt ? matchedByName : undefined);
+
+            const matchesUserOnly = !fileIdFilter && !matchedByName && e.userId === user.id;
+            if (!matchedFile && !matchesUserOnly) continue;
+
+            collected.push({
+              ts: e.ts,
+              stream: 'event',
+              type: typeof e.type === 'string' ? e.type : 'event',
+              ...(matchedFile ? { fileId: matchedFile.id, fileName: matchedFile.displayName, dbName: matchedFile.dbName } : {}),
+              summary: summarizeLogEntry('event', e),
+            });
+          } else {
+            const dbOpaque = typeof e.db === 'string' ? e.db : '';
+            const matchedFile = opaqueToFile.get(dbOpaque);
+            if (!matchedFile || !entryTs || entryTs < matchedFile.createdAt) continue;
+            collected.push({
+              ts: e.ts,
+              stream: s,
+              type: s === 'access' ? `${String(e.method ?? 'REQ')} ${String(e.route ?? '')}`.trim() : String(e.stage ?? 'audit'),
+              fileId: matchedFile.id,
+              fileName: matchedFile.displayName,
+              dbName: matchedFile.dbName,
+              ...(typeof e.status === 'number' ? { status: e.status } : {}),
+              ...(typeof e.decision === 'string' ? { decision: e.decision } : {}),
+              ...(typeof e.ms === 'number' ? { ms: e.ms } : {}),
+              summary: summarizeLogEntry(s, e),
+            });
+          }
+        }
+      }
+
+      collected.sort((a, b) => String(b.ts ?? '').localeCompare(String(a.ts ?? '')));
+      return sendJson(200, { entries: collected.slice(0, limit) });
     }
 
     if (segs[0] === 'downloads' && segs.length === 2 && method === 'GET') {

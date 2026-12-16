@@ -26,6 +26,7 @@ import type { AdminDatabaseStatus, Host } from '../native/host.ts';
 import { syncDirectory } from '../native/recover.ts';
 import type { Logs } from '../server/logs.ts';
 import { toPublicHostedFile, type HostedFileRecord, type PortalStore, type PortalUser } from './store.ts';
+import type { HostedExtension } from '../extensions/hosted-plugin.ts';
 
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB
 const MAX_JSON_BODY = 32_768;
@@ -35,6 +36,7 @@ export interface HostedFilesDeps {
   hostingRoot: string;
   store: PortalStore;
   logs: Logs;
+  hostedExtension?: HostedExtension;
 }
 
 type SendJsonFn = (code: number, body: unknown, extraHeaders?: Record<string, string | string[]>) => void;
@@ -286,6 +288,17 @@ export async function handleHostedFilesRequest(
       }
       if (err instanceof ClientError) throw err;
       throw invalid(err instanceof Error ? err.message : 'Failed to host uploaded .fmp12 file');
+    }
+  }
+
+  // Optional hosted extension subroutes: /api/portal/v1/hosted-files/:id/<prefix>/...
+  if (deps.hostedExtension) {
+    const prefix = deps.hostedExtension.subroutePrefix;
+    const extMatch = path.match(/^\/api\/portal\/v1\/hosted-files\/(hf_[a-f0-9]+)\/([a-z0-9_-]+)\/(.+)$/);
+    if (extMatch && extMatch[2] === prefix) {
+      const rec = store.getHostedFile(user.id, extMatch[1]);
+      if (!rec) throw notFound('Hosted file not found');
+      return deps.hostedExtension.handlePortalSubroute(req, res, url, user, rec, extMatch[3], deps, sendJson);
     }
   }
 

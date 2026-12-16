@@ -21,6 +21,7 @@ import { cancellation, NativeError } from '../native/types.ts';
 import { FmsWireError } from '../fms-wire/errors.ts';
 import type { FmsWireSource } from '../fms-wire/read-source.ts';
 import type { PortalStore } from '../portal/store.ts';
+import type { HostedExtension } from '../extensions/hosted-plugin.ts';
 import { PORTAL_COOKIE } from '../portal/router.ts';
 import { acquireBindingSnapshot, isRemoteBinding } from './source.ts';
 import type { ServerConfig } from '../server/config.ts';
@@ -72,6 +73,9 @@ export interface Shared {
   accountLimiter: FailureLimiter;
   ipLimiter: FailureLimiter;
   portalStore?: PortalStore;
+  hostedExtension?: HostedExtension;
+  workspaceDir?: string;
+  localWorkspaceAuthorized?: boolean;
 }
 
 interface Ctx {

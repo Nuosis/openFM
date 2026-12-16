@@ -280,6 +280,18 @@ def _cmd_new(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    repo = _resolve_repo(args.repo)
+    script = repo / "src" / "server" / "init-workspace.ts"
+    if not script.exists():
+        raise SystemExit(f"Could not find openFM init script at {script}. Pass --repo <path-to-openFM>.")
+    target = str(Path(args.dir or ".").expanduser().resolve())
+    cmd = ["node", "--no-warnings", str(script), target]
+    if args.force:
+        cmd.append("--force")
+    return subprocess.run(cmd, cwd=repo).returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="openfm",
@@ -319,6 +331,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_new.add_argument("--state-dir", help="State directory for local TLS certs and logs when using --serve")
     sp_new.add_argument("--no-build", action="store_true", help="Skip rebuilding the browser PWA when using --serve")
     sp_new.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
+
+    sp_init = sub.add_parser("init", help="Initialize a .openfm/ workspace (preferences.json, context.md, .gitignore)")
+    sp_init.add_argument("dir", nargs="?", default=".", help="Project directory to initialize (default: current directory)")
+    sp_init.add_argument("--force", "-f", action="store_true", help="Overwrite existing .openfm files")
+    sp_init.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
 
     # capabilities / schema / layouts / scripts
     sub.add_parser("capabilities", help="Inspect server and principal capabilities")
@@ -479,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_serve(args)
     if args.command == "new":
         return _cmd_new(args)
+    if args.command == "init":
+        return _cmd_init(args)
     if args.command == "admin":
         return _cmd_admin(args)
 
