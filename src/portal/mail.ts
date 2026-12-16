@@ -7,6 +7,12 @@ export interface PortalMailConfig {
   clarityBackendUrl?: string;
   clarityBackendToken?: string;
   clarityBackendTokenFile?: string;
+  mailjet?: {
+    apiKeyFile: string;
+    secretKeyFile: string;
+    fromEmail: string;
+    fromName?: string;
+  };
   webhookUrl?: string;
   sinkFile?: string;
 }
@@ -29,6 +35,32 @@ export async function sendMagicLinkEmail(cfg: PortalMailConfig | undefined, inpu
       { mode: 0o600 },
     );
     return { ok: true, via: 'sink' };
+  }
+
+  if (cfg?.mailjet) {
+    try {
+      const apiKey = existsSync(cfg.mailjet.apiKeyFile) ? readFileSync(cfg.mailjet.apiKeyFile, 'utf8').trim() : '';
+      const secretKey = existsSync(cfg.mailjet.secretKeyFile) ? readFileSync(cfg.mailjet.secretKeyFile, 'utf8').trim() : '';
+      if (!apiKey || !secretKey) return { ok: false, via: 'mailjet', error: 'Mailjet key files missing or empty' };
+      const basic = Buffer.from(`${apiKey}:${secretKey}`, 'utf8').toString('base64');
+      const res = await fetch('https://api.mailjet.com/v3.1/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Basic ${basic}` },
+        body: JSON.stringify({
+          Messages: [{
+            From: { Email: cfg.mailjet.fromEmail, Name: cfg.mailjet.fromName ?? 'openFM' },
+            To: [{ Email: input.email }],
+            Subject: subject,
+            TextPart: text,
+          }],
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return { ok: false, via: 'mailjet', error: `Mailjet returned HTTP ${res.status}` };
+      return { ok: true, via: 'mailjet' };
+    } catch (e) {
+      return { ok: false, via: 'mailjet', error: e instanceof Error ? e.message : 'Mailjet send failed' };
+    }
   }
 
   const clarityUrl = cfg?.clarityBackendUrl ?? process.env.OPENFM_CLARITY_MAIL_URL;
