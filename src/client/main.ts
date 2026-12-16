@@ -111,10 +111,11 @@ ui.themeBtn.addEventListener('click', () => {
 // ---------- sign-in ----------
 
 interface PendingSignIn {
-  mode: 'local' | 'fms-wire';
+  mode: 'local' | 'fms-wire' | 'saved-host';
   serverLabel: string;
   serverDetail: string;
   connectionId?: string;
+  hostId?: string;
   account: string;
   given: string;
   files: string[];
@@ -122,6 +123,7 @@ interface PendingSignIn {
 }
 
 let pendingSignIn: PendingSignIn | null = null;
+let pendingSavedHostId: string | null = null;
 let remoteHostOptions: api.RemoteHostOption[] = [];
 let localDatabaseCount = 0;
 
@@ -414,8 +416,15 @@ async function refreshSources(): Promise<void> {
 }
 
 ui.serverAddress.addEventListener('input', () => {
+  pendingSavedHostId = null;
   ui.fmsTlsWrap.classList.remove('highlight');
   syncTlsOptInVisibility();
+});
+ui.signinAccount.addEventListener('input', () => {
+  pendingSavedHostId = null;
+});
+ui.signinCred.addEventListener('input', () => {
+  pendingSavedHostId = null;
 });
 
 function syncFileSelection(): void {
@@ -526,13 +535,24 @@ async function openSelectedFile(): Promise<void> {
   ui.filesError.hidden = true;
   try {
     let r: api.Result<api.Signed>;
-    if (p.mode === 'fms-wire') {
+    if (p.mode === 'saved-host') {
+      if (!p.connectionId || !p.hostId) throw new ApiError(400, 'invalid', 'Server connection expired; reconnect and try again');
+      r = await api.signInSavedHost(p.connectionId, p.hostId, p.selectedFile);
+    } else if (p.mode === 'fms-wire') {
       if (!p.connectionId) throw new ApiError(400, 'invalid', 'Server connection expired; reconnect and try again');
       r = await api.signInRemote(p.connectionId, p.selectedFile, p.account, p.given);
     } else {
       r = await api.signIn(p.selectedFile, p.account, p.given);
     }
+    pendingSavedHostId = null;
     clearPendingSignIn();
+    if (window.location.search) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+      } catch {
+        // ignore history errors
+      }
+    }
     const d = r.data.database;
     const displayName = d.sourceKind === 'fms-wire' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
     await addFile({ id: d.id, name: displayName, generation: r.generation ?? 0, sourceKind: d.sourceKind, sourceLabel: d.sourceLabel, readOnly: d.readOnly });
@@ -549,10 +569,88 @@ async function openSelectedFile(): Promise<void> {
 
 ui.filesOpen.addEventListener('click', () => void openSelectedFile());
 ui.filesChange.addEventListener('click', () => {
+  pendingSavedHostId = null;
   clearPendingSignIn();
   ui.signinCred.value = '';
   ui.signinAccount.focus();
 });
+
+function matchFileName(files: string[], target?: string): string | undefined {
+  const want = target?.trim().toLowerCase();
+  if (!want) return undefined;
+  const strip = (s: string) => s.toLowerCase().replace(/\.fmp12$/i, '');
+  const wantBase = strip(want);
+  return files.find((f) => f.toLowerCase() === want || strip(f) === wantBase);
+}
+
+async function connectSavedHost(hostId: string, acceptUntrustedTls = false): Promise<void> {
+  pendingSavedHostId = hostId;
+  clearPendingSignIn();
+  ui.signinError.hidden = true;
+  ui.fmsTlsWrap.classList.remove('highlight');
+  ui.signinContinue.disabled = true;
+  ui.signinContinue.textContent = 'Checking files…';
+  ui.signinStatus.textContent = 'Connecting to saved host and checking accessible files…';
+  ui.signinStatus.hidden = false;
+  try {
+    const res = await api.listSavedHostFiles(hostId, acceptUntrustedTls);
+    const d = res.data;
+    if (d.host) ui.serverAddress.value = d.host;
+    if (d.account) ui.signinAccount.value = d.account;
+    syncTlsOptInVisibility();
+    ui.signinStatus.hidden = true;
+
+    if (!d.hasCredentials) {
+      pendingSavedHostId = null;
+      if (!ui.signinAccount.value.trim()) ui.signinAccount.focus();
+      else ui.signinCred.focus();
+      return;
+    }
+
+    const files = (d.files ?? []).map((f) => f.name);
+    if (files.length === 0 || !d.connectionId) {
+      pendingSavedHostId = null;
+      ui.signinError.textContent =
+        (d.totalHosted ?? 0) === 0
+          ? 'No hosted files returned by FileMaker Server.'
+          : 'No files on this server could be opened with the saved account and password.';
+      ui.signinError.hidden = false;
+      return;
+    }
+
+    rememberConnectedHost(d.host, acceptUntrustedTls);
+    const tlsNote = d.tlsAuthorized ? '' : ' · Unverified TLS';
+    const detail = `${d.serverVersion || 'FileMaker Server'}${tlsNote} · ${d.account || ''} · ${files.length} file${files.length === 1 ? '' : 's'} available`;
+    const matched = matchFileName(files, d.file);
+    showFilePicker({
+      mode: 'saved-host',
+      hostId: d.hostId,
+      serverLabel: d.serverHost || d.host,
+      serverDetail: detail,
+      connectionId: d.connectionId,
+      account: d.account || '',
+      given: '',
+      files,
+      selectedFile: matched ?? files[0],
+    });
+    if (matched) {
+      await openSelectedFile();
+    }
+  } catch (err) {
+    ui.signinStatus.hidden = true;
+    if (err instanceof ApiError && err.code === 'tls-untrusted') {
+      ui.fmsTlsWrap.hidden = false;
+      ui.fmsTlsWrap.classList.add('highlight');
+    } else {
+      pendingSavedHostId = null;
+    }
+    ui.signinError.textContent = err instanceof ApiError ? err.message : 'Could not connect to saved host';
+    ui.signinError.hidden = false;
+  } finally {
+    ui.signinContinue.disabled = false;
+    ui.signinContinue.textContent = 'Continue';
+  }
+}
 
 function showSignIn(file?: string, message?: string): void {
   closePanel();
@@ -566,6 +664,7 @@ function showSignIn(file?: string, message?: string): void {
   ui.signinError.hidden = !message;
   ui.signinCred.value = '';
   const urlParams = new URLSearchParams(window.location.search);
+  const queryHostId = urlParams.get('hostId')?.trim();
   const queryHost = urlParams.get('host')?.trim();
   if (queryHost && !ui.serverAddress.value.trim()) {
     ui.serverAddress.value = queryHost;
@@ -573,6 +672,10 @@ function showSignIn(file?: string, message?: string): void {
     ui.serverAddress.value = 'openFM';
   }
   void refreshSources().then(() => {
+    if (queryHostId && !message) {
+      void connectSavedHost(queryHostId, ui.fmsUntrusted.checked);
+      return;
+    }
     if (!ui.signin.hidden && !ui.signinForm.hidden) {
       if (!ui.serverAddress.value.trim()) ui.serverAddress.focus();
       else if (!ui.signinAccount.value.trim()) ui.signinAccount.focus();
@@ -589,6 +692,7 @@ function showWork(): void {
 }
 
 const cancelSignIn = () => {
+  pendingSavedHostId = null;
   clearPendingSignIn();
   ui.signinCred.value = '';
   if (state.files.size) showWork();
@@ -601,6 +705,10 @@ ui.signinForm.addEventListener('submit', async (e) => {
   const serverAddress = ui.serverAddress.value.trim();
   const account = ui.signinAccount.value.trim();
   const given = ui.signinCred.value;
+  if (pendingSavedHostId && !given) {
+    await connectSavedHost(pendingSavedHostId, ui.fmsUntrusted.checked);
+    return;
+  }
   if (!serverAddress) {
     ui.signinError.textContent = 'Enter a server address';
     ui.signinError.hidden = false;
@@ -2654,8 +2762,12 @@ async function boot(): Promise<void> {
   } catch {
     // not signed in
   }
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryHostId = urlParams.get('hostId')?.trim();
   const first = want.fileId && state.files.has(want.fileId) ? want.fileId : state.files.keys().next().value;
-  if (first) {
+  if (queryHostId && !want.fileId) {
+    showSignIn();
+  } else if (first) {
     await selectFile(first, want.fileId === first ? want.layoutId : undefined);
     if (want.fileId === first && want.inspect) void inspector.open(want.inspect);
   } else showSignIn(undefined, want.fileId ? 'Sign in to open this link.' : undefined);

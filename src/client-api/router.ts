@@ -314,6 +314,7 @@ export function readAuthorized(s: Shared, p: Principal, ctx: Ctx, tableId?: numb
 const TEMPLATES: [RegExp, string][] = [
   [/^sources$/, 'sources'],
   [/^sources\/local\/files$/, 'sources/local/files'],
+  [/^sources\/saved-host\/files$/, 'sources/saved-host/files'],
   [/^connections$/, 'connections'],
   [/^connections\/[^/]+$/, 'connections/{id}'],
   [/^connections\/[^/]+\/files$/, 'connections/{id}/files'],
@@ -545,6 +546,87 @@ export class ClientRouter {
       return send(200, envelope(ctx.requestId, { files: accessible, totalHosted: hosted.length, filteredByCredentials: true }));
     }
 
+    if (segs[0] === 'sources' && segs[1] === 'saved-host' && segs[2] === 'files' && segs.length === 3) {
+      if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST', { Allow: 'POST' });
+      this.checkOrigin(req);
+      const site = req.headers['sec-fetch-site'];
+      if (site !== undefined && site !== 'same-origin' && site !== 'none') throw denied('Saved-host lookup is same-origin only');
+      const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
+      if (!portalUser) throw unauthenticated('Sign in to your openFM portal account to use saved hosts');
+      const body = await readJson(req, this.s.config.client.maxBodyBytes);
+      const hostId = typeof body.hostId === 'string' ? body.hostId.trim() : '';
+      if (!hostId || hostId.length > 100) throw invalid('hostId is required');
+      const acceptUntrustedTls = body.acceptUntrustedTls === true;
+      const saved = this.s.portalStore!.getSavedHostCredentials(portalUser.id, hostId);
+      if (!saved) throw notFound('Saved host not found');
+      if (!saved.account || saved.secret === undefined) {
+        return send(200, envelope(ctx.requestId, {
+          hostId: saved.id,
+          host: saved.host,
+          ...(saved.file ? { file: saved.file } : {}),
+          ...(saved.account ? { account: saved.account } : {}),
+          hasCredentials: false,
+        }));
+      }
+      if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+      const remote = req.socket.remoteAddress ?? 'unknown';
+      const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+      if (wait) throw tooMany(wait);
+      const conn = await this.s.fmsWire.createConnection(saved.host, acceptUntrustedTls);
+      this.s.logs.event('fms-wire.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
+      try {
+        const listed = await this.s.fmsWire.listFiles(conn.connectionId, { account: saved.account, given: saved.secret });
+        if (listed.files.length === 0) {
+          this.s.fmsWire.deleteConnection(conn.connectionId);
+          this.s.ipLimiter.fail(`client-ip:${remote}`);
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-wire-discover:no-match [client/saved-host]' });
+          return send(200, envelope(ctx.requestId, {
+            hostId: saved.id,
+            host: saved.host,
+            ...(saved.file ? { file: saved.file } : {}),
+            account: saved.account,
+            hasCredentials: true,
+            serverVersion: conn.serverVersion,
+            serverHost: conn.serverHost,
+            port: conn.port,
+            tlsAuthorized: conn.tlsAuthorized,
+            files: [],
+            totalHosted: listed.totalHosted,
+            filteredByCredentials: listed.filteredByCredentials,
+          }));
+        }
+        this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-wire-discover:${listed.files.length}/${listed.totalHosted} [client/saved-host]` });
+        return send(200, envelope(ctx.requestId, {
+          hostId: saved.id,
+          host: saved.host,
+          ...(saved.file ? { file: saved.file } : {}),
+          account: saved.account,
+          hasCredentials: true,
+          connectionId: conn.connectionId,
+          serverVersion: conn.serverVersion,
+          serverHost: conn.serverHost,
+          port: conn.port,
+          tlsAuthorized: conn.tlsAuthorized,
+          files: listed.files,
+          totalHosted: listed.totalHosted,
+          filteredByCredentials: listed.filteredByCredentials,
+        }));
+      } catch (e) {
+        this.s.fmsWire.deleteConnection(conn.connectionId);
+        if (
+          e instanceof FmsWireError &&
+          (e.code === 'sign-in-failed' ||
+            e.code === 'account-disabled' ||
+            e.code === 'password-expired' ||
+            e.code === 'permission-denied')
+        ) {
+          this.s.ipLimiter.fail(`client-ip:${remote}`);
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire-discover:${e.code} [client/saved-host]` });
+        }
+        throw e;
+      }
+    }
+
     if (segs[0] === 'connections') {
       if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
       if (segs.length === 1 && method === 'POST') {
@@ -639,6 +721,36 @@ export class ClientRouter {
           } catch (e) {
             this.s.ipLimiter.fail(`client-ip:${remote}`);
             this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/browser]` });
+            throw e;
+          }
+        } else if (body.kind === 'saved-host') {
+          if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+          const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
+          if (!portalUser) throw unauthenticated('Sign in to your openFM portal account to use saved hosts');
+          const connectionId = body.connectionId;
+          const hostId = body.hostId;
+          const file = body.file;
+          if (typeof connectionId !== 'string' || !connectionId || connectionId.length > 100) throw invalid('connectionId is required');
+          if (typeof hostId !== 'string' || !hostId || hostId.length > 100) throw invalid('hostId is required');
+          if (typeof file !== 'string' || !file || file.length > 255) throw invalid('file is required');
+          const saved = this.s.portalStore!.getSavedHostCredentials(portalUser.id, hostId);
+          if (!saved) throw notFound('Saved host not found');
+          if (!saved.account || saved.secret === undefined) throw invalid('Saved host does not have stored credentials');
+          const remote = req.socket.remoteAddress ?? 'unknown';
+          const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
+          if (wait) throw tooMany(wait);
+          try {
+            const opened = await this.s.fmsWire.openFileBinding({ connectionId, expectedHost: saved.host, file, account: saved.account, secret: saved.secret });
+            binding = opened.binding;
+            ctx.db = binding.dbId;
+            ctx.generation = binding.generation;
+            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/saved-host]`, generation: binding.generation });
+            try {
+              this.s.portalStore?.touchSavedHostConnected(portalUser.id, saved.id);
+            } catch { /* non-fatal timestamp update */ }
+          } catch (e) {
+            this.s.ipLimiter.fail(`client-ip:${remote}`);
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/saved-host]` });
             throw e;
           }
         } else {

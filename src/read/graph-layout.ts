@@ -99,7 +99,19 @@ export interface GraphScope {
 }
 
 const OPERATORS = new Set<string>(['=', '≠', '<', '≤', '>', '≥', '×']);
-const FALLBACK = { width: 200, header: 24, row: 16, maxRows: 10, colGap: 80, rowGap: 40, groupGap: 120 };
+const FALLBACK = {
+  width: 210,
+  header: 24,
+  bodyPad: 4,
+  row: 16,
+  maxRows: 8,
+  colGap: 140,
+  rowGap: 26,
+  groupGap: 56,
+  groupColGap: 120,
+  soloCols: 4,
+  soloColGap: 48,
+};
 
 interface RawBox {
   x: number;
@@ -313,27 +325,88 @@ export function buildRelationshipGraphData(snapshot: ReadSnapshot, scope: GraphS
   return { occurrences, relationships, groups, bounds };
 }
 
+function hasOverlappingBoxes(boxes: GraphOccurrence[]): boolean {
+  const margin = 4;
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i];
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j];
+      if (
+        a.x < b.x + b.width + margin &&
+        b.x < a.x + a.width + margin &&
+        a.y < b.y + b.height + margin &&
+        b.y < a.y + a.height + margin
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Places occurrences without a native box: per group (in group order) the anchor in column 0 and each buoy in the
- * column of its breadth-first distance from the anchor, below every natively placed box.
+ * Places occurrences cleanly in a Parent -> Child (Anchor -> Buoy) left-to-right layout when native coordinates are
+ * missing or overlap each other. Multi-node groups flow left-to-right with anchors vertically centered beside their
+ * children; standalone occurrences sit in a tidy horizontal grid below.
  */
 function placeFallbacks(occs: GraphOccurrence[], groups: GraphGroup[], adj: Map<number, number[]>): void {
+  const native = occs.filter((o) => o.coordSource === 'native');
+  const relayoutAll = native.length > 1 && hasOverlappingBoxes(native);
+  if (relayoutAll) {
+    for (const o of occs) o.coordSource = 'fallback';
+  }
   const missing = occs.filter((o) => o.coordSource === 'fallback');
   if (!missing.length) return;
+
   const placed = occs.filter((o) => o.coordSource === 'native');
-  let top = placed.length ? Math.max(...placed.map((o) => o.y + o.height)) + FALLBACK.groupGap : 0;
-  const left = placed.length ? Math.min(...placed.map((o) => o.x)) : 0;
+  const baseTop = placed.length ? Math.max(...placed.map((o) => o.y + o.height)) + FALLBACK.groupGap : 0;
+  const baseLeft = placed.length ? Math.min(...placed.map((o) => o.x)) : 0;
   const need = new Map(missing.map((o) => [o.id, o]));
-  const heightOf = (o: GraphOccurrence) => FALLBACK.header + FALLBACK.row * Math.max(1, Math.min(o.fields.length, FALLBACK.maxRows)) + 6;
+
+  const heightOf = (o: GraphOccurrence): number => {
+    if (o.displayState === 'collapsed') return FALLBACK.header;
+    let rows: number;
+    if (o.displayState === 'keys') {
+      const keyCount = o.fields.filter((f) => f.isKey).length;
+      rows = keyCount > 0 ? keyCount : Math.min(o.fields.length, 4);
+    } else {
+      rows = Math.min(o.fields.length, FALLBACK.maxRows);
+    }
+    return FALLBACK.header + (rows > 0 ? FALLBACK.bodyPad + rows * FALLBACK.row : 0) + 2;
+  };
+
+  interface LaidOutGroup {
+    group: GraphGroup;
+    width: number;
+    height: number;
+    nodes: Array<{ occ: GraphOccurrence; dx: number; dy: number }>;
+  }
+
+  const multiGroups: LaidOutGroup[] = [];
+  const soloOccs: GraphOccurrence[] = [];
+
   for (const g of groups) {
     const members = g.occurrenceIds.filter((id) => need.has(id));
     if (!members.length) continue;
+    if (members.length === 1) {
+      soloOccs.push(need.get(members[0])!);
+      continue;
+    }
+
     const dist = new Map<number, number>([[g.anchorId, 0]]);
+    const parent = new Map<number, number>();
     const queue = [g.anchorId];
     while (queue.length) {
       const id = queue.shift()!;
-      for (const n of [...adj.get(id)!].sort((a, b) => a - b)) if (!dist.has(n)) (dist.set(n, dist.get(id)! + 1), queue.push(n));
+      for (const n of [...adj.get(id)!].sort((a, b) => a - b)) {
+        if (!dist.has(n)) {
+          dist.set(n, dist.get(id)! + 1);
+          parent.set(n, id);
+          queue.push(n);
+        }
+      }
     }
+
     const columns = new Map<number, GraphOccurrence[]>();
     for (const id of members) {
       const d = dist.get(id) ?? 0;
@@ -341,20 +414,105 @@ function placeFallbacks(occs: GraphOccurrence[], groups: GraphGroup[], adj: Map<
       col.push(need.get(id)!);
       columns.set(d, col);
     }
-    let groupBottom = top;
-    for (const [d, col] of [...columns].sort((a, b) => a[0] - b[0])) {
-      col.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.id - b.id);
-      let y = top;
-      for (const o of col) {
+
+    const colKeys = [...columns.keys()].sort((a, b) => a - b);
+    const parentOrder = new Map<number, number>();
+    const colHeights = new Map<number, number>();
+    let maxColHeight = 0;
+
+    for (const d of colKeys) {
+      const col = columns.get(d)!;
+      col.sort((a, b) => {
+        const pa = parent.has(a.id) ? (parentOrder.get(parent.get(a.id)!) ?? Number.MAX_SAFE_INTEGER) : -1;
+        const pb = parent.has(b.id) ? (parentOrder.get(parent.get(b.id)!) ?? Number.MAX_SAFE_INTEGER) : -1;
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.id - b.id;
+      });
+      col.forEach((o, idx) => {
+        parentOrder.set(o.id, idx);
         o.width = FALLBACK.width;
         o.height = heightOf(o);
-        o.x = left + d * (FALLBACK.width + FALLBACK.colGap);
-        o.y = y;
-        y += o.height + FALLBACK.rowGap;
-      }
-      groupBottom = Math.max(groupBottom, y - FALLBACK.rowGap);
+      });
+      const h = col.reduce((sum, o) => sum + o.height, 0) + Math.max(0, col.length - 1) * FALLBACK.rowGap;
+      colHeights.set(d, h);
+      maxColHeight = Math.max(maxColHeight, h);
     }
-    top = groupBottom + FALLBACK.groupGap;
+
+    const nodes: Array<{ occ: GraphOccurrence; dx: number; dy: number }> = [];
+    let maxRight = 0;
+    for (let ci = 0; ci < colKeys.length; ci++) {
+      const d = colKeys[ci];
+      const col = columns.get(d)!;
+      const ch = colHeights.get(d) ?? 0;
+      let y = Math.round((maxColHeight - ch) / 2);
+      const x = ci * (FALLBACK.width + FALLBACK.colGap);
+      for (const o of col) {
+        nodes.push({ occ: o, dx: x, dy: y });
+        y += o.height + FALLBACK.rowGap;
+        maxRight = Math.max(maxRight, x + o.width);
+      }
+    }
+
+    multiGroups.push({ group: g, width: maxRight, height: maxColHeight, nodes });
+  }
+
+  // Largest Anchor-Buoy groups first, then alphabetical by anchor name.
+  multiGroups.sort(
+    (a, b) =>
+      b.nodes.length - a.nodes.length ||
+      a.group.name.localeCompare(b.group.name, 'en', { sensitivity: 'base' }) ||
+      a.group.id - b.group.id,
+  );
+
+  let nextTop = baseTop;
+  if (multiGroups.length > 0) {
+    const numCols = multiGroups.length >= 3 ? 2 : 1;
+    const colBuckets: LaidOutGroup[][] = Array.from({ length: numCols }, () => []);
+    const colY = new Array<number>(numCols).fill(baseTop);
+    const colMaxW = new Array<number>(numCols).fill(0);
+
+    for (const lg of multiGroups) {
+      let best = 0;
+      for (let c = 1; c < numCols; c++) {
+        if (colY[c] < colY[best]) best = c;
+      }
+      colBuckets[best].push(lg);
+      colMaxW[best] = Math.max(colMaxW[best], lg.width);
+      colY[best] += lg.height + FALLBACK.groupGap;
+    }
+
+    let colX = baseLeft;
+    for (let c = 0; c < numCols; c++) {
+      let y = baseTop;
+      for (const lg of colBuckets[c]) {
+        for (const n of lg.nodes) {
+          n.occ.x = colX + n.dx;
+          n.occ.y = y + n.dy;
+        }
+        y += lg.height + FALLBACK.groupGap;
+      }
+      nextTop = Math.max(nextTop, y);
+      colX += colMaxW[c] + FALLBACK.groupColGap;
+    }
+  }
+
+  // Standalone occurrences in a clean horizontal grid below multi-node groups.
+  if (soloOccs.length > 0) {
+    soloOccs.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.id - b.id);
+    let y = nextTop;
+    for (let i = 0; i < soloOccs.length; i += FALLBACK.soloCols) {
+      const row = soloOccs.slice(i, i + FALLBACK.soloCols);
+      let rowH = 0;
+      for (let j = 0; j < row.length; j++) {
+        const o = row[j];
+        o.width = FALLBACK.width;
+        o.height = heightOf(o);
+        o.x = baseLeft + j * (FALLBACK.width + FALLBACK.soloColGap);
+        o.y = y;
+        rowH = Math.max(rowH, o.height);
+      }
+      y += rowH + FALLBACK.rowGap;
+    }
   }
 }
 

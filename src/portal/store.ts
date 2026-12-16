@@ -88,7 +88,7 @@ export interface SavedHostRecord {
   id: string;
   userId: string;
   host: string;
-  file: string;
+  file?: string;
   label?: string;
   account?: string;
   encryptedPassword?: EncryptedBlob;
@@ -100,7 +100,7 @@ export interface SavedHostRecord {
 export interface PublicSavedHost {
   id: string;
   host: string;
-  file: string;
+  file?: string;
   label?: string;
   account?: string;
   hasCredentials: boolean;
@@ -263,7 +263,7 @@ export function toPublicHost(h: SavedHostRecord): PublicSavedHost {
   return {
     id: h.id,
     host: h.host,
-    file: h.file,
+    ...(h.file ? { file: h.file } : {}),
     ...(h.label ? { label: h.label } : {}),
     ...(h.account ? { account: h.account } : {}),
     hasCredentials: Boolean(h.encryptedPassword),
@@ -904,11 +904,43 @@ export class PortalStore {
     return this.data.savedHosts.find((h) => h.id === hostId && h.userId === userId);
   }
 
+  getSavedHostCredentials(
+    userId: string,
+    hostId: string,
+  ): { id: string; host: string; file?: string; account?: string; secret?: string } | undefined {
+    const row = this.getSavedHost(userId, hostId);
+    if (!row) return undefined;
+    let secret: string | undefined;
+    if (row.encryptedPassword) {
+      try {
+        secret = this.decryptSecret(row.encryptedPassword);
+      } catch {
+        secret = undefined;
+      }
+    }
+    return {
+      id: row.id,
+      host: row.host,
+      ...(row.file ? { file: row.file } : {}),
+      ...(row.account ? { account: row.account } : {}),
+      ...(secret !== undefined ? { secret } : {}),
+    };
+  }
+
+  touchSavedHostConnected(userId: string, hostId: string): void {
+    const row = this.getSavedHost(userId, hostId);
+    if (!row) return;
+    const now = new Date().toISOString();
+    row.lastConnectedAt = now;
+    row.updatedAt = now;
+    this.save();
+  }
+
   upsertSavedHost(
     userId: string,
     input: {
       host: string;
-      file: string;
+      file?: string;
       label?: string;
       account?: string;
       secret?: string;
@@ -917,17 +949,17 @@ export class PortalStore {
     },
   ): SavedHostRecord {
     const host = input.host.trim();
-    const file = input.file.trim();
+    const file = (input.file ?? '').trim();
     const now = new Date().toISOString();
     let row = this.data.savedHosts.find(
-      (h) => h.userId === userId && h.host.toLowerCase() === host.toLowerCase() && h.file.toLowerCase() === file.toLowerCase(),
+      (h) => h.userId === userId && h.host.toLowerCase() === host.toLowerCase() && (h.file ?? '').toLowerCase() === file.toLowerCase(),
     );
     if (!row) {
       row = {
         id: `hst_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
         userId,
         host,
-        file,
+        ...(file ? { file } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -962,7 +994,11 @@ export class PortalStore {
     const row = this.getSavedHost(userId, hostId);
     if (!row) return undefined;
     if (patch.host !== undefined && patch.host.trim()) row.host = patch.host.trim();
-    if (patch.file !== undefined && patch.file.trim()) row.file = patch.file.trim();
+    if (patch.file !== undefined) {
+      const f = patch.file.trim();
+      if (f) row.file = f;
+      else delete row.file;
+    }
     if (patch.label !== undefined) row.label = patch.label.trim() || undefined;
     if (patch.clearCredentials) {
       delete row.encryptedPassword;

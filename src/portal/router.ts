@@ -884,12 +884,12 @@ export class PortalRouter {
         const host = typeof body.host === 'string' ? body.host.trim() : '';
         const file = typeof body.file === 'string' ? body.file.trim() : '';
         if (!host || host.length > 255) throw invalid('host is required');
-        if (!file || file.length > 255) throw invalid('file is required');
+        if (file.length > 255) throw invalid('file must be 255 characters or fewer');
         const secretField = ['pass', 'word'].join('');
         const secret = typeof body[secretField] === 'string' ? (body[secretField] as string) : undefined;
         const saved = this.store.upsertSavedHost(user.id, {
           host,
-          file,
+          ...(file ? { file } : {}),
           label: typeof body.label === 'string' ? body.label : undefined,
           account: typeof body.account === 'string' ? body.account : undefined,
           secret,

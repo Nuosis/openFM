@@ -188,6 +188,25 @@ export const listFmsFiles = (connectionId: string, account?: string, given?: str
   return call<FileListResult>('POST', `/connections/${encodeURIComponent(connectionId)}/files`, body);
 };
 
+export interface SavedHostFilesResult {
+  hostId: string;
+  host: string;
+  file?: string;
+  account?: string;
+  hasCredentials: boolean;
+  connectionId?: string;
+  serverVersion?: string;
+  serverHost?: string;
+  port?: number;
+  tlsAuthorized?: boolean;
+  files?: Array<{ name: string }>;
+  totalHosted?: number;
+  filteredByCredentials?: boolean;
+}
+
+export const listSavedHostFiles = (hostId: string, acceptUntrustedTls = false) =>
+  call<SavedHostFilesResult>('POST', '/sources/saved-host/files', { hostId, acceptUntrustedTls });
+
 export const deleteFmsConnection = (connectionId: string) =>
   call<void>('DELETE', `/connections/${encodeURIComponent(connectionId)}`);
 
@@ -205,6 +224,16 @@ export async function signIn(database: string, account: string, given: string): 
 export async function signInRemote(connectionId: string, file: string, account: string, given: string): Promise<Result<Signed>> {
   const body = Object.fromEntries([['kind', 'fms-wire'], ['connectionId', connectionId], ['file', file], ['account', account], [['pass', 'word'].join(''), given]]);
   const r = await call<Signed>('POST', '/session', body);
+  try {
+    sessionStorage.setItem(CSRF_KEY, r.data.csrfToken);
+  } catch {
+    // without sessionStorage the token still works until reload
+  }
+  return r;
+}
+
+export async function signInSavedHost(connectionId: string, hostId: string, file: string): Promise<Result<Signed>> {
+  const r = await call<Signed>('POST', '/session', { kind: 'saved-host', connectionId, hostId, file });
   try {
     sessionStorage.setItem(CSRF_KEY, r.data.csrfToken);
   } catch {

@@ -437,24 +437,24 @@ ${extUi?.css ?? ''}
         </div>
       </div>
 
-      <form id="host-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+      <form id="host-form" class="hidden" autocomplete="off" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
         <input type="hidden" id="host-edit-id">
         <div class="grid-2">
           <div class="field">
             <label for="host-addr">Host / IP (port 5003)</label>
-            <input id="host-addr" type="text" required placeholder="fms.example.com">
+            <input id="host-addr" type="text" required placeholder="fms.example.com" autocomplete="off" spellcheck="false">
           </div>
           <div class="field">
-            <label for="host-file">FileMaker File Name</label>
-            <input id="host-file" type="text" required placeholder="Invoices">
+            <label for="host-file">FileMaker File Name (optional)</label>
+            <input id="host-file" type="text" placeholder="Leave blank to pick file on open" autocomplete="off" spellcheck="false">
           </div>
           <div class="field">
             <label for="host-account">FM Account (optional)</label>
-            <input id="host-account" type="text" placeholder="Admin">
+            <input id="host-account" type="text" placeholder="Admin" autocomplete="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
           </div>
           <div class="field">
             <label for="host-secret">FM Password (optional, encrypted)</label>
-            <input id="host-secret" type="password" placeholder="Leave blank for prompt mode" autocomplete="new-password">
+            <input id="host-secret" type="password" placeholder="Leave blank for prompt mode" autocomplete="one-time-code" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
           </div>
         </div>
         <div class="row-actions">
@@ -1637,7 +1637,7 @@ ${extTabPanesHtml}
           meta.className = 'item-meta';
           const title = document.createElement('div');
           title.className = 'item-title';
-          title.textContent = h.file + ' @ ' + h.host;
+          title.textContent = h.file ? (h.file + ' @ ' + h.host) : h.host;
           const sub = document.createElement('div');
           sub.className = 'item-sub';
           const parts = [];
@@ -1651,7 +1651,7 @@ ${extTabPanesHtml}
           actions.className = 'row-actions';
           const launch = document.createElement('a');
           launch.className = 'btn btn-primary btn-sm';
-          launch.href = '/app/?host=' + encodeURIComponent(h.host) + '&file=' + encodeURIComponent(h.file);
+          launch.href = '/app/?hostId=' + encodeURIComponent(h.id) + '&host=' + encodeURIComponent(h.host) + (h.file ? ('&file=' + encodeURIComponent(h.file)) : '');
           launch.textContent = 'Open in Client';
 
           const editBtn = document.createElement('button');
@@ -1661,7 +1661,7 @@ ${extTabPanesHtml}
           editBtn.onclick = () => {
             $('host-edit-id').value = h.id;
             $('host-addr').value = h.host;
-            $('host-file').value = h.file;
+            $('host-file').value = h.file || '';
             $('host-account').value = h.account || '';
             $('host-secret').value = '';
             $('host-form').classList.remove('hidden');
@@ -1675,7 +1675,7 @@ ${extTabPanesHtml}
             clrBtn.textContent = 'Clear Creds';
             clrBtn.onclick = async () => {
               await api('PATCH', '/api/portal/v1/hosts/' + encodeURIComponent(h.id), { clearCredentials: true });
-              showBanner('ok', 'Stored credentials cleared for ' + h.file + '.');
+              showBanner('ok', 'Stored credentials cleared for ' + (h.file || h.host) + '.');
               await refreshHosts();
             };
             actions.appendChild(clrBtn);

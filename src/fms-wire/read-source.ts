@@ -243,6 +243,7 @@ export class FmsWireSource {
    */
   async openFileBinding(params: {
     connectionId: string;
+    expectedHost?: string;
     file: string;
     account: string;
     secret: string;
@@ -250,6 +251,12 @@ export class FmsWireSource {
     const conn = this.connections.get(params.connectionId);
     if (!conn) {
       throw new FmsWireError('disconnected', 'Remote FileMaker Server connection not found or expired');
+    }
+    if (params.expectedHost !== undefined) {
+      const expected = parseFmsTarget(params.expectedHost);
+      if (conn.targetHost.toLowerCase() !== expected.host.toLowerCase() || conn.targetPort !== expected.port) {
+        throw new FmsWireError('permission-denied', 'Connection destination does not match the saved host');
+      }
     }
     conn.lastUsedAt = Date.now();
     return this.openTargetFileBinding({
