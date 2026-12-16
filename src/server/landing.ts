@@ -61,8 +61,8 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>openFM — Build in FileMaker with your AI agent</title>
-  <meta name="description" content="Give Claude, Codex or Cursor a way to read live FileMaker data, explain old scripts and build new workflows in a native .fmp12 copy. Self-host for free.">
+  <title>openFM MCP — Connect your AI agent to FileMaker</title>
+  <meta name="description" content="Connect Claude, Codex or Cursor to FileMaker through openFM MCP. Trace scripts, diagnose calculation errors, clean up old logic and build changes in a development copy.">
   <link rel="icon" href="/assets/openfm-mark.svg">
   <style>
     :root {
@@ -107,7 +107,7 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     .studio { position: relative; isolation: isolate; min-width: 0; }
     .wave { position: absolute; width: 174%; height: 165%; top: -32%; left: -29%; z-index: -1; background: radial-gradient(ellipse, #385fc45e, #15648529 46%, transparent 70%); }
     .demo { background: linear-gradient(125deg, #1b293a, #0d1622 60%); border: 1px solid #455b73; box-shadow: inset 0 1px #ffffff18, 0 26px 70px #0008; border-radius: 20px; padding: clamp(16px, 2vw, 28px); }
-    .bar { gap: 6px; margin-bottom: 22px; }
+    .bar { flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
     .bar .tag { color: var(--soft); font-size: 11px; }
     .switch { display: flex; padding: 4px; background: #070c13; border-radius: 9px; }
     input { position: absolute; opacity: 0; width: 1px; height: 1px; }
@@ -115,7 +115,8 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     label:hover { color: white; }
     input:checked + label { background: #25384a; color: var(--mint); }
     .scene { display: none; }
-    .demo:has(#build:checked) .build, .demo:has(#fix:checked) .fix, .demo:has(#trace:checked) .trace { display: block; }
+    .demo:has(#build:checked) .build, .demo:has(#fix:checked) .fix,
+    .demo:has(#trace:checked) .trace, .demo:has(#clean:checked) .clean { display: block; }
     .question { font-size: clamp(19px, 1.6vw, 23px); line-height: 1.35; letter-spacing: -.02em; min-height: 2.7em; color: white; }
     .result { margin: 22px 0 18px; padding: 0 18px; background: #080f19; border-radius: 11px; border: 1px solid #2a3c50; }
     .row { gap: 8px; min-height: 49px; font-size: 15px; }
@@ -127,7 +128,6 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     .caption::before { content: '↳ '; }
     .inside, .start, footer { border-top: 1px solid var(--line); padding: 88px 0; }
     .inside p, .plan p { max-width: 47ch; }
-    .inside a { display: inline-block; margin-top: 22px; color: var(--mint); }
     .detail { padding-left: 46px; position: relative; }
     .detail .tag { position: absolute; left: 0; top: 5px; }
     .detail p { margin-top: 11px; }
@@ -153,8 +153,8 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     }
     @media (max-width: 620px) {
       header nav a:not(.button) { display: none; }
-      .bar .tag { font-size: 10px; letter-spacing: .06em; }
-      label { padding: 6px 9px; }
+      .switch { width: 100%; }
+      label { flex: 1 0 auto; text-align: center; padding: 8px 4px; }
       .result { padding: 0 11px; }
       .row { font-size: 14px; }
       .row span, .caption { font-size: 12px; }
@@ -169,16 +169,16 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     <a class="brand" href="/"><img src="/assets/openfm-mark.svg" alt="" width="38" height="38">openFM</a>
     <nav aria-label="Main">
       <a href="#inside">How it works</a><a href="#start">Pricing</a>
-      <a href="https://github.com/Nuosis/openFM">GitHub ↗</a><a class="button" href="/portal/">Portal →</a>
+      <a class="button" href="/portal/">Sign in →</a>
     </nav>
   </header>
   <main>
     <section class="hero">
       <div class="intro">
-        <div class="tag">AI tools for FileMaker 18+</div>
-        <h1>Build the button<br><em>you wish you had.</em></h1>
-        <p>Tell Claude, Codex or Cursor what you want FileMaker to do. openFM lets your agent read live records, trace the logic and build the change in a copy of your file.</p>
-        <div class="actions"><a class="button primary" href="/portal/">Start free <span aria-hidden="true">→</span></a><a href="#inside">How it works ↓</a></div>
+        <div class="tag">openFM MCP · FileMaker 18+</div>
+        <h1>Connect your AI<br><em>to FileMaker.</em></h1>
+        <p>Give Claude, Codex or Cursor access to your FileMaker system through MCP. Ask why a calculation broke, clean up a script or build the button you wish you had.</p>
+        <div class="actions"><a class="button primary" href="/portal/">Get MCP access <span aria-hidden="true">→</span></a><a href="#inside">How it works ↓</a></div>
       </div>
       <div class="studio">
         <svg class="wave" aria-hidden="true" viewBox="0 0 900 600" preserveAspectRatio="none">
@@ -193,10 +193,11 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
         </svg>
         <div class="demo">
           <div class="bar">
-            <div class="tag">Example</div>
+            <div class="tag">MCP examples</div>
             <div class="switch" role="radiogroup" aria-label="Choose a FileMaker example">
               <input type="radio" name="example" id="build" checked><label for="build">Build</label>
               <input type="radio" name="example" id="fix"><label for="fix">Fix</label>
+              <input type="radio" name="example" id="clean"><label for="clean">Clean up</label>
               <input type="radio" name="example" id="trace"><label for="trace">Explain</label>
             </div>
           </div>
@@ -221,6 +222,16 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
               </div>
               <div class="caption">Count from the send date, not the last edit</div>
             </div>
+            <div class="scene clean">
+              <p class="question">“Three scripts decide when to follow up. Can we keep that rule in one place?”</p>
+              <div class="result">
+                <div class="row"><b>Proposed change</b><span>3 scripts</span></div>
+                <div class="row">Call list<span class="change">→ FollowUpDue</span></div>
+                <div class="row">Daily reminders<span class="change">→ FollowUpDue</span></div>
+                <div class="row">Sales report<span class="change">→ FollowUpDue</span></div>
+              </div>
+              <div class="caption">One calculation to update when the rule changes</div>
+            </div>
             <div class="scene trace">
               <p class="question">“I inherited this file. What happens when I click Send Quote?”</p>
               <div class="result">
@@ -237,48 +248,47 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     </section>
     <section class="inside" id="inside">
       <div>
-        <div class="tag">Under the hood</div>
-        <h2>Live answers.<br>Changes on a copy.</h2>
-        <p>openFM connects your agent to FileMaker through MCP. You decide what it can see and when a change is ready for your team.</p>
-        <a href="/app/">Open the web client ↗</a>
+        <div class="tag">How it works</div>
+        <h2>Skip the part where you explain your whole file.</h2>
+        <p>Connect openFM to your agent using the MCP setup guide in the portal. Now your agent can look up the fields, scripts and calculations behind your question.</p>
       </div>
       <div>
         <div class="detail">
-          <span class="tag">01</span><h3>Start with a question.</h3>
-          <p>Ask which quotes are still open. openFM reads FileMaker Server over port 5003 with your account’s permissions. No spreadsheet export.</p>
+          <span class="tag">01</span><h3>“Which quotes need a call?”</h3>
+          <p>Your agent can read live records through MCP using your FileMaker account’s permissions. Ask it to show which quotes matched and why.</p>
         </div>
         <div class="detail">
-          <span class="tag">02</span><h3>Find the rule behind the result.</h3>
-          <p>Give your agent a development copy or a Database Design Report (DDR). It can follow fields, calculations and scripts to explain why a quote went missing.</p>
+          <span class="tag">02</span><h3>“Why is this one missing?”</h3>
+          <p>Have your agent trace the script in a development copy or a Database Design Report (DDR). In this example, the clock starts at the last edit instead of the day you sent the quote.</p>
         </div>
         <div class="detail">
-          <span class="tag">03</span><h3>Try the button yourself.</h3>
-          <p>The native engine writes tables, fields, calculations, scripts and layout objects directly into your separate .fmp12 copy. Review it in the browser or reopen the copy in FileMaker Pro.</p>
+          <span class="tag">03</span><h3>“Use the sent date everywhere.”</h3>
+          <p>Ask for a preview first. Your agent can then update the calculation, revise the scripts and add a button directly in a separate .fmp12 copy. Test it in FileMaker Pro before rolling it out.</p>
         </div>
       </div>
     </section>
     <section class="start" id="start">
-      <div class="tag">Get started</div>
-      <h2>Where should openFM run?</h2>
+      <div class="tag">MCP developer access</div>
+      <h2>Choose how your agent connects.</h2>
       <div class="plans">
         <div class="plan">
-          <h3>On your machine</h3>
-          <div class="price"><b>Free</b> Self-hosted</div>
-          <p>Get the local setup prompt from the portal. Paste it into your coding agent to install the CLI and start your own openFM server.</p>
+          <h3>Local MCP</h3>
+          <div class="price"><b>Free</b> On your machine</div>
+          <p>Paste the portal’s setup prompt into your coding agent to connect it to a local FileMaker development copy.</p>
           <a class="button" href="/portal/">Get the setup prompt →</a>
         </div>
         <div class="plan hosted">
-          <h3>Hosted MCP</h3>
+          <h3>Founding MCP access</h3>
           <div class="price"><b>$100</b> USD once · Lifetime access</div>
-          <p>Connect your agent, even Claude on your phone, without running a local server. Founding access is limited to the first 1,000 paid signups.</p>
+          <p>Use the openFM MCP endpoint from your agent, including Claude on your phone, without running MCP locally. Limited to the first 1,000 paid signups.</p>
           <a class="button primary" href="/portal/">Explore Founding access →</a>
         </div>
       </div>
-      <p class="terms">Free to self-host, modify and use for paid client work. You can’t sell a competing product or service built on openFM. <a href="https://github.com/Nuosis/openFM">Source &amp; license · FSL-1.1-MIT ↗</a></p>
+      <p class="terms">Local MCP is free for paid client work under FSL-1.1-MIT. You can’t repackage openFM as a competing commercial product or service.</p>
     </section>
   </main>
   <footer>
-    <nav aria-label="Resources"><a href="/portal/">Portal</a><a href="/app/">Web client</a><a href="https://github.com/Nuosis/openFM">GitHub</a><a href="/health" class="status">Health</a></nav>
+    <nav aria-label="Resources"><a href="/portal/">Portal</a><a href="/app/">App</a><a href="https://github.com/Nuosis/openFM">GitHub</a><a href="/health" class="status">Health</a></nav>
     <span>openFM v${escapeHtml(version)} · Up ${escapeHtml(formatUptime(uptimeSeconds))}</span>
   </footer>
 </body>
