@@ -126,7 +126,11 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     dl div:last-child dd { color: #74e5ba; }
     .comparison { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .price strong { font-size: 1.5rem; color: var(--blue); }
-    .price small { font-size: 1rem; font-weight: 400; }
+    .hero .offer { display: inline-block; margin-top: 24px; }
+    #pricing > p:first-of-type { margin: 0 0 24px; max-width: none; }
+    #pricing .actions { margin-top: 24px; }
+    .founding { border-color: #36598b; }
+    .founding strong { display: block; margin-top: 12px; font-size: 1.5rem; color: var(--blue); }
     .panel p { margin: 20px 0; }
     .license { max-width: none; margin-top: 24px; font-size: .94rem; }
     .online { border: 1px solid #215441; border-radius: 24px; padding: 4px 12px; color: #74e5ba; background: #081d17; }
@@ -155,6 +159,7 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
           <a class="button" href="/portal/">Get started</a>
           <a href="/app/">Open openFM Client</a>
         </div>
+        <a class="offer" href="#pricing">First 1,000 paid signups: $100 USD once for the life of the product</a>
       </div>
       <div class="panel">
         <blockquote>“I keep a sticky note for every quote I need to chase. Can we put that on the quote itself?”</blockquote>
@@ -205,18 +210,31 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
       </div>
     </section>
     <section id="pricing">
-      <h2>Pricing</h2>
+      <h2>Founding launch pricing</h2>
+      <p>Hosted MCP Dev Access connects your agent to your FileMaker Server. Your place in the paid signup order sets your price.</p>
       <div class="grid">
-        <article class="panel">
-          <div class="price"><h3>Self-hosted CLI kit</h3><strong>Free</strong></div>
-          <p>Run openFM on your machine. Give your agent the portal’s setup prompt and start with a copy of your FileMaker file.</p>
-          <a href="/portal/">Get the free kit</a>
+        <article class="panel founding">
+          <h3>Founding Lifetime</h3>
+          <strong>$100 USD one-time</strong>
+          <p>The first 1,000 paid signups get access for the life of the product.</p>
+        </article>
+        <article class="panel founding">
+          <h3>Founding Annual</h3>
+          <strong>$100 USD / year</strong>
+          <p>For the next 1,000 paid signups (#1,001–#2,000). Keep this rate for as long as you stay current.</p>
         </article>
         <article class="panel">
-          <div class="price"><h3>Hosted MCP Dev Access</h3><strong>$100<small>/seat/mo</small></strong></div>
-          <p>For developers and agencies working on live client systems. We run the MCP connection. You keep your FileMaker Server.</p>
-          <a href="/portal/">Get Dev Access</a>
+          <div class="price"><h3>Standard</h3><strong>$100 USD / seat / month</strong></div>
+          <p>Standard pricing starts after the first 2,000 paid signups.</p>
         </article>
+        <article class="panel">
+          <div class="price"><h3>Self-hosted CLI &amp; local server</h3><strong>Free ($0)</strong></div>
+          <p>Run openFM locally for internal and paid customer work under FSL-1.1-MIT.</p>
+        </article>
+      </div>
+      <div class="actions">
+        <a class="button" href="/portal/">Get Dev Access</a>
+        <a href="/portal/">Get the free kit</a>
       </div>
       <p class="license">Design changes require Full Access. Back up your file before making changes.</p>
       <p class="license"><a href="https://github.com/Nuosis/openFM/blob/main/LICENSE">FSL-1.1-MIT</a> lets you use and modify openFM for free in your business and for paid client work. You can’t resell it as a competing product or service. Each version becomes open source under MIT after two years.</p>
