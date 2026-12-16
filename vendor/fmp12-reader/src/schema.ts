@@ -622,6 +622,7 @@ const NO_RECORDS = { view: false, create: false, edit: false, delete: false };
  */
 function recordBits(byte: number, where: string, undecoded: string[], whole = true): { view: boolean; create: boolean; edit: boolean; delete: boolean } {
   if (byte === 0x55 && whole) return { view: true, create: true, edit: true, delete: true };
+  if (byte === 0x54 && whole) return { view: true, create: true, edit: true, delete: false };
   if (byte === 0x10 && whole) return { view: true, create: false, edit: false, delete: false };
   if (byte === 0 && whole) return { ...NO_RECORDS };
   undecoded.push(`${where} record access (${whole ? `byte ${byte.toString(16).padStart(2, '0')}` : 'a form no sample shows'}; only view is imported)`);

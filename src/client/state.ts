@@ -135,7 +135,13 @@ export const state = {
 export const labelKey = (occurrenceId: number, fieldId: number) => `${occurrenceId}:${fieldId}`;
 
 export function newView(layoutId: number, model: any): ViewState {
-  return { layoutId, model, loading: true, foundCount: 0, offset: 0, records: [], index: 0, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), charts: new Map(), draft: new Map() };
+  const allowed = model?.viewsAllowed;
+  const formAllowed = Array.isArray(allowed)
+    ? allowed.length === 0 || allowed.includes('form')
+    : allowed?.form !== false;
+  const fallbackView = (Array.isArray(allowed) && allowed.length ? allowed[0] : undefined) ?? model?.view ?? 'form';
+  const defaultViewAs: 'form' | 'list' | 'table' = formAllowed ? 'form' : fallbackView;
+  return { layoutId, model, loading: true, foundCount: 0, offset: 0, records: [], index: 0, viewAs: defaultViewAs, find: null, sort: [], tabs: new Map(), lists: new Map(), portals: new Map(), charts: new Map(), draft: new Map() };
 }
 
 /** Location hash: #/<fileId>/<layoutId>[/inspect/<kind>/<id>[/<tableId>]]. Only ids, never data. */

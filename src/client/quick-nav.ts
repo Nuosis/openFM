@@ -112,7 +112,7 @@ export function createQuickNav(host: QuickNavHost): QuickNavHandle {
   });
   const quick = h('div', { class: 'fm-qn-search', role: 'search' }, search, clearBtn);
 
-  const el = h('div', { class: 'fm-quicknav' }, viewAs, position, showAll, quick);
+  const el = h('div', { class: 'fm-quicknav' }, viewAs, showAll, quick);
 
   const update = (next: QuickNavState) => {
     if (dead) return;

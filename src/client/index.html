@@ -19,40 +19,45 @@
 </head>
 <body>
 <header class="bar">
-  <span class="brand" aria-label="openFM"><img src="openfm-mark.svg" alt="" width="24" height="24"><span class="brand-name">open<strong>FM</strong></span></span>
-  <div id="workbar" class="workbar" hidden>
-    <select id="file" aria-label="File"></select>
-    <button id="add-file" type="button" aria-label="Sign in to another file">+</button>
-    <div id="mode-tabs" class="mode-tabs" role="tablist" aria-label="Workspace">
-      <button id="mode-layouts" type="button" role="tab" aria-selected="true" class="active">Layouts</button>
-      <button id="mode-scripts" type="button" role="tab" aria-selected="false" hidden>Scripts</button>
-      <button id="mode-graph" type="button" role="tab" aria-selected="false">Database</button>
-    </div>
-    <div id="layout-bar" class="layout-bar">
-      <select id="layout" aria-label="Layout"></select>
-      <div class="browse" role="group" aria-label="Records">
-        <button id="first" type="button" aria-label="First record">⇤</button>
-        <button id="prev" type="button" aria-label="Previous record">‹</button>
-        <span id="pos" class="pos" aria-live="polite">– / –</span>
-        <button id="next" type="button" aria-label="Next record">›</button>
-        <span id="set-info" class="set-info"></span>
+  <div class="bar-row bar-top">
+    <span class="brand" aria-label="openFM"><img src="openfm-mark.svg" alt="" width="24" height="24"><span class="brand-name">open<strong>FM</strong></span></span>
+    <div id="workbar" class="workbar" hidden>
+      <div id="mode-tabs" class="mode-tabs" role="tablist" aria-label="Workspace">
+        <button id="mode-layouts" type="button" role="tab" aria-selected="true" class="active">Layouts</button>
+        <button id="mode-scripts" type="button" role="tab" aria-selected="false" hidden>Scripts</button>
+        <button id="mode-graph" type="button" role="tab" aria-selected="false">Database</button>
+        <button id="mode-security" type="button" role="tab" aria-selected="false" hidden>Security</button>
       </div>
-      <button id="find-btn" type="button" aria-expanded="false" aria-controls="panel">Find</button>
-      <button id="sort-btn" type="button" aria-expanded="false" aria-controls="panel">Sort</button>
-      <button id="export-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>Export</button>
-      <button id="new-rec-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>New</button>
-      <button id="dup-rec-btn" type="button" hidden>Duplicate</button>
-      <button id="save-rec-btn" type="button" class="primary" hidden>Save</button>
-      <button id="revert-rec-btn" type="button" hidden>Revert</button>
-      <button id="del-rec-btn" type="button" class="danger" aria-expanded="false" aria-controls="panel" hidden>Delete</button>
+      <div id="layout-nav" class="layout-nav">
+        <select id="layout" aria-label="Layout"></select>
+        <div class="browse" role="group" aria-label="Records">
+          <button id="first" type="button" aria-label="First record" title="First record">⇤</button>
+          <button id="prev" type="button" aria-label="Previous record" title="Previous record">‹</button>
+          <input id="pos-jump" type="text" inputmode="numeric" class="pos-jump" aria-label="Record number" autocomplete="off" size="4">
+          <span id="pos" class="pos" aria-live="polite">/ –</span>
+          <button id="next" type="button" aria-label="Next record" title="Next record">›</button>
+          <button id="last" type="button" aria-label="Last record" title="Last record">⇥</button>
+          <span id="set-info" class="set-info"></span>
+        </div>
+      </div>
     </div>
+    <span class="grow"></span>
+    <button id="theme-btn" type="button">Light</button>
+    <button id="signout" type="button" class="workonly">Sign out</button>
+  </div>
+  <div id="record-bar" class="bar-row bar-controls" hidden>
+    <div id="quicknav-host" class="quicknav-host"></div>
+    <button id="find-btn" type="button" aria-expanded="false" aria-controls="panel">Find</button>
+    <button id="sort-btn" type="button" aria-expanded="false" aria-controls="panel">Sort</button>
+    <button id="export-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>Export</button>
+    <button id="new-rec-btn" type="button" aria-expanded="false" aria-controls="panel" hidden>New</button>
+    <button id="dup-rec-btn" type="button" hidden>Duplicate</button>
+    <button id="save-rec-btn" type="button" class="primary" hidden>Save</button>
+    <button id="revert-rec-btn" type="button" hidden>Revert</button>
+    <button id="del-rec-btn" type="button" class="danger" aria-expanded="false" aria-controls="panel" hidden>Delete</button>
     <button id="inspect-btn" type="button" aria-expanded="false" aria-controls="inspector" hidden>Inspect</button>
     <button id="refresh-btn" type="button" aria-label="Reload layouts and schema" title="Clear layout cache and reload from server">↻</button>
-    <button id="agent-ctl-btn" type="button" aria-pressed="false" title="Opt in to let an MCP agent signed in as your account steer this window">Agent</button>
   </div>
-  <span class="grow"></span>
-  <button id="theme-btn" type="button">Light</button>
-  <button id="signout" type="button" class="workonly">Sign out</button>
 </header>
 <main>
   <section id="signin" class="signin" hidden>

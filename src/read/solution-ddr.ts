@@ -20,6 +20,7 @@ import {
   type StyleRule,
   type Theme,
 } from '../../vendor/fmp12-reader/src/index.ts';
+import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { formula as parseFormula } from './inspect.ts';
 
 export type SolutionDdrDomain =
@@ -658,6 +659,25 @@ export function exportSolutionDdr(root: Node, schema: Schema, opts: SolutionDdrO
 
   if (want.has('security')) out.security = securityJson(root, schema);
   return out;
+}
+
+/** Redacted security metadata (accounts, privilege sets, extended privileges) without sign-in verifiers. */
+export function buildSecuritySummary(snapshot: ReadSnapshot): Json {
+  const schema = snapshot.designSchema();
+  const root = snapshot.rootNode?.();
+  if (root) return securityJson(root, schema);
+  const sec = snapshot.security();
+  const fakeRoot = {
+    child: (...path: number[]) => {
+      if (path.length === 4 && path[0] === 23 && path[2] === 5) {
+        if (path[1] === 1) return sec.accounts?.child(path[3]);
+        if (path[1] === 2) return sec.privilegeSets?.child(path[3]);
+        if (path[1] === 3) return sec.extendedPrivileges?.child(path[3]);
+      }
+      return undefined;
+    },
+  } as unknown as Node;
+  return securityJson(fakeRoot, schema);
 }
 
 /** Redacted security metadata, built field by field from a whitelist (never spread from reader objects). */

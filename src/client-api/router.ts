@@ -11,6 +11,7 @@ import { reconcilePrincipalAfterSecurityChange } from '../auth/read-access.ts';
 import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';
 import { newScope, SessionStore, type Binding } from '../auth/sessions.ts';
 import { buildDatabaseFieldsData, buildDatabaseTablesData } from '../read/database-schema.ts';
+import { buildSecuritySummary } from '../read/solution-ddr.ts';
 import { buildRelationshipGraphData, buildScriptDetail, buildScriptsWorkspaceData } from '../read/graph-layout.ts';
 import { authorizeContainerRead } from '../read/service.ts';
 import type { Host } from '../native/host.ts';
@@ -330,6 +331,7 @@ const TEMPLATES: [RegExp, string][] = [
   [/^databases\/[^/]+\/scripts-workspace\/[^/]+$/, 'databases/{dbId}/scripts-workspace/{id}'],
   [/^databases\/[^/]+\/database\/tables$/, 'databases/{dbId}/database/tables'],
   [/^databases\/[^/]+\/database\/tables\/[^/]+\/fields$/, 'databases/{dbId}/database/tables/{id}/fields'],
+  [/^databases\/[^/]+\/security$/, 'databases/{dbId}/security'],
   [/^databases\/[^/]+\/assets\/images\/[^/]+$/, 'databases/{dbId}/assets/images/{id}'],
   [/^databases\/[^/]+\/assets\/[^/]+$/, 'databases/{dbId}/assets/{id}'],
   [/^databases\/[^/]+\/tables\/[^/]+\/records\/[^/]+\/fields\/[^/]+\/container$/, 'databases/{dbId}/tables/{id}/records/{id}/fields/{id}/container'],
@@ -1259,6 +1261,12 @@ export class ClientRouter {
       if (resource === 'inspect' && segs.length === 5 && method === 'GET') {
         // Admission is decided inside ops.inspect before any id is validated or looked up (uniform 403).
         return out(this.s.ops.inspect(rc, { kind: id, nativeId: sub, tableId: url.searchParams.get('tableId') ?? undefined }));
+      }
+      if (resource === 'security' && segs.length === 3 && method === 'GET') {
+        this.s.ops.access(rc);
+        const adm = designAdmission(lease.snapshot, binding.principal);
+        if (!adm.ok) throw denied('Full Access privileges are required to view or manage security');
+        return out(buildSecuritySummary(lease.snapshot));
       }
       if (resource === 'database' && method === 'GET') {
         this.s.ops.access(rc);

@@ -11,6 +11,7 @@ import { renderChoiceControl } from './record-controls.ts';
 import { renderScriptsWorkspace, type ScriptsWorkspaceHandle } from './scripts-view.ts';
 import { renderRelationshipGraph, type RelationshipGraphHandle } from './graph-view.ts';
 import { renderDatabaseWorkspace, type DatabaseSubTab, type DatabaseViewHandle } from './database-view.ts';
+import { renderSecurityWorkspace } from './security-view.ts';
 import { createQuickNav, type ViewAsMode } from './quick-nav.ts';
 import { clearDraft, hasDraft, labelKey, newView, readHash, state, writeHash, type FileState, type ViewState } from './state.ts';
 import { applyShellTheme, setShellTheme, shellTheme, styleGaps } from './theme.ts';
@@ -29,17 +30,20 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 
 const ui = {
   bar: $('workbar'),
-  file: $<HTMLSelectElement>('file'),
-  addFile: $<HTMLButtonElement>('add-file'),
   modeLayouts: $<HTMLButtonElement>('mode-layouts'),
   modeScripts: $<HTMLButtonElement>('mode-scripts'),
   modeGraph: $<HTMLButtonElement>('mode-graph'),
-  layoutBar: $('layout-bar'),
+  modeSecurity: $<HTMLButtonElement>('mode-security'),
+  layoutNav: $('layout-nav'),
+  recordBar: $('record-bar'),
+  quicknavHost: $('quicknav-host'),
   layout: $<HTMLSelectElement>('layout'),
   first: $<HTMLButtonElement>('first'),
   prev: $<HTMLButtonElement>('prev'),
-  next: $<HTMLButtonElement>('next'),
+  posJump: $<HTMLInputElement>('pos-jump'),
   pos: $('pos'),
+  next: $<HTMLButtonElement>('next'),
+  last: $<HTMLButtonElement>('last'),
   setInfo: $('set-info'),
   findBtn: $<HTMLButtonElement>('find-btn'),
   sortBtn: $<HTMLButtonElement>('sort-btn'),
@@ -51,7 +55,6 @@ const ui = {
   delRecBtn: $<HTMLButtonElement>('del-rec-btn'),
   inspectBtn: $<HTMLButtonElement>('inspect-btn'),
   refreshBtn: $<HTMLButtonElement>('refresh-btn'),
-  agentCtlBtn: $<HTMLButtonElement>('agent-ctl-btn'),
   inspector: $('inspector'),
   themeBtn: $<HTMLButtonElement>('theme-btn'),
   signOut: $<HTMLButtonElement>('signout'),
@@ -556,6 +559,7 @@ function showSignIn(file?: string, message?: string): void {
   clearPendingSignIn();
   ui.work.hidden = true;
   ui.bar.hidden = state.files.size === 0;
+  ui.recordBar.hidden = true;
   ui.signin.hidden = false;
   ui.signinCancel.hidden = state.files.size === 0;
   ui.signinError.textContent = message ?? '';
@@ -581,6 +585,7 @@ function showWork(): void {
   ui.signin.hidden = true;
   ui.bar.hidden = false;
   ui.work.hidden = false;
+  ui.recordBar.hidden = workMode !== 'layouts';
 }
 
 const cancelSignIn = () => {
@@ -692,8 +697,6 @@ ui.signinForm.addEventListener('submit', async (e) => {
   }
 });
 
-ui.addFile.addEventListener('click', () => showSignIn(''));
-
 // ---------- files ----------
 
 async function addFile(info: api.DbInfo, opts?: { clearThemes?: boolean; preserveSessionState?: boolean }): Promise<void> {
@@ -724,11 +727,10 @@ async function addFile(info: api.DbInfo, opts?: { clearThemes?: boolean; preserv
 }
 
 function syncFileSelect(): void {
-  clear(ui.file);
-  for (const f of state.files.values()) ui.file.append(h('option', { value: f.id, text: f.name, selected: f.id === state.fileId }));
+  // File switcher removed from header; sign out to switch files.
 }
 
-type WorkMode = 'layouts' | 'scripts' | 'graph';
+type WorkMode = 'layouts' | 'scripts' | 'graph' | 'security';
 let workMode: WorkMode = 'layouts';
 let activeViewer: { destroy(): void } | undefined;
 let activeGraphHandle: RelationshipGraphHandle | undefined;
@@ -744,17 +746,20 @@ function destroyViewer(): void {
 function syncModeTabs(): void {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   ui.modeScripts.hidden = !file?.inspect;
+  ui.modeSecurity.hidden = !file?.designWrite;
   const modes: Array<[WorkMode, HTMLButtonElement]> = [
     ['layouts', ui.modeLayouts],
     ['scripts', ui.modeScripts],
     ['graph', ui.modeGraph],
+    ['security', ui.modeSecurity],
   ];
   for (const [m, btn] of modes) {
     const active = workMode === m;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', String(active));
   }
-  ui.layoutBar.hidden = workMode !== 'layouts';
+  ui.layoutNav.hidden = workMode !== 'layouts';
+  ui.recordBar.hidden = workMode !== 'layouts' || ui.work.hidden;
   ui.status.hidden = workMode !== 'layouts';
   ui.stage.classList.toggle('stage-viewer', workMode !== 'layouts');
 }
@@ -766,6 +771,7 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   if (!file) return;
   if (mode === 'scripts' && !file.inspect) return;
+  if (mode === 'security' && !file.designWrite) return;
   if (mode !== 'layouts' && hasDraft(state.view)) {
     notice('Save or revert your edits before switching views');
     return;
@@ -803,6 +809,18 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
     activeScriptsHandle = handle;
     return;
   }
+  if (mode === 'security') {
+    const handle = renderSecurityWorkspace(ui.stage, {
+      dbId: file.id,
+      databaseName: file.name,
+      onNotice: notice,
+      onChanged: () => {
+        state.view = undefined;
+      },
+    });
+    activeViewer = handle;
+    return;
+  }
   const initialTab: DatabaseSubTab = opts?.dbTab ?? (opts?.occurrenceId !== undefined ? 'relationships' : lastDbTab);
   lastDbTab = initialTab;
   const handle = renderDatabaseWorkspace(ui.stage, {
@@ -831,6 +849,7 @@ function setWorkMode(mode: WorkMode, opts?: { layoutId?: number; occurrenceId?: 
 ui.modeLayouts.addEventListener('click', () => setWorkMode('layouts'));
 ui.modeScripts.addEventListener('click', () => setWorkMode('scripts'));
 ui.modeGraph.addEventListener('click', () => setWorkMode('graph'));
+ui.modeSecurity.addEventListener('click', () => setWorkMode('security'));
 
 async function selectFile(id: string, layoutId?: number): Promise<void> {
   const file = state.files.get(id);
@@ -846,6 +865,7 @@ async function selectFile(id: string, layoutId?: number): Promise<void> {
   clear(ui.layout);
   for (const l of file.layouts) ui.layout.append(h('option', { value: String(l.id), text: l.name }));
   showWork();
+  if (!agentBridge || agentBridge.dbId !== id) connectAgentBridge();
   const initialLayoutId = layoutId ?? file.fileOptions?.openLayoutId;
   const target = file.layouts.find((l) => l.id === initialLayoutId) ?? file.layouts[0];
   if (!target) {
@@ -865,14 +885,6 @@ async function selectFile(id: string, layoutId?: number): Promise<void> {
   }
 }
 
-ui.file.addEventListener('change', () => {
-  if (hasDraft(state.view)) {
-    if (state.fileId) ui.file.value = state.fileId;
-    notice('Save or revert your edits before switching files');
-    return;
-  }
-  void selectFile(ui.file.value);
-});
 ui.layout.addEventListener('change', () => {
   if (hasDraft(state.view)) {
     ui.layout.value = String(state.view!.layoutId);
@@ -1431,7 +1443,36 @@ const quickNav = createQuickNav({
     void runView(view, null, view.sort, { showAll: true });
   },
 });
-ui.layoutBar.querySelector('.browse')?.after(quickNav.el);
+ui.quicknavHost.appendChild(quickNav.el);
+
+const commitPosJump = () => {
+  const view = state.view;
+  if (!view || view.unavailable || !view.viewId || view.loading || writeBusy) return;
+  const raw = ui.posJump.value.trim();
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  const found = view.foundCount;
+  const cur = view.records.length ? view.offset + view.index + 1 : 0;
+  if (!Number.isSafeInteger(n) || cur <= 0 || found === 0) {
+    ui.posJump.value = cur > 0 ? String(cur) : '';
+    return;
+  }
+  const target = Math.max(1, Math.min(found, n));
+  ui.posJump.value = String(target);
+  if (target === cur) return;
+  const localIdx = target - 1 - view.offset;
+  if (localIdx >= 0 && localIdx < view.records.length) select(localIdx);
+  else void jumpToRecord(target);
+};
+ui.posJump.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); commitPosJump(); }
+  else if (e.key === 'Escape') {
+    const view = state.view;
+    const cur = view && view.records.length ? view.offset + view.index + 1 : 0;
+    ui.posJump.value = cur > 0 ? String(cur) : '';
+  }
+});
+ui.posJump.addEventListener('change', commitPosJump);
+ui.last.addEventListener('click', () => void jumpToRecord('last'));
 
 function select(index: number): void {
   const view = state.view;
@@ -2146,6 +2187,11 @@ function syncControls(): void {
   ui.first.disabled = !usable || !view!.records.length || absIndex <= 0;
   ui.prev.disabled = ui.first.disabled;
   ui.next.disabled = !usable || (view!.index + 1 >= view!.records.length && !view!.next);
+  ui.last.disabled = !usable || !view!.records.length || (n > 0 && absIndex >= n - 1);
+  if (document.activeElement !== ui.posJump) {
+    ui.posJump.value = usable && n ? String(absIndex + 1) : '';
+  }
+  ui.posJump.disabled = !usable || n === 0 || view!.loading || writeBusy;
   ui.findBtn.disabled = !view || !!view.unavailable;
   ui.sortBtn.disabled = ui.findBtn.disabled;
   ui.exportBtn.hidden = !usable;
@@ -2164,7 +2210,7 @@ function syncControls(): void {
   ui.revertRecBtn.disabled = !canWrite || !dirty || writeBusy;
   ui.delRecBtn.hidden = !canWrite || !rec;
   ui.delRecBtn.disabled = !canWrite || !rec || writeBusy;
-  ui.pos.textContent = usable ? (n ? `${absIndex + 1} / ${n}` : '0 / 0') : '– / –';
+  ui.pos.textContent = usable ? `/ ${n}` : '/ –';
   ui.pos.dataset.recordId = rec ? String(rec.recordId) : '';
   const info: string[] = [];
   if (usable) {
@@ -2337,10 +2383,6 @@ function disconnectAgentBridge(silent = false): void {
     try { agentBridge.es.close(); } catch { /* ignore */ }
     agentBridge = null;
   }
-  ui.agentCtlBtn.textContent = 'Agent';
-  ui.agentCtlBtn.setAttribute('aria-pressed', 'false');
-  ui.agentCtlBtn.classList.remove('active');
-  delete ui.agentCtlBtn.dataset.windowId;
   if (!silent) notice('Agent control disabled');
 }
 
@@ -2533,28 +2575,21 @@ function connectAgentBridge(): void {
   const es = new EventSource(api.eventsUrl(dbId), { withCredentials: true });
   const entry: { dbId: string; es: EventSource; windowId?: string } = { dbId, es };
   agentBridge = entry;
-  ui.agentCtlBtn.textContent = 'Agent…';
 
   es.addEventListener('ready', (ev) => {
     if (agentBridge !== entry) return;
     try {
       const d = JSON.parse((ev as MessageEvent).data);
       entry.windowId = String(d.windowId ?? '');
-      ui.agentCtlBtn.textContent = `Agent · ${entry.windowId}`;
-      ui.agentCtlBtn.dataset.windowId = entry.windowId;
-      ui.agentCtlBtn.setAttribute('aria-pressed', 'true');
-      ui.agentCtlBtn.classList.add('active');
-      notice(`Agent control active (${entry.windowId})`);
       scheduleWindowStateSync();
     } catch {
-      disconnectAgentBridge();
+      disconnectAgentBridge(true);
     }
   });
 
   es.addEventListener('detach', () => {
     if (agentBridge !== entry) return;
     disconnectAgentBridge(true);
-    notice('Agent control detached');
   });
 
   es.addEventListener('design_changed', () => {
@@ -2599,10 +2634,7 @@ function connectAgentBridge(): void {
   });
 }
 
-ui.agentCtlBtn.addEventListener('click', () => {
-  if (agentBridge) disconnectAgentBridge(false);
-  else connectAgentBridge();
-});
+// Agent UI bridge connects automatically on file open (no manual activation gate).
 
 // ---------- boot ----------
 

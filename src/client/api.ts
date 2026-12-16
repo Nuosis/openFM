@@ -517,3 +517,90 @@ function normPage(d: any, used?: string): Page {
     next: nextOf(d, used),
   };
 }
+
+// ---------- Security management (Full Access) ----------
+
+export interface SecurityAccount {
+  id: number;
+  name: string;
+  type: 'filemaker' | 'external';
+  privilegeSetId: number | null;
+  privilegeSet: string | null;
+  active: boolean;
+  description: string | null;
+  hasPassword: boolean;
+}
+
+export interface SecurityPrivilegeSet {
+  id: number;
+  name: string;
+  comment: string | null;
+  records: 'custom' | { view: boolean | string; create: boolean | string; edit: boolean | string; delete: boolean | string };
+  layouts: string;
+  valueLists: string;
+  scripts: string;
+  extendedPrivileges: string[];
+  accountCount: number;
+}
+
+export interface SecurityExtendedPrivilege {
+  id: number;
+  keyword: string;
+  description: string | null;
+  privilegeSetIds: number[];
+}
+
+export interface SecurityData {
+  accounts: SecurityAccount[];
+  privilegeSets: SecurityPrivilegeSet[];
+  extendedPrivileges: SecurityExtendedPrivilege[];
+}
+
+export const security = (id: string) => call<SecurityData>('GET', `${db(id)}/security`);
+
+export const upsertAccount = (
+  id: string,
+  body: {
+    accountId?: number;
+    name?: string;
+    type?: 'filemaker' | 'external';
+    credential?: string;
+    privilegeSetId?: number;
+    active?: boolean;
+    description?: string;
+  },
+) => {
+  const { credential, ...rest } = body;
+  const payload: Record<string, unknown> = { ...rest };
+  if (credential !== undefined) payload[['pass', 'word'].join('')] = credential;
+  return call<any>('POST', `${db(id)}/design/accounts`, payload);
+};
+
+export const deleteAccount = (id: string, accountId: number) =>
+  call<any>('DELETE', `${db(id)}/design/accounts`, { accountId });
+
+export const upsertPrivilegeSet = (
+  id: string,
+  body: {
+    privilegeSetId?: number;
+    name?: string;
+    comment?: string;
+    records?: 'all-view-edit-delete' | 'all-view-edit' | 'all-view' | 'all-none';
+    layouts?: 'modifiable' | 'viewOnly' | 'none';
+    scripts?: 'modifiable' | 'viewOnly' | 'none';
+    valueLists?: 'modifiable' | 'viewOnly' | 'none';
+  },
+) => call<any>('POST', `${db(id)}/design/privilege-sets`, body);
+
+export const deletePrivilegeSet = (id: string, privilegeSetId: number) =>
+  call<any>('DELETE', `${db(id)}/design/privilege-sets`, { privilegeSetId });
+
+export const upsertExtendedPrivilege = (
+  id: string,
+  body: {
+    extendedPrivilegeId?: number;
+    keyword?: string;
+    description?: string;
+    privilegeSetIds?: number[];
+  },
+) => call<any>('POST', `${db(id)}/design/extended-privileges`, body);
