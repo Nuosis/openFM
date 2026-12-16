@@ -55,195 +55,231 @@ function formatUptime(uptimeSeconds: number): string {
 }
 
 function renderLandingHtml(version: string, uptimeSeconds: number): string {
-  const ver = escapeHtml(version);
-  const up = escapeHtml(formatUptime(uptimeSeconds));
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>openFM | Your AI agent for FileMaker</title>
-  <meta name="description" content="Connect your AI agent to FileMaker 18+ to trace scripts, fix calculations and build new workflows. Self-host for free or use hosted MCP Dev Access.">
-  <link rel="icon" type="image/svg+xml" href="/assets/openfm-mark.svg">
+  <title>openFM — Build in FileMaker with your AI agent</title>
+  <meta name="description" content="Give Claude, Codex or Cursor a way to read live FileMaker data, explain old scripts and build new workflows in a native .fmp12 copy. Self-host for free.">
+  <link rel="icon" href="/assets/openfm-mark.svg">
   <style>
     :root {
-      color-scheme: dark;
-      --surface: #0c0d10;
-      --border: #262933;
-      --muted: #abb4c4;
-      --blue: #88baff;
+      --ink: #080d13;
+      --paper: #f4f6f9;
+      --soft: #afbdce;
+      --line: #283443;
+      --mint: #80f5d1;
+      --mono: ui-monospace, 'SFMono-Regular', Consolas, monospace;
     }
     * { box-sizing: border-box; }
-    body {
-      margin: auto;
-      padding: 0 clamp(16px, 5vw, 64px);
-      max-width: 1240px;
-      background: #000;
-      color: #f3f5f8;
-      font: 1rem/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    body { margin: 0; background: var(--ink); color: var(--paper); font: 17px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    main { overflow: clip; }
+    header, section, footer { width: min(1160px, 90%); margin: auto; }
+    header, footer, nav, .brand, .actions, .bar, .row, .price { display: flex; align-items: center; gap: 24px; }
+    header, footer, .bar, .row { justify-content: space-between; }
+    header { padding: 21px 0; position: relative; z-index: 1; }
+    header, footer, .actions { font-size: 15px; }
+    .brand { gap: 9px; font-size: 24px; font-weight: 650; letter-spacing: -.055em; color: var(--paper); }
+    a { color: inherit; text-underline-offset: 4px; }
+    nav a, .brand, .button, footer a { text-decoration: none; }
+    a:hover { color: var(--mint); }
+    :focus-visible, input:focus-visible + label { outline: 3px solid #b4a6ff; outline-offset: 4px; }
+    .button { display: inline-flex; justify-content: center; align-items: center; gap: 18px; border: 1px solid #455362; border-radius: 9px; padding: 13px 21px; color: white; font-size: 16px; font-weight: 600; text-decoration: none; }
+    .button:hover { border-color: var(--mint); }
+    header .button { padding: 8px 16px; font-size: 14px; }
+    .primary { color: var(--ink); background: var(--mint); border-color: transparent; }
+    .primary:hover { color: var(--ink); background: #baffeb; }
+    p, h1, h2, h3 { margin: 0; }
+    h1, h2, h3 { line-height: 1.06; letter-spacing: -.055em; font-weight: 600; text-wrap: balance; }
+    h1 { font-size: clamp(50px, 5.5vw, 73px); margin: 24px 0; }
+    em { font-family: Georgia, 'Times New Roman', serif; font-weight: 400; color: var(--mint); letter-spacing: -.045em; }
+    h2 { font-size: clamp(37px, 4vw, 56px); margin: 19px 0 30px; }
+    h3 { font-size: 26px; letter-spacing: -.035em; }
+    p, footer, nav { color: var(--soft); }
+    .tag { font: 600 12px/1.5 var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--mint); }
+    .hero, .inside, .plans { display: grid; grid-template-columns: 1fr 1fr; gap: 6%; }
+    .hero { align-items: center; padding: clamp(78px, 9vw, 132px) 0; }
+    .intro { position: relative; z-index: 1; }
+    .intro p { max-width: 465px; font-size: clamp(18px, 1.5vw, 21px); }
+    .actions { margin-top: 32px; flex-wrap: wrap; gap: 16px 24px; }
+    .studio { position: relative; isolation: isolate; min-width: 0; }
+    .wave { position: absolute; width: 174%; height: 165%; top: -32%; left: -29%; z-index: -1; background: radial-gradient(ellipse, #385fc45e, #15648529 46%, transparent 70%); }
+    .demo { background: linear-gradient(125deg, #1b293a, #0d1622 60%); border: 1px solid #455b73; box-shadow: inset 0 1px #ffffff18, 0 26px 70px #0008; border-radius: 20px; padding: clamp(16px, 2vw, 28px); }
+    .bar { gap: 6px; margin-bottom: 22px; }
+    .bar .tag { color: var(--soft); font-size: 11px; }
+    .switch { display: flex; padding: 4px; background: #070c13; border-radius: 9px; }
+    input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    label { cursor: pointer; padding: 6px 13px; font-size: 14px; color: var(--soft); border-radius: 6px; }
+    label:hover { color: white; }
+    input:checked + label { background: #25384a; color: var(--mint); }
+    .scene { display: none; }
+    .demo:has(#build:checked) .build, .demo:has(#fix:checked) .fix, .demo:has(#trace:checked) .trace { display: block; }
+    .question { font-size: clamp(19px, 1.6vw, 23px); line-height: 1.35; letter-spacing: -.02em; min-height: 2.7em; color: white; }
+    .result { margin: 22px 0 18px; padding: 0 18px; background: #080f19; border-radius: 11px; border: 1px solid #2a3c50; }
+    .row { gap: 8px; min-height: 49px; font-size: 15px; }
+    .row + .row { border-top: 1px solid #1e2b39; }
+    .row:first-child { min-height: 58px; }
+    .row span, .caption { font: 13px/1.5 var(--mono); color: #adbed4; }
+    .row strong { color: var(--ink); background: var(--mint); padding: 6px 12px; font-size: 13px; border-radius: 6px; }
+    .row .change, .caption::before { color: var(--mint); }
+    .caption::before { content: '↳ '; }
+    .inside, .start, footer { border-top: 1px solid var(--line); padding: 88px 0; }
+    .inside p, .plan p { max-width: 47ch; }
+    .inside a { display: inline-block; margin-top: 22px; color: var(--mint); }
+    .detail { padding-left: 46px; position: relative; }
+    .detail .tag { position: absolute; left: 0; top: 5px; }
+    .detail p { margin-top: 11px; }
+    .detail + .detail { margin-top: 36px; }
+    .plans { gap: 20px; }
+    .plan { border-radius: 16px; padding: clamp(24px, 3vw, 42px); border: 1px solid var(--line); background: #101821; display: flex; flex-direction: column; align-items: start; }
+    .hosted { background: linear-gradient(115deg, #102724, #0e1924); border-color: #27534c; }
+    .price { gap: 14px; margin: 24px 0 16px; color: var(--soft); font-size: 15px; }
+    .price b { font-size: 42px; line-height: 1; color: white; letter-spacing: -.05em; }
+    .plan p { flex: 1; margin-bottom: 26px; }
+    .terms { margin-top: 24px; font-size: 14px; }
+    footer { flex-wrap: wrap; padding: 30px 0; font: 13px/1.6 var(--mono); }
+    footer nav { flex-wrap: wrap; gap: 12px 20px; }
+    .status::before { content: '● '; color: var(--mint); }
+    @media (max-width: 900px) {
+      .hero, .inside { grid-template-columns: 1fr; gap: 54px; }
+      section { max-width: 620px; }
+      .hero, .inside, .start { padding: 60px 0; }
+      h1 { font-size: clamp(35px, 11vw, 72px); }
+      .intro p { max-width: 520px; }
+      .plans { grid-template-columns: 1fr; }
+      .wave { height: 135%; top: -16%; }
     }
-    header, nav, footer, .actions, .price {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 16px 24px;
-    }
-    header, .price { justify-content: space-between; }
-    header, footer { padding: 24px 0; font-size: .94rem; }
-    header a, .actions a, .online { text-decoration: none; }
-    a { color: var(--blue); text-underline-offset: 4px; }
-    a:hover { color: white; text-decoration: underline; }
-    a:focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }
-    .button {
-      display: inline-block;
-      border-radius: 8px;
-      background: #2563eb;
-      color: white;
-      font-weight: 600;
-      padding: 12px 24px;
-    }
-    .button:hover { background: #1d4ed8; text-decoration: none; }
-    section, footer { border-top: 1px solid var(--border); }
-    section { padding: clamp(40px, 6vw, 64px) 0; }
-    .hero, .grid, .comparison { display: grid; gap: 32px 48px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .hero { grid-template-columns: 1.25fr 1fr; align-items: center; }
-    h1, h2, h3, p, blockquote, dl, dd { margin: 0; }
-    h1, h2, h3, strong { font-weight: 600; line-height: 1.12; text-wrap: balance; }
-    h1 { font-size: clamp(2.5rem, 6vw, 4.75rem); letter-spacing: -.055em; }
-    h1 span { color: var(--blue); }
-    h2 { font-size: clamp(1.8rem, 4vw, 2.5rem); letter-spacing: -.04em; margin-bottom: 32px; }
-    h3 { font-size: 1.25rem; letter-spacing: -.02em; }
-    p, footer, dt { color: var(--muted); }
-    p { margin-top: 12px; max-width: 58ch; }
-    .hero p { margin: 24px 0 32px; font-size: 1.15rem; max-width: 44ch; }
-    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: clamp(20px, 3vw, 32px); }
-    blockquote { font-size: 1.25rem; line-height: 1.4; border-left: 3px solid #3b82f6; padding-left: 16px; }
-    dl { margin-top: 24px; font-size: .94rem; }
-    dl div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border); }
-    dd { font-weight: 500; }
-    dl div:last-child { padding-bottom: 0; }
-    dl div:last-child dd { color: #74e5ba; }
-    .comparison { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .price strong { font-size: 1.5rem; color: var(--blue); }
-    .hero .offer { display: inline-block; margin-top: 24px; }
-    #pricing > p:first-of-type { margin: 0 0 24px; max-width: none; }
-    #pricing .actions { margin-top: 24px; }
-    .founding { border-color: #36598b; }
-    .founding strong { display: block; margin-top: 12px; font-size: 1.5rem; color: var(--blue); }
-    .panel p { margin: 20px 0; }
-    .license { max-width: none; margin-top: 24px; font-size: .94rem; }
-    .online { border: 1px solid #215441; border-radius: 24px; padding: 4px 12px; color: #74e5ba; background: #081d17; }
-    footer { font-variant-numeric: tabular-nums; }
-    @media (max-width: 800px) {
-      .hero, .comparison, .grid { grid-template-columns: 1fr; }
-      nav { gap: 16px; }
+    @media (max-width: 620px) {
+      header nav a:not(.button) { display: none; }
+      .bar .tag { font-size: 10px; letter-spacing: .06em; }
+      label { padding: 6px 9px; }
+      .result { padding: 0 11px; }
+      .row { font-size: 14px; }
+      .row span, .caption { font-size: 12px; }
+      .detail { padding-left: 34px; }
+      .actions { gap: 14px; }
+      .actions .button { padding: 12px 15px; }
     }
   </style>
 </head>
 <body>
   <header>
-    <img src="/assets/openfm-logo-dark.svg" alt="openFM" width="160" height="40">
+    <a class="brand" href="/"><img src="/assets/openfm-mark.svg" alt="" width="38" height="38">openFM</a>
     <nav aria-label="Main">
-      <a href="#pricing">Pricing</a>
-      <a href="https://github.com/Nuosis/openFM">GitHub</a>
-      <a href="/portal/">Sign in</a>
+      <a href="#inside">How it works</a><a href="#start">Pricing</a>
+      <a href="https://github.com/Nuosis/openFM">GitHub ↗</a><a class="button" href="/portal/">Portal →</a>
     </nav>
   </header>
   <main>
     <section class="hero">
-      <div>
-        <h1>Become a <span>FileMaker process wizard.</span></h1>
-        <p>You know how your business runs. Tell your AI agent what should work differently. With openFM, it can read your data and build the change right in FileMaker.</p>
-        <div class="actions">
-          <a class="button" href="/portal/">Get started</a>
-          <a href="/app/">Open openFM Client</a>
+      <div class="intro">
+        <div class="tag">AI tools for FileMaker 18+</div>
+        <h1>Build the button<br><em>you wish you had.</em></h1>
+        <p>Tell Claude, Codex or Cursor what you want FileMaker to do. openFM lets your agent read live records, trace the logic and build the change in a copy of your file.</p>
+        <div class="actions"><a class="button primary" href="/portal/">Start free <span aria-hidden="true">→</span></a><a href="#inside">How it works ↓</a></div>
+      </div>
+      <div class="studio">
+        <svg class="wave" aria-hidden="true" viewBox="0 0 900 600" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="tide"><stop stop-color="#49e5d9" stop-opacity="0"/><stop offset=".23" stop-color="#49e5d9"/><stop offset=".65" stop-color="#7294ff"/><stop offset="1" stop-color="#a587ff" stop-opacity="0"/></linearGradient>
+          </defs>
+          <g fill="none" stroke="url(#tide)" stroke-width=".85" opacity=".72">
+            ${Array.from({ length: 48 }, (_, index) => {
+              return `<path d="M0 ${360 + index * 3} C250 ${370 - index * 9} 220 ${-160 + index * 12} 450 300 S710 ${590 - index * 12} 900 ${120 + index * 6}"/>`;
+            }).join('')}
+          </g>
+        </svg>
+        <div class="demo">
+          <div class="bar">
+            <div class="tag">Example</div>
+            <div class="switch" role="radiogroup" aria-label="Choose a FileMaker example">
+              <input type="radio" name="example" id="build" checked><label for="build">Build</label>
+              <input type="radio" name="example" id="fix"><label for="fix">Fix</label>
+              <input type="radio" name="example" id="trace"><label for="trace">Explain</label>
+            </div>
+          </div>
+          <div aria-live="polite">
+            <div class="scene build">
+              <p class="question">“Give me a button that finds open quotes we sent at least a week ago.”</p>
+              <div class="result">
+                <div class="row"><b>Quotes</b><strong>Who needs a call?</strong></div>
+                <div class="row">Maple Street Café<span>14 days ago</span></div>
+                <div class="row">North Pier Bikes<span>10 days ago</span></div>
+                <div class="row">Birch &amp; Co.<span>7 days ago</span></div>
+              </div>
+              <div class="caption">New find script + button on Quotes</div>
+            </div>
+            <div class="scene fix">
+              <p class="question">“Why do quotes disappear from my call list when I edit a phone number?”</p>
+              <div class="result">
+                <div class="row"><b>Days waiting</b><span>Calculation</span></div>
+                <div class="row">Today minus…<span>Get ( CurrentDate ) −</span></div>
+                <div class="row">Before<span>LastModifiedDate</span></div>
+                <div class="row">After<span class="change">SentDate</span></div>
+              </div>
+              <div class="caption">Count from the send date, not the last edit</div>
+            </div>
+            <div class="scene trace">
+              <p class="question">“I inherited this file. What happens when I click Send Quote?”</p>
+              <div class="result">
+                <div class="row"><b>Send Quote</b><span>Script steps</span></div>
+                <div class="row">Save a PDF<span>Save Records as PDF</span></div>
+                <div class="row">Email the quote<span>Send Mail</span></div>
+                <div class="row">Stamp the date<span>Set Field</span></div>
+              </div>
+              <div class="caption">Read the steps without sending an email</div>
+            </div>
+          </div>
         </div>
-        <a class="offer" href="#pricing">First 1,000 paid signups: $100 USD once for the life of the product</a>
-      </div>
-      <div class="panel">
-        <blockquote>“I keep a sticky note for every quote I need to chase. Can we put that on the quote itself?”</blockquote>
-        <dl aria-label="Example FileMaker changes">
-          <div><dt>New field</dt><dd>Follow-up date</dd></div>
-          <div><dt>Button on quote layout</dt><dd>Follow up in 7 days</dd></div>
-          <div><dt>Script</dt><dd>Set date to today + 7</dd></div>
-          <div><dt>Calculated reminder</dt><dd>Follow up today</dd></div>
-        </dl>
       </div>
     </section>
-    <section>
-      <h2>What needs fixing in FileMaker?</h2>
-      <div class="grid">
-        <article>
-          <h3>Build your process wish list</h3>
-          <p>Still tracking callbacks in a spreadsheet? Ask your agent to add a table for calls, fields for notes and a button on the customer layout.</p>
-        </article>
-        <article>
-          <h3>Troubleshoot and repair</h3>
-          <p>When an invoice total looks wrong, trace the live record back to the calculation. Test the fix on a copy against an invoice you know is right.</p>
-        </article>
-        <article>
-          <h3>Untangle legacy spaghetti</h3>
-          <p>Three buttons mark a job complete. Compare their scripts, keep the rules your team still needs and give everyone one clear way to close a job.</p>
-        </article>
-        <article>
-          <h3>Understand an inherited file</h3>
-          <p>Inherited a file or forgotten how you built it five years ago? Export a Database Design Report (DDR) and ask which fields, scripts and calculations decide who gets a discount.</p>
-        </article>
+    <section class="inside" id="inside">
+      <div>
+        <div class="tag">Under the hood</div>
+        <h2>Live answers.<br>Changes on a copy.</h2>
+        <p>openFM connects your agent to FileMaker through MCP. You decide what it can see and when a change is ready for your team.</p>
+        <a href="/app/">Open the web client ↗</a>
+      </div>
+      <div>
+        <div class="detail">
+          <span class="tag">01</span><h3>Start with a question.</h3>
+          <p>Ask which quotes are still open. openFM reads FileMaker Server over port 5003 with your account’s permissions. No spreadsheet export.</p>
+        </div>
+        <div class="detail">
+          <span class="tag">02</span><h3>Find the rule behind the result.</h3>
+          <p>Give your agent a development copy or a Database Design Report (DDR). It can follow fields, calculations and scripts to explain why a quote went missing.</p>
+        </div>
+        <div class="detail">
+          <span class="tag">03</span><h3>Try the button yourself.</h3>
+          <p>The native engine writes tables, fields, calculations, scripts and layout objects directly into your separate .fmp12 copy. Review it in the browser or reopen the copy in FileMaker Pro.</p>
+        </div>
       </div>
     </section>
-    <section>
-      <h2>openFM or FileMaker ADK?</h2>
-      <div class="comparison">
-        <article>
-          <h3>Keep your version</h3>
-          <p>openFM works with FileMaker 18 and later. Claris offers its <a href="https://www.claris.com/filemaker/agentic-development/">Agentic Development Kit</a> in a FileMaker Pro preview. After the preview, Claris requires the latest version of FileMaker 2026.</p>
-        </article>
-        <article>
-          <h3>Skip the desktop install</h3>
-          <p>Instead of installing the ADK preview, sign in, generate a key and download the Skill and setup guide. Hosted openFM connects your agent to your existing FileMaker Server.</p>
-        </article>
-        <article>
-          <h3>Change the tools, too</h3>
-          <p>Read the openFM source, adapt it or self-host it. Send a fix on <a href="https://github.com/Nuosis/openFM">GitHub</a> or ask your agent to submit a bug report or pull request.</p>
-        </article>
+    <section class="start" id="start">
+      <div class="tag">Get started</div>
+      <h2>Where should openFM run?</h2>
+      <div class="plans">
+        <div class="plan">
+          <h3>On your machine</h3>
+          <div class="price"><b>Free</b> Self-hosted</div>
+          <p>Get the local setup prompt from the portal. Paste it into your coding agent to install the CLI and start your own openFM server.</p>
+          <a class="button" href="/portal/">Get the setup prompt →</a>
+        </div>
+        <div class="plan hosted">
+          <h3>Hosted MCP</h3>
+          <div class="price"><b>$100</b> USD once · Lifetime access</div>
+          <p>Connect your agent, even Claude on your phone, without running a local server. Founding access is limited to the first 1,000 paid signups.</p>
+          <a class="button primary" href="/portal/">Explore Founding access →</a>
+        </div>
       </div>
-    </section>
-    <section id="pricing">
-      <h2>Founding launch pricing</h2>
-      <p>Hosted MCP Dev Access connects your agent to your FileMaker Server. Your place in the paid signup order sets your price.</p>
-      <div class="grid">
-        <article class="panel founding">
-          <h3>Founding Lifetime</h3>
-          <strong>$100 USD one-time</strong>
-          <p>The first 1,000 paid signups get access for the life of the product.</p>
-        </article>
-        <article class="panel founding">
-          <h3>Founding Annual</h3>
-          <strong>$100 USD / year</strong>
-          <p>For the next 1,000 paid signups (#1,001–#2,000). Keep this rate for as long as you stay current.</p>
-        </article>
-        <article class="panel">
-          <div class="price"><h3>Standard</h3><strong>$100 USD / seat / month</strong></div>
-          <p>Standard pricing starts after the first 2,000 paid signups.</p>
-        </article>
-        <article class="panel">
-          <div class="price"><h3>Self-hosted CLI &amp; local server</h3><strong>Free ($0)</strong></div>
-          <p>Run openFM locally for internal and paid customer work under FSL-1.1-MIT.</p>
-        </article>
-      </div>
-      <div class="actions">
-        <a class="button" href="/portal/">Get Dev Access</a>
-        <a href="/portal/">Get the free kit</a>
-      </div>
-      <p class="license">Design changes require Full Access. Back up your file before making changes.</p>
-      <p class="license"><a href="https://github.com/Nuosis/openFM/blob/main/LICENSE">FSL-1.1-MIT</a> lets you use and modify openFM for free in your business and for paid client work. You can’t resell it as a competing product or service. Each version becomes open source under MIT after two years.</p>
+      <p class="terms">Free to self-host, modify and use for paid client work. You can’t sell a competing product or service built on openFM. <a href="https://github.com/Nuosis/openFM">Source &amp; license · FSL-1.1-MIT ↗</a></p>
     </section>
   </main>
-  <footer aria-label="Server status">
-    <a class="online" href="/health"><span role="status" aria-live="polite">Online</span></a>
-    <span>Version v${ver}</span>
-    <span>Uptime ${up}</span>
+  <footer>
+    <nav aria-label="Resources"><a href="/portal/">Portal</a><a href="/app/">Web client</a><a href="https://github.com/Nuosis/openFM">GitHub</a><a href="/health" class="status">Health</a></nav>
+    <span>openFM v${escapeHtml(version)} · Up ${escapeHtml(formatUptime(uptimeSeconds))}</span>
   </footer>
 </body>
 </html>
