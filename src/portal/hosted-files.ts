@@ -222,6 +222,33 @@ export async function restorePersistedHostedFiles(
   }
 }
 
+export async function enforceQuotaAfterDowngrade(
+  host: Host,
+  store: PortalStore,
+  userId: string,
+  logs: Logs,
+): Promise<number> {
+  const quota = store.getHostedFileQuota(userId);
+  const live = statusMap(host);
+  const userFiles = store.listHostedFiles(userId);
+  const serving = userFiles.filter((f) => live.get(f.dbName.toLowerCase())?.isOpen === true);
+  if (serving.length <= quota.totalFileLimit) return 0;
+  // Never delete customer .fmp12 files on downgrade; stop excess newest files while keeping Download/Delete available.
+  const toStop = serving.slice(0, serving.length - quota.totalFileLimit);
+  let stopped = 0;
+  for (const f of toStop) {
+    try {
+      await host.closeDatabase(f.dbName);
+      store.updateHostedFile(userId, f.id, { desiredServing: false });
+      stopped++;
+    } catch { /* ignore */ }
+  }
+  if (stopped > 0) {
+    logs.event('portal.hosted.quota-downgrade-stopped', { userId, stopped, limit: quota.totalFileLimit });
+  }
+  return stopped;
+}
+
 export async function handleHostedFilesRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -240,12 +267,24 @@ export async function handleHostedFilesRequest(
     const files = store
       .listHostedFiles(user.id)
       .map((rec) => enrichHostedFile(rec, live.get(rec.dbName.toLowerCase()), user, store, hostingRoot));
-    sendJson(200, { files });
+    sendJson(200, { files, quota: store.getHostedFileQuota(user.id) });
     return true;
   }
 
   // POST /api/portal/v1/hosted-files/upload
   if (path === '/api/portal/v1/hosted-files/upload' && method === 'POST') {
+    const quota = store.getHostedFileQuota(user.id);
+    if (quota.plan !== 'dev') {
+      throw new ClientError(403, 'plan-required', 'Hosted .fmp12 files require Hosted Access ($100 includes up to 3 hosted files).');
+    }
+    if (quota.used >= quota.totalFileLimit) {
+      sendJson(402, {
+        code: 'hosted-file-limit-reached',
+        detail: `Hosted file limit reached (${quota.used}/${quota.totalFileLimit} files). Add an extra file slot ($${quota.extraFilePriceUsd}/mo) or delete a file to upload another.`,
+        quota,
+      });
+      return true;
+    }
     const rawName = url.searchParams.get('name') ?? (typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : undefined);
     const readOnly = url.searchParams.get('readOnly') === 'true';
     const userDir = userHostingDir(hostingRoot, user.id);
@@ -300,7 +339,7 @@ export async function handleHostedFilesRequest(
         encrypted: rec.encrypted,
         sizeBytes,
       });
-      sendJson(201, { file: enrichHostedFile(rec, status, user, store, hostingRoot) });
+      sendJson(201, { file: enrichHostedFile(rec, status, user, store, hostingRoot), quota: store.getHostedFileQuota(user.id) });
       return true;
     } catch (err) {
       if (destPath) {
@@ -339,6 +378,17 @@ export async function handleHostedFilesRequest(
   if (action === 'unlock' && method === 'POST') {
     if (!rec.encrypted) {
       throw invalid('This hosted file does not use Encryption at Rest');
+    }
+    const quota = store.getHostedFileQuota(user.id);
+    const liveMap = statusMap(host);
+    const servingCount = store.listHostedFiles(user.id).filter((f) => liveMap.get(f.dbName.toLowerCase())?.isOpen === true).length;
+    if (servingCount >= quota.totalFileLimit) {
+      sendJson(402, {
+        code: 'hosted-file-limit-reached',
+        detail: `Cannot serve more than ${quota.totalFileLimit} hosted file(s) on your current plan. Stop/delete a file or add an extra file slot ($${quota.extraFilePriceUsd}/mo).`,
+        quota,
+      });
+      return true;
     }
     const body = (await readJson(req, MAX_JSON_BODY)) as { earKey?: unknown; key?: unknown };
     const earKey = typeof body.earKey === 'string' ? body.earKey : typeof body.key === 'string' ? body.key : '';
@@ -387,6 +437,18 @@ export async function handleHostedFilesRequest(
     }
 
     // Start serving (uses persisted encrypted EAR key automatically without re-authentication!)
+    const quota = store.getHostedFileQuota(user.id);
+    const liveMap = statusMap(host);
+    const alreadyOpen = liveMap.get(rec.dbName.toLowerCase())?.isOpen === true;
+    const servingCount = store.listHostedFiles(user.id).filter((f) => liveMap.get(f.dbName.toLowerCase())?.isOpen === true).length;
+    if (!alreadyOpen && servingCount >= quota.totalFileLimit) {
+      sendJson(402, {
+        code: 'hosted-file-limit-reached',
+        detail: `Cannot serve more than ${quota.totalFileLimit} hosted file(s) on your current plan. Stop/delete a file or add an extra file slot ($${quota.extraFilePriceUsd}/mo).`,
+        quota,
+      });
+      return true;
+    }
     if (rec.encrypted) {
       const storedKey = store.getHostedFileEarKey(user.id, rec.id);
       if (storedKey === undefined) {
@@ -629,7 +691,7 @@ export async function handleHostedFilesRequest(
     try { rmSync(customWebAppDir(hostingRoot, user.id, rec.id), { recursive: true, force: true }); } catch { /* ignore */ }
     store.deleteHostedFile(user.id, rec.id);
     logs.event('portal.hosted.deleted', { userId: user.id, fileId: rec.id, dbName: rec.dbName });
-    sendJson(200, { ok: true, id: rec.id });
+    sendJson(200, { ok: true, id: rec.id, quota: store.getHostedFileQuota(user.id) });
     return true;
   }
 

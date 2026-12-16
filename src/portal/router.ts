@@ -5,13 +5,15 @@ import { ClientError, asClientError, denied, invalid, notFound, unauthenticated 
 import { readJson } from '../client-api/router.ts';
 import type { Logs, LogStream } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
-import { handleHostedFilesRequest } from './hosted-files.ts';
+import { enforceQuotaAfterDowngrade, handleHostedFilesRequest } from './hosted-files.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
 import {
   createBillingPortalSession,
   createCheckoutSession,
+  createExtraFilesCheckoutSession,
+  incrementExtraFilesSubscription,
   listCustomerInvoices,
   resolveStripeSecretKey,
   resolveStripeWebhookSecret,
@@ -585,6 +587,19 @@ export class PortalRouter {
             source: 'checkout',
           });
         }
+        const addons = this.store.listFulfilledAddonsForUser(user.id);
+        for (const a of addons) {
+          invoices.push({
+            id: a.sessionId,
+            number: a.sessionId.slice(0, 18),
+            description: `openFM Additional Hosted .fmp12 File × ${a.quantity} ($50/mo each)`,
+            amountCents: 5000 * a.quantity,
+            currency: 'USD',
+            status: 'paid',
+            createdAt: a.fulfilledAt,
+            source: 'checkout',
+          });
+        }
         invoices.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         return sendJson(200, {
           plan: user.plan,
@@ -592,6 +607,8 @@ export class PortalRouter {
           billingSuspended: Boolean(user.billingSuspended),
           hasStripeCustomer: Boolean(user.stripeCustomerId),
           hasStripeSubscription: Boolean(user.stripeSubscriptionId),
+          hasExtraFilesSubscription: Boolean(user.extraFilesSubscriptionId),
+          quota: this.store.getHostedFileQuota(user.id),
           stripeConfigured,
           invoices,
         });
@@ -635,6 +652,94 @@ export class PortalRouter {
         } catch (e) {
           throw new ClientError(503, 'checkout-unavailable', e instanceof Error ? e.message : 'Could not start Stripe checkout');
         }
+      }
+
+      if (segs.length === 3 && segs[1] === 'extra-files' && segs[2] === 'checkout' && method === 'POST') {
+        if (user.plan !== 'dev') {
+          throw new ClientError(403, 'plan-required', 'Upgrade to Hosted Access ($100, includes 3 files) before adding extra file slots.');
+        }
+        if (!stripeConfigured) {
+          throw new ClientError(503, 'checkout-unavailable', 'Stripe checkout is not configured on this server');
+        }
+        const body = (await readJson(req, MAX_BODY).catch(() => ({}))) as { quantity?: unknown };
+        const qtyRaw = typeof body.quantity === 'number' && Number.isFinite(body.quantity) ? Math.floor(body.quantity) : 1;
+        const quantity = Math.max(1, Math.min(20, qtyRaw));
+
+        if (user.extraFilesSubscriptionId) {
+          try {
+            const updated = await incrementExtraFilesSubscription(this.stripe, {
+              subscriptionId: user.extraFilesSubscriptionId,
+              delta: quantity,
+            });
+            this.store.setExtraFileSlotsDirect(user.id, updated.quantity, updated.subscriptionId);
+            this.logs.event('portal.extra-files.incremented', {
+              userId: user.id,
+              subscriptionId: updated.subscriptionId,
+              quantity: updated.quantity,
+            });
+            return sendJson(200, {
+              upgraded: true,
+              quantity: updated.quantity,
+              quota: this.store.getHostedFileQuota(user.id),
+            });
+          } catch (e) {
+            throw new ClientError(503, 'subscription-update-failed', e instanceof Error ? e.message : 'Could not update extra-files subscription');
+          }
+        }
+
+        const canonicalOrigin = this.requireCanonicalOrigin();
+        try {
+          const checkout = await createExtraFilesCheckoutSession(this.stripe, {
+            userId: user.id,
+            email: user.email,
+            customerId: user.stripeCustomerId,
+            quantity,
+            origin: canonicalOrigin,
+          });
+          this.logs.event('portal.extra-files.checkout-created', { userId: user.id, sessionId: checkout.id, quantity });
+          return sendJson(200, { checkoutUrl: checkout.url, sessionId: checkout.id });
+        } catch (e) {
+          throw new ClientError(503, 'checkout-unavailable', e instanceof Error ? e.message : 'Could not start extra-files checkout');
+        }
+      }
+
+      if (segs.length === 3 && segs[1] === 'extra-files' && segs[2] === 'complete' && method === 'POST') {
+        if (!stripeConfigured) {
+          throw new ClientError(503, 'checkout-unavailable', 'Stripe checkout is not configured on this server');
+        }
+        const body = (await readJson(req, MAX_BODY)) as { sessionId?: unknown };
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        if (!sessionId) throw invalid('sessionId is required');
+        const verified = await retrieveCheckoutSession(this.stripe, sessionId);
+        if (!verified.validExtraFilesPurchase || !verified.quantity) {
+          throw invalid('Checkout session is not a verified paid openFM extra-files subscription');
+        }
+        if (verified.userId && verified.userId !== user.id) {
+          throw denied('Checkout session belongs to another account');
+        }
+        if (!verified.userId && verified.email && verified.email !== user.email) {
+          throw denied('Checkout session email does not match signed-in account');
+        }
+        const fulfilled = this.store.recordFulfilledExtraFilesCheckout({
+          sessionId: verified.id,
+          userId: user.id,
+          email: user.email,
+          quantity: verified.quantity,
+          customerId: verified.customerId,
+          subscriptionId: verified.subscriptionId,
+        });
+        if (!fulfilled) throw notFound('Account not found');
+        this.logs.event('portal.extra-files.completed', {
+          userId: user.id,
+          sessionId: verified.id,
+          quantity: verified.quantity,
+          newlyFulfilled: fulfilled.newlyFulfilled,
+        });
+        return sendJson(200, {
+          ok: true,
+          newlyFulfilled: fulfilled.newlyFulfilled,
+          quota: this.store.getHostedFileQuota(user.id),
+        });
       }
       throw notFound();
     }
@@ -851,7 +956,14 @@ export class PortalRouter {
           subscription?: string;
           customer_email?: string;
           customer_details?: { email?: string };
-          metadata?: { openfm_product?: string; openfm_email?: string; openfm_cohort?: string };
+          items?: { data?: Array<{ quantity?: number }> };
+          metadata?: {
+            openfm_product?: string;
+            openfm_email?: string;
+            openfm_cohort?: string;
+            openfm_user_id?: string;
+            openfm_quantity?: string;
+          };
         };
       };
     };
@@ -873,20 +985,61 @@ export class PortalRouter {
           const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
           this.logs.event('portal.checkout.webhook-fulfilled', { userId: user.id, sessionId: verified.id, mailOk: sent.ok });
         }
+      } else if (verified.validExtraFilesPurchase && verified.quantity) {
+        const fulfilled = this.store.recordFulfilledExtraFilesCheckout({
+          sessionId: verified.id,
+          userId: verified.userId,
+          email: verified.email,
+          quantity: verified.quantity,
+          customerId: verified.customerId,
+          subscriptionId: verified.subscriptionId,
+        });
+        if (fulfilled) {
+          this.logs.event('portal.extra-files.webhook-fulfilled', {
+            userId: fulfilled.user.id,
+            sessionId: verified.id,
+            quantity: verified.quantity,
+            newlyFulfilled: fulfilled.newlyFulfilled,
+          });
+        }
       }
     } else if (
       (event.type === 'customer.subscription.deleted' && obj?.id) ||
       (event.type === 'customer.subscription.updated' && obj?.id && ['canceled', 'unpaid', 'incomplete_expired'].includes(String(obj.status ?? '')))
     ) {
       const revoked = this.store.revokeSubscriptionAccess(obj.id);
-      if (revoked) this.logs.event('portal.subscription.revoked', { userId: revoked.id, subscriptionId: obj.id, event: event.type });
+      if (revoked) {
+        this.logs.event('portal.subscription.revoked', { userId: revoked.id, subscriptionId: obj.id, event: event.type });
+        if (this.host) {
+          await enforceQuotaAfterDowngrade(this.host, this.store, revoked.id, this.logs);
+        }
+      }
+      const extraSync = this.store.syncExtraFilesSubscription(obj.id, { status: event.type === 'customer.subscription.deleted' ? 'deleted' : String(obj.status ?? 'canceled') });
+      if (extraSync) {
+        this.logs.event('portal.extra-files.revoked', { userId: extraSync.user.id, subscriptionId: obj.id, previousSlots: extraSync.previousSlots, newSlots: extraSync.newSlots });
+        if (this.host && extraSync.newSlots < extraSync.previousSlots) {
+          await enforceQuotaAfterDowngrade(this.host, this.store, extraSync.user.id, this.logs);
+        }
+      }
     } else if (
-      (event.type === 'customer.subscription.updated' && obj?.id && obj.status === 'active') ||
+      (event.type === 'customer.subscription.updated' && obj?.id && ['active', 'trialing', 'past_due'].includes(String(obj.status ?? ''))) ||
       (event.type === 'invoice.paid' && typeof obj?.subscription === 'string')
     ) {
       const subId = event.type === 'invoice.paid' ? String(obj!.subscription) : String(obj!.id);
-      const restored = this.store.restoreSubscriptionAccess(subId);
-      if (restored) this.logs.event('portal.subscription.restored', { userId: restored.id, subscriptionId: subId, event: event.type });
+      if (event.type === 'invoice.paid' || obj?.status === 'active') {
+        const restored = this.store.restoreSubscriptionAccess(subId);
+        if (restored) this.logs.event('portal.subscription.restored', { userId: restored.id, subscriptionId: subId, event: event.type });
+      }
+      if (event.type === 'customer.subscription.updated' && obj?.id) {
+        const liveQty = obj.items?.data?.[0]?.quantity;
+        const extraSync = this.store.syncExtraFilesSubscription(obj.id, { status: String(obj.status ?? 'active'), quantity: liveQty });
+        if (extraSync) {
+          this.logs.event('portal.extra-files.synced', { userId: extraSync.user.id, subscriptionId: obj.id, previousSlots: extraSync.previousSlots, newSlots: extraSync.newSlots });
+          if (this.host && extraSync.newSlots < extraSync.previousSlots) {
+            await enforceQuotaAfterDowngrade(this.host, this.store, extraSync.user.id, this.logs);
+          }
+        }
+      }
     }
     return sendJson(200, { received: true });
   }

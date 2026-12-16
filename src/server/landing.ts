@@ -358,7 +358,7 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
           ${offer ? `<div class="price"><b>$100</b> ${offer.period}</div>
           <p class="terms">${offer.terms}</p>` : '<p class="terms">Pricing is temporarily unavailable.</p>'}
           <a class="button primary" href="/portal/">Get hosted access →</a>
-          <small>Connect to a FileMaker Server or upload &amp; host .fmp12 files directly (including EAR).</small>
+          <small>Includes up to 3 hosted .fmp12 files ($50/mo per additional file), or connect to any reachable FileMaker Server.</small>
         </div>
       </div>
     </section>

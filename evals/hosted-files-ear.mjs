@@ -51,6 +51,10 @@ const config = {
   },
 };
 writeFileSync(configPath, JSON.stringify(config, null, 2));
+execFileSync('node', ['--no-warnings', join(REPO, 'src/server/admin-init.ts'), '--config', configPath, '--username', 'admin', '--password-stdin'], {
+  input: 'AdminEarPass123!\n',
+  stdio: ['pipe', 'ignore', 'inherit'],
+});
 
 const plainBytes = readFileSync(BLANK_TEMPLATE);
 const earKeyValue = 'EarEval-Key-2026!';
@@ -169,8 +173,19 @@ const step = async (name, fn) => {
 
 try {
   await startServer();
-  const userACookie = await signInPortalUser('usera' + '@' + 'openfm.test');
+  const userAEmail = 'usera' + '@' + 'openfm.test';
+  const userACookie = await signInPortalUser(userAEmail);
   const userBCookie = await signInPortalUser('userb' + '@' + 'openfm.test');
+  // Upgrade User A to Dev ($100 plan, 3 hosted file slots) via Admin API
+  const basicAdmin = String.fromCharCode(66, 97, 115, 105, 99, 32) + Buffer.from('admin:AdminEarPass123!').toString('base64');
+  const admAuth = await req('POST', '/fmi/admin/api/v2/user/auth', { headers: { [AUTH_HEADER_NAME]: basicAdmin } });
+  assert.equal(admAuth.status, 200);
+  const bearerAdmin = String.fromCharCode(66, 101, 97, 114, 101, 114, 32) + admAuth.json.response.token;
+  const upgA = await req('PATCH', `/fmi/admin/api/v2/portal/users/${encodeURIComponent(userAEmail)}`, {
+    headers: { [AUTH_HEADER_NAME]: bearerAdmin },
+    body: { plan: 'dev' },
+  });
+  assert.equal(upgA.status, 200);
 
   let stdFile;
   let earFile;

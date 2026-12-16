@@ -479,9 +479,16 @@ ${extTabButtonsHtml}
       <!-- Server Sub-tab 1: Files -->
       <div id="server-pane-files" style="display:flex;flex-direction:column;gap:14px;">
         <div class="card-head">
-          <h2>Hosted Files</h2>
-          <button id="toggle-upload-hosted-btn" type="button" class="btn btn-primary btn-sm">Upload .fmp12</button>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <h2 style="margin:0;">Hosted Files</h2>
+            <span id="hosted-quota-pill" class="badge">0 / 0 files</span>
+          </div>
+          <div class="row-actions">
+            <button id="add-file-slot-btn" type="button" class="btn btn-outline btn-sm hidden">+ Add File Slot ($50/mo)</button>
+            <button id="toggle-upload-hosted-btn" type="button" class="btn btn-primary btn-sm">Upload .fmp12</button>
+          </div>
         </div>
+        <div id="hosted-quota-banner" class="alert alert-warn hidden"></div>
 
         <form id="hosted-upload-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
           <div class="grid-2">
@@ -577,6 +584,13 @@ ${extTabPanesHtml}
             <span class="stat-label">Status</span>
             <span id="billing-status-val" class="stat-val">-</span>
           </div>
+          <div class="stat-box">
+            <span class="stat-label">Hosted Files</span>
+            <span id="billing-quota-val" class="stat-val">-</span>
+          </div>
+        </div>
+        <div class="row-actions">
+          <button id="billing-add-slot-btn" type="button" class="btn btn-outline btn-sm hidden">+ Add Extra File Slot ($50/mo)</button>
         </div>
         <div id="billing-note" class="item-sub"></div>
       </div>
@@ -921,6 +935,20 @@ ${extTabPanesHtml}
         signinView.classList.add('hidden');
         dashView.classList.remove('hidden');
 
+        if (params.get('addon') === 'cancelled') {
+          showBanner('warn', 'Extra file slot checkout was cancelled.');
+        }
+        if (params.get('addon') === 'success' && params.get('session_id')) {
+          try {
+            const done = await api('POST', '/api/portal/v1/billing/extra-files/complete', { sessionId: params.get('session_id') });
+            const q = done.quota;
+            showBanner('ok', 'Extra hosted file slot active! You now have ' + (q ? q.totalFileLimit : 'additional') + ' hosted file slots.');
+            try { window.history.replaceState(null, '', '/portal/#server/files'); } catch {}
+          } catch (err) {
+            showBanner('err', err.message || 'Could not confirm extra file slot checkout.');
+          }
+        }
+
         await refreshAccount();
         await Promise.all([
           refreshHosts(),
@@ -1022,9 +1050,17 @@ ${extTabPanesHtml}
         $('billing-portal-btn').classList.toggle('hidden', !(res.hasStripeCustomer && res.stripeConfigured));
         $('billing-upgrade-btn').classList.toggle('hidden', !(res.plan !== 'dev' && res.stripeConfigured));
         $('billing-pricing-link').classList.toggle('hidden', !(res.plan !== 'dev' && !res.stripeConfigured));
+        if (res.quota) {
+          const q = res.quota;
+          $('billing-quota-val').textContent = q.used + ' / ' + q.totalFileLimit + (q.extraFileSlots > 0 ? ' (+' + q.extraFileSlots + ' extra)' : '');
+          $('billing-add-slot-btn').classList.toggle('hidden', !(q.plan === 'dev' && res.stripeConfigured));
+        }
 
         if (res.plan === 'dev' && res.entitlementKind === 'lifetime') {
-          $('billing-note').textContent = 'One-time Founding Lifetime access — no recurring charges.';
+          const extraNote = res.quota && res.quota.extraFileSlots > 0
+            ? ' Plus ' + res.quota.extraFileSlots + ' extra hosted file slot(s) at $50/mo each.'
+            : ' Includes up to 3 hosted .fmp12 files ($50/mo per additional file).';
+          $('billing-note').textContent = 'One-time Founding Lifetime access — no base recurring charges.' + extraNote;
         } else if (res.billingSuspended) {
           $('billing-note').textContent = 'Billing is currently suspended. Update your payment method to restore Dev Access.';
         } else {
@@ -1175,10 +1211,65 @@ ${extTabPanesHtml}
       // ---- Server: Hosted Files (On/Off, EAR, Actions) ----
 
       let replaceTargetId = null;
+      let cachedHostedQuota = null;
+
+      function renderHostedQuota(q) {
+        cachedHostedQuota = q || null;
+        const pill = $('hosted-quota-pill');
+        const addBtn = $('add-file-slot-btn');
+        const qBanner = $('hosted-quota-banner');
+        const upBtn = $('toggle-upload-hosted-btn');
+        if (!q) return;
+        const extraTxt = q.extraFileSlots > 0 ? ' · +' + q.extraFileSlots + ' extra ($' + (q.extraFileSlots * q.extraFilePriceUsd) + '/mo)' : '';
+        pill.textContent = q.used + ' / ' + q.totalFileLimit + ' files' + extraTxt;
+        addBtn.classList.toggle('hidden', q.plan !== 'dev');
+        if (q.plan !== 'dev') {
+          qBanner.textContent = 'Hosted .fmp12 files require Hosted Access ($100 includes up to 3 hosted files; $50/mo per additional file). Upgrade under Settings -> Billing.';
+          qBanner.classList.remove('hidden');
+          upBtn.disabled = true;
+        } else if (q.overQuota) {
+          qBanner.textContent = 'Over quota (' + q.used + ' of ' + q.totalFileLimit + ' file slots). Excess files are stopped but remain downloadable. Delete files or add an extra file slot ($50/mo).';
+          qBanner.classList.remove('hidden');
+          upBtn.disabled = true;
+        } else if (q.used >= q.totalFileLimit) {
+          qBanner.textContent = 'You have used all ' + q.totalFileLimit + ' hosted file slots. Click "+ Add File Slot ($50/mo)" to expand or delete a file to free a slot.';
+          qBanner.classList.remove('hidden');
+          upBtn.disabled = true;
+        } else {
+          qBanner.classList.add('hidden');
+          upBtn.disabled = false;
+        }
+      }
+
+      async function startExtraFileSlotCheckout(btn) {
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Opening Stripe...';
+        try {
+          const res = await api('POST', '/api/portal/v1/billing/extra-files/checkout', { quantity: 1 });
+          if (res.checkoutUrl) {
+            window.location.href = res.checkoutUrl;
+            return;
+          }
+          if (res.upgraded) {
+            showBanner('ok', 'Added 1 extra hosted file slot (+$50/mo). You now have ' + res.quota.totalFileLimit + ' total file slots.');
+            await Promise.all([refreshHostedFiles(), refreshBilling()]);
+          }
+        } catch (err) {
+          showBanner('err', err.message || 'Could not add extra file slot.');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      }
+
+      $('add-file-slot-btn').addEventListener('click', () => startExtraFileSlotCheckout($('add-file-slot-btn')));
+      $('billing-add-slot-btn').addEventListener('click', () => startExtraFileSlotCheckout($('billing-add-slot-btn')));
 
       async function refreshHostedFiles() {
         const res = await api('GET', '/api/portal/v1/hosted-files');
         cachedHostedFiles = res.files || [];
+        renderHostedQuota(res.quota);
         const list = $('hosted-files-list');
         list.innerHTML = '';
 

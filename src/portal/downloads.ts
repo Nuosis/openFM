@@ -89,6 +89,7 @@ Download \`openfm-developer-SKILL.md\` from \`${cleanOrigin}/portal/\` and place
 ## 4. First Commands to Ask Your Agent
 
 - *"List my saved FileMaker hosts in openFM and connect to <file>."*
+- *"List my hosted .fmp12 files with \`kai_list_hosted_files\`, discover flows with \`kai_discover_flows\`, and run a sandbox eval with \`kai_run_eval\`."*
 - *"Inspect the schema and run \`analyze_solution\` on <file>."*
 - *"Preview a design transaction adding a Status field and layout badge before applying it."*
 - *"If you hit an openFM bug, file it with \`submit_bug_report\`."*

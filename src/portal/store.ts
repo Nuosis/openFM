@@ -5,6 +5,21 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname } from 'node:path';
 
 export type PortalPlan = 'free' | 'dev';
+export const DEV_INCLUDED_HOSTED_FILES = 3;
+export const EXTRA_HOSTED_FILE_PRICE_USD = 50;
+export const EXTRA_HOSTED_FILE_PRICE_CENTS = 5000;
+
+export interface HostedFileQuota {
+  plan: PortalPlan;
+  used: number;
+  includedFileSlots: number;
+  extraFileSlots: number;
+  totalFileLimit: number;
+  remaining: number;
+  overQuota: boolean;
+  extraFilePriceUsd: number;
+  hasExtraFilesSubscription: boolean;
+}
 
 export interface PortalUser {
   id: string;
@@ -16,6 +31,8 @@ export interface PortalUser {
   entitlementKind?: 'lifetime' | 'annual' | 'monthly';
   stripeCustomerId?: string;
   stripeSubscriptionId?: string;
+  extraFileSlots?: number;
+  extraFilesSubscriptionId?: string;
   billingSuspended?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -102,6 +119,16 @@ export interface FulfilledCheckoutRecord {
   fulfilledAt: string;
 }
 
+export interface FulfilledAddonRecord {
+  sessionId: string;
+  userId: string;
+  email: string;
+  quantity: number;
+  customerId?: string;
+  subscriptionId?: string;
+  fulfilledAt: string;
+}
+
 import {
   assertNoSecrets,
   computeMissingFields,
@@ -164,6 +191,7 @@ interface PortalDbData {
   apiKeys: ApiKeyRecord[];
   savedHosts: SavedHostRecord[];
   fulfilledCheckouts?: FulfilledCheckoutRecord[];
+  fulfilledAddons?: FulfilledAddonRecord[];
   hostedFiles?: HostedFileRecord[];
   workspaceProfiles?: WorkspaceProfileRecord[];
   /** Preserve any legacy/extension top-level fields in portal.json across saves. */
@@ -341,6 +369,7 @@ export class PortalStore {
         apiKeys: [],
         savedHosts: [],
         fulfilledCheckouts: [],
+        fulfilledAddons: [],
         hostedFiles: [],
         workspaceProfiles: [],
       };
@@ -356,6 +385,7 @@ export class PortalStore {
       apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
       savedHosts: Array.isArray(parsed.savedHosts) ? parsed.savedHosts : [],
       fulfilledCheckouts: Array.isArray(parsed.fulfilledCheckouts) ? parsed.fulfilledCheckouts : [],
+      fulfilledAddons: Array.isArray(parsed.fulfilledAddons) ? parsed.fulfilledAddons : [],
       hostedFiles: Array.isArray(parsed.hostedFiles) ? parsed.hostedFiles : [],
       workspaceProfiles: Array.isArray(parsed.workspaceProfiles) ? parsed.workspaceProfiles : [],
     };
@@ -568,6 +598,115 @@ export class PortalStore {
     const user = this.data.users.find((u) => u.stripeSubscriptionId === subscriptionId);
     if (!user || user.billingSuspended !== true) return undefined;
     return this.setUserPlan(user.id, 'dev', { billingSuspended: false });
+  }
+
+  // ---- Hosted File Quota & $50/mo Extra File Slots ----
+
+  getHostedFileQuota(userId: string): HostedFileQuota {
+    const user = this.getUserById(userId);
+    const plan: PortalPlan = user?.plan === 'dev' ? 'dev' : 'free';
+    const includedFileSlots = plan === 'dev' ? DEV_INCLUDED_HOSTED_FILES : 0;
+    const extraFileSlots = plan === 'dev' && typeof user?.extraFileSlots === 'number' && user.extraFileSlots > 0
+      ? Math.floor(user.extraFileSlots)
+      : 0;
+    const totalFileLimit = includedFileSlots + extraFileSlots;
+    const used = this.listHostedFiles(userId).length;
+    return {
+      plan,
+      used,
+      includedFileSlots,
+      extraFileSlots,
+      totalFileLimit,
+      remaining: Math.max(0, totalFileLimit - used),
+      overQuota: used > totalFileLimit,
+      extraFilePriceUsd: EXTRA_HOSTED_FILE_PRICE_USD,
+      hasExtraFilesSubscription: Boolean(user?.extraFilesSubscriptionId),
+    };
+  }
+
+  recordFulfilledExtraFilesCheckout(params: {
+    sessionId: string;
+    userId?: string;
+    email?: string;
+    quantity: number;
+    customerId?: string;
+    subscriptionId?: string;
+  }): { user: PortalUser; newlyFulfilled: boolean } | undefined {
+    this.data.fulfilledAddons ??= [];
+    const existing = this.data.fulfilledAddons.find((a) => a.sessionId === params.sessionId);
+    if (existing) {
+      const u = this.getUserById(existing.userId) ?? this.getUserByEmail(existing.email);
+      return u ? { user: u, newlyFulfilled: false } : undefined;
+    }
+    const user =
+      (params.userId ? this.getUserById(params.userId) : undefined) ??
+      (params.email ? this.getUserByEmail(params.email) : undefined);
+    if (!user) return undefined;
+    const qty = Math.max(1, Math.floor(params.quantity));
+    if (params.customerId && !user.stripeCustomerId) user.stripeCustomerId = params.customerId;
+    if (params.subscriptionId) user.extraFilesSubscriptionId = params.subscriptionId;
+    user.extraFileSlots = qty;
+    user.updatedAt = new Date().toISOString();
+    this.data.fulfilledAddons.push({
+      sessionId: params.sessionId,
+      userId: user.id,
+      email: user.email,
+      quantity: qty,
+      ...(params.customerId ? { customerId: params.customerId } : {}),
+      ...(params.subscriptionId ? { subscriptionId: params.subscriptionId } : {}),
+      fulfilledAt: new Date().toISOString(),
+    });
+    this.save();
+    return { user, newlyFulfilled: true };
+  }
+
+  setExtraFileSlotsDirect(userId: string, slots: number, subscriptionId?: string): PortalUser | undefined {
+    const user = this.getUserById(userId);
+    if (!user) return undefined;
+    user.extraFileSlots = Math.max(0, Math.floor(slots));
+    if (subscriptionId !== undefined) {
+      if (subscriptionId) user.extraFilesSubscriptionId = subscriptionId;
+      else delete user.extraFilesSubscriptionId;
+    }
+    user.updatedAt = new Date().toISOString();
+    this.save();
+    return user;
+  }
+
+  syncExtraFilesSubscription(
+    subscriptionId: string,
+    params: { status: string; quantity?: number },
+  ): { user: PortalUser; previousSlots: number; newSlots: number } | undefined {
+    const user = this.data.users.find((u) => u.extraFilesSubscriptionId === subscriptionId);
+    if (!user) return undefined;
+    const previousSlots = typeof user.extraFileSlots === 'number' ? user.extraFileSlots : 0;
+    const st = params.status.toLowerCase();
+    if (st === 'deleted' || st === 'canceled' || st === 'incomplete_expired') {
+      user.extraFileSlots = 0;
+      delete user.extraFilesSubscriptionId;
+      user.updatedAt = new Date().toISOString();
+      this.save();
+      return { user, previousSlots, newSlots: 0 };
+    }
+    if (st === 'unpaid') {
+      // Suspend extra slots while retaining extraFilesSubscriptionId so payment recovery restores them.
+      user.extraFileSlots = 0;
+      user.updatedAt = new Date().toISOString();
+      this.save();
+      return { user, previousSlots, newSlots: 0 };
+    }
+    if ((st === 'active' || st === 'trialing' || st === 'past_due') && typeof params.quantity === 'number' && Number.isFinite(params.quantity)) {
+      const next = Math.max(0, Math.floor(params.quantity));
+      user.extraFileSlots = next;
+      user.updatedAt = new Date().toISOString();
+      this.save();
+      return { user, previousSlots, newSlots: next };
+    }
+    return undefined;
+  }
+
+  listFulfilledAddonsForUser(userId: string): FulfilledAddonRecord[] {
+    return (this.data.fulfilledAddons ?? []).filter((a) => a.userId === userId);
   }
 
   // ---- Magic Links ----
