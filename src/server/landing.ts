@@ -1,6 +1,6 @@
 // Unauthenticated public status & landing routes:
 //   - GET /health                         -> JSON liveness/version/uptime (no DB/tenant/path metadata)
-//   - GET /                               -> MCP developer landing page (no DB/tenant/path metadata)
+//   - GET /                               -> FileMaker ADK landing page (no DB/tenant/path metadata)
 //   - GET /assets/openfm-logo-dark.svg    -> Official dark vectorized logo
 //   - GET /assets/openfm-mark.svg         -> Official logo mark / favicon
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -77,8 +77,8 @@ function renderLandingHtml(): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>openFM MCP — Connect your AI agent to FileMaker</title>
-  <meta name="description" content="Connect Claude, Codex or Cursor to your real FileMaker file. Run the full openFM MCP server locally for free, or connect from anywhere with hosted access.">
+  <title>openFM — An Agentic Development Kit for FileMaker</title>
+  <meta name="description" content="Build in your real FileMaker file with openFM, a source-available Agentic Development Kit (ADK). Connect your agent through MCP, free locally or hosted for access anywhere.">
   <link rel="icon" href="/assets/openfm-mark.svg">
   <style>
     :root {
@@ -148,8 +148,12 @@ function renderLandingHtml(): string {
     .hint { color: var(--cyan); font-size: 13px; padding: 11px 18px; background: #0c1c34; }
     .build .result { min-height: 334px; }
     .after { display: block; padding: 32px 0; text-align: center; font-size: 15px; }
+    .kit { max-width: 790px; text-align: center; padding: 84px 0; }
+    .kit p { max-width: 66ch; margin: auto; text-wrap: pretty; }
+    .kit a { display: inline-block; margin-top: 20px; color: var(--cyan); }
+    .kit a:hover { text-decoration: underline; text-underline-offset: 5px; }
     .story, .inside, .plans { display: grid; grid-template-columns: 1fr 1fr; gap: 6%; }
-    .story { align-items: center; padding: 108px 0; }
+    .story { border-top: 1px solid var(--line); align-items: center; padding: 108px 0; }
     .story p { max-width: 46ch; margin-bottom: 24px; font-size: 18px; }
     .story a { color: var(--cyan); font-weight: 550; }
     .story a:hover { text-decoration: underline; text-underline-offset: 5px; }
@@ -185,7 +189,7 @@ function renderLandingHtml(): string {
     @media (max-width: 860px) {
       .story, .inside, .plans, .scene { grid-template-columns: 1fr; gap: 32px; }
       section { max-width: 620px; }
-      .story, .inside, .start { padding: 60px 0; }
+      .kit, .story, .inside, .start { padding: 60px 0; }
       .bar { padding: 14px 20px; }
       .hero small { font-size: 13px; }
       .demo { margin-top: 42px; }
@@ -226,9 +230,9 @@ function renderLandingHtml(): string {
   </header>
   <main>
     <section class="hero">
-      <div class="tag">openFM MCP · FileMaker 18+</div>
+      <div class="tag">Agentic Development Kit for FileMaker 18+</div>
       <h1>Make FileMaker work<br><span>the way you do.</span></h1>
-      <p class="intro">Tell Claude, Codex or Cursor what you’d change. openFM connects your AI agent directly to your real FileMaker file so it can trace a problem, fix a script or build the button you’ve always wanted.</p>
+      <p class="intro">Tell Claude, Codex or Cursor what you’d change. openFM gives your agent the tools to trace a problem, fix a script or build the button you’ve always wanted, directly in your FileMaker file.</p>
       <div class="actions">
         <a class="button primary" href="#local">Start free ↓</a>
         <a class="button" href="/portal/">Get hosted access →</a>
@@ -303,6 +307,12 @@ function renderLandingHtml(): string {
         </div>
       </div>
     </section>
+    <section class="kit">
+      <div class="tag">Source available · FSL-1.1-MIT</div>
+      <h2>An ADK you can <span>make your own.</span></h2>
+      <p>MCP connects your agent to FileMaker. The openFM Agentic Development Kit (ADK) gives it the tools to inspect your schema, preview changes and write scripts, fields and layouts. You can read the source, adapt the tools to your business and use them on paid client projects.</p>
+      <a href="https://github.com/Nuosis/openFM">Explore the source on GitHub ↗</a>
+    </section>
     <section class="story">
       <div>
         <div class="tag">Hosted openFM</div>
@@ -325,9 +335,9 @@ function renderLandingHtml(): string {
       <h2>Run it yourself or <span>let us host it.</span></h2>
       <div class="plans">
         <div class="plan" id="local">
-          <div class="tag">Local MCP</div>
+          <div class="tag">Local ADK</div>
           <h3>On your computer</h3>
-          <p>Run the full openFM MCP server locally. Paste the setup prompt into your coding agent to connect it to your FileMaker system.</p>
+          <p>Run the full openFM kit, including its MCP server, on your computer. Paste the setup prompt into your coding agent to get connected.</p>
           <div class="price"><b>Free</b></div>
           <p class="terms">No openFM account or sign-in required.</p>
           <button class="button" type="button" id="copy" hidden>Copy setup prompt <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="6" y="6" width="10" height="10" rx="2"/><path d="M3 12H2V2h10v1"/></svg></button>
@@ -371,8 +381,12 @@ Start with a read-only inspection. Ask what I want to improve, show me the propo
           <p>Use an MCP client such as Claude, Codex or Cursor. For hosted access, choose a client that supports remote MCP connections. Your AI account and FileMaker licenses are separate.</p>
         </details>
         <details>
-          <summary>Can I use openFM for paid client work?</summary>
-          <p>Yes. FSL-1.1-MIT allows paid client work. You can’t repackage openFM as a competing commercial product or service.</p>
+          <summary>How does openFM differ from the Claris FileMaker ADK?</summary>
+          <p>Claris offers its ADK through FileMaker Pro. With openFM, you can inspect and modify the kit itself, run it locally for free or use a hosted instance. It works with FileMaker 18 and later.</p>
+        </details>
+        <details>
+          <summary>What does the openFM license allow?</summary>
+          <p>Under FSL-1.1-MIT, you can modify openFM, self-host it and use it for paid client work. You can’t sell a competing product or service built on it. Each release becomes open source under the MIT License two years after publication.</p>
         </details>
       </div>
     </section>
