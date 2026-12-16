@@ -171,18 +171,26 @@ Layouts call thin controllers only. Every API script must run headless (server, 
 `,
   },
   layouts: {
-    title: 'Layouts, Themes & UI Performance',
-    summary: 'Themes and named styles, blank utility layouts, lightweight lists and portals, hide-when and trigger discipline.',
-    markdown: `## 4. Layouts, Themes & UI Performance
+    title: 'Web-Native Front-End First & FileMaker Layout Discipline',
+    summary: 'Bespoke web-native user UI (mobile-ready, passkey auth) over served .fmp12 files; openFM client as legacy/developer observability; FileMaker themes, named styles and blank utility layouts.',
+    markdown: `## 4. Web-Native Front-End First & FileMaker Layout Discipline
 
-### Themes & styles
+### Default UI Architecture (Web-Native First)
+- **User-facing screens are bespoke web-native frontends** built against the served \`.fmp12\` file (hosted or local via \`openfm serve\`) using openFM's OData v4, Client API, or MCP backend — **not** FileMaker layouts.
+- Apply modern web engineering standards to every user-facing frontend:
+  - **Responsive & mobile-ready** layouts (fluid grids, touch-friendly targets, clean mobile navigation) with a deliberate, cohesive design system.
+  - **Passkey (WebAuthn) user authentication** for human sign-in, backed by server-side sessions and least-privilege \`.fmp12\` service/account boundaries (never exposing API keys or raw FileMaker credentials to browser JavaScript).
+  - **Print/PDF views** built with clean semantic HTML and \`@media print\` CSS stylesheets for invoices, statements, and reports.
+- **The openFM \`/app/\` client is a legacy compatibility surface** for clients who explicitly require FileMaker layouts. Unless the user specifies otherwise, treat FileMaker layouts inside the \`.fmp12\` file as **developer utility screens, schema/data observability views, and blank script/API context layouts** — not the primary end-user UI.
+
+### Themes & styles (for developer/legacy FileMaker layouts)
 - One custom theme per solution (or per platform: desktop / mobile / WebDirect). All objects use **named styles** from that theme.
 - **No local CSS overrides.** A red-triangle (modified) style is a defect: save it as a named style or revert it. Local overrides bloat layout CSS and slow rendering, especially in WebDirect.
 - Keep the theme small: delete unused styles; avoid gradients, image fills and shadows on list rows.
 
 ### Layout roles
-- **UI layouts** — one primary form and one list per entity, based on the entity's anchor TO.
-- **Utility / API / PSOS layouts** — blank: zero objects, zero triggers, no conditional formatting, on the anchor TO. Scripts switch to these for finds and edits: fast context switches, no trigger side effects, no record data rendered. Name them \`@API_<Anchor>\` (or similar) and hide them from the layout menu.
+- **Utility / API / PSOS layouts** — blank: zero objects, zero triggers, no conditional formatting, on the anchor TO. Scripts and backend integrations switch to these for finds and edits: fast context switches, no trigger side effects, no record data rendered. Name them \`@API_<Anchor>\` (or similar) and hide them from the layout menu.
+- **Developer observability / legacy UI layouts** — lightweight form or list layouts on the entity's anchor TO for inspecting data, testing scripts, or supporting legacy FileMaker client users when explicitly requested.
 - Never use a UI layout as a script's working context.
 
 ### Lists & portals
@@ -263,6 +271,7 @@ Topics: ${TOPIC_ORDER.map((t) => `\`${t}\``).join(', ')}. Each is available as \
 - UUID primary keys, \`id_*\`/\`_fk_*\` foreign keys, four audit fields on every table.
 - No unstored calculations in relationship keys, sorts, finds or portal filters; no \`ExecuteSQL\` against tables with open records.
 - One theme, named styles, no local CSS overrides; blank utility layouts for scripts.
+- Web-native frontend first: build bespoke, mobile-ready, passkey-authenticated web UIs over served \`.fmp12\` files; reserve the openFM \`/app/\` client for legacy needs and developer observability/utility screens unless specified otherwise.
 - Least privilege: \`[Guest]\` off, \`[Full Access]\` never for staff, extended privileges per channel, no hardcoded credentials.
 - Design changes: verify → preview → atomic apply (\`transactionId\` + \`expectedGeneration\`) → verify.
 `;

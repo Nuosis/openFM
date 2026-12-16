@@ -47,7 +47,7 @@ const MUST = {
   'anchor-buoy': ['Anchor', 'Buoy', 'ANCHOR__Child', 'ANCHOR_Child__Grandchild', 'one table occurrence group', 'Never cross-connect', 'selector/connector', 'utility', 'spiderweb', 'cycle'],
   scripting: ['< 500', '150', 'Single responsibility', 'JSONSetElement', 'JSONGetElement', '"ok"', '"error"', '"code"', '"data"', 'Controller', 'PSOS', 'Set Error Capture [ On ]', 'Get ( LastError )', 'Open Transaction', 'Commit Transaction', 'Revert Transaction', 'card', '$local', '$$GLOBAL', 'magic IDs'],
   schema: ['Get ( UUID )', 'Get ( UUIDNumber )', '_fk_', 'id_', 'CreationTimestamp', 'CreatedBy', 'ModificationTimestamp', 'ModifiedBy', 'Narrow base tables', 'Minimal', 'All', 'Unstored calculations', 'portal filters', 'ExecuteSQL', 'open'],
-  layouts: ['theme', 'named styles', 'local CSS overrides', 'blank', 'zero objects, zero triggers', 'portal', 'Hide object when', 'conditional', 'Layout-level', 'object-level'],
+  layouts: ['web-native', 'mobile-ready', 'Passkey', 'legacy', 'observability', 'theme', 'named styles', 'local CSS overrides', 'blank', 'zero objects, zero triggers', 'portal', 'Hide object when', 'conditional', 'Layout-level', 'object-level'],
   security: ['least privilege', 'per-table', 'per-field', '[Guest]', '[Full Access]', 'fmapp', 'fmwebdirect', 'fmrest', 'fmodata', 'integration', 'Never hardcode credentials'],
   'change-control': ['analyze_solution', 'verify_design_state', 'preview_design_transaction', 'apply_design_transaction', 'transactionId', 'expectedGeneration', 'idempotent', 'stale-generation'],
 };
