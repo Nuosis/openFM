@@ -184,6 +184,7 @@ function samePrincipalBaseline(prev: Principal, next: Principal): boolean {
   return prev.accountId === next.accountId
     && prev.privilegeSetId === next.privilegeSetId
     && prev.devOverride === next.devOverride
+    && Boolean(prev.localFileAccess) === Boolean(next.localFileAccess)
     && JSON.stringify(prev.profile) === JSON.stringify(next.profile)
     && JSON.stringify(prev.layouts ?? null) === JSON.stringify(next.layouts ?? null);
 }
@@ -212,7 +213,7 @@ function clientSignIn(s: Shared, req: IncomingMessage, database: string, creds: 
     throw e;
   }
   try {
-    const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true });
+    const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true, localFileAccess: cfg.localFileAccess === true });
     ctx.generation = lease.snapshot.generation.seq;
     if (!r.ok) {
       ctx.account = r.accountId === undefined ? undefined : s.logs.id('account', cfg.name.toLowerCase(), r.accountId);
@@ -516,7 +517,7 @@ export class ClientRouter {
         }
         checkedAny = true;
         try {
-          const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true });
+          const r = authenticate(lease.snapshot, creds, { channel: 'client', devGrantClientToFullAccess: cfg.devGrantClientToFullAccess === true, localFileAccess: cfg.localFileAccess === true });
           if (r.ok) {
             accessible.push({ name: cfg.name });
           } else {

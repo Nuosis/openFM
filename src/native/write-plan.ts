@@ -2275,6 +2275,7 @@ function planDelete(
     privilegeSetId: principal.privilegeSetId,
     profile: { kind: authProfile.kind, raw: authProfile.raw },
     devOverride: principal.devOverride,
+    ...(principal.localFileAccess === true ? { localFileAccess: true } : {}),
     channel: principal.channel,
     ...(principal.layouts ? { layouts: { ...principal.layouts } } : {}),
   });
@@ -5873,6 +5874,7 @@ export function planWrite(
     privilegeSetId: principal.privilegeSetId,
     profile: { kind: auth.profile.kind, raw: auth.profile.raw },
     devOverride: principal.devOverride,
+    ...(principal.localFileAccess === true ? { localFileAccess: true } : {}),
     channel: principal.channel,
     ...(principal.layouts ? { layouts: { ...principal.layouts } } : {}),
   });

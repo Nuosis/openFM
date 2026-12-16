@@ -2,6 +2,7 @@
 /fixtures/
 /runtime/
 *.fmp12
+!assets/templates/blank.fmp12
 *.fp7
 *.dmg
 *.tar.gz

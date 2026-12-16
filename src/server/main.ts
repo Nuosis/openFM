@@ -17,6 +17,7 @@ import { PortalRouter } from '../portal/router.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
 import { loadConfig } from './config.ts';
+import { buildLocalFileConfig, type LocalServeBootstrap } from './local-config.ts';
 import { Logs } from './logs.ts';
 import { tlsOptions } from './tls.ts';
 
@@ -24,10 +25,29 @@ const arg = (name: string) => {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : undefined;
 };
-const configPath = resolve(arg('--config') ?? 'runtime/config.json');
+const hasFlag = (name: string) => process.argv.includes(name);
+const fileTarget = arg('--file') ?? arg('--dir');
+let configPath: string;
 let config;
+let localBootstrap: LocalServeBootstrap | undefined;
 try {
-  config = loadConfig(configPath);
+  if (fileTarget) {
+    const portRaw = arg('--port');
+    const port = portRaw !== undefined ? Number(portRaw) : undefined;
+    localBootstrap = buildLocalFileConfig({
+      targetPath: fileTarget,
+      host: arg('--host'),
+      port,
+      readOnly: hasFlag('--read-only'),
+      dbName: arg('--name'),
+      stateDir: arg('--state-dir'),
+    });
+    config = localBootstrap.config;
+    configPath = localBootstrap.configPath;
+  } else {
+    configPath = resolve(arg('--config') ?? 'runtime/config.json');
+    config = loadConfig(configPath);
+  }
 } catch (e) {
   console.error(`fm-rebuild: ${(e as Error).message}`);
   process.exit(1);
@@ -103,6 +123,15 @@ server.on('tlsClientError', () => logs.event('tls.client-error', {}));
 server.listen(config.listen.port, config.listen.host, () => {
   logs.event('server.listening', { host: config.listen.host, port: config.listen.port, databases: host.status().map((s) => ({ db: logs.id('db', s.name.toLowerCase()), generation: s.generation, refused: s.refused })) });
   console.log(`fm-rebuild listening on https://${config.listen.host}:${config.listen.port}/fmi/odata/v4 (${host.status().map((s) => `${s.name}${s.refused ? ` REFUSED:${s.refused}` : ''}`).join(', ')})`);
+  if (localBootstrap) {
+    const base = `https://${config.listen.host.includes(':') ? `[${config.listen.host}]` : config.listen.host}:${config.listen.port}`;
+    const dbNames = localBootstrap.databases.map((d) => d.name).join(', ');
+    console.log(`openFM local mode: ${dbNames}`);
+    console.log(`  PWA:   ${base}/app/`);
+    console.log(`  MCP:   ${base}/mcp`);
+    console.log(`  OData: ${base}/fmi/odata/v4`);
+    console.log(`  CA:    ${localBootstrap.caPath}`);
+  }
 });
 
 const stop = (signal: string) => {

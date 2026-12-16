@@ -100,6 +100,7 @@ export function loadConfig(path: string): ServerConfig {
   if (!raw.listen || !raw.tls || !raw.logs || !raw.hostingRoot || !Array.isArray(raw.databases)) fail(path, 'listen, tls, logs, hostingRoot and databases are required');
   const host = raw.listen.host;
   if (typeof host !== 'string' || !(isIP(host) || host === 'localhost')) fail(path, 'listen.host must be an IP address (or localhost)');
+  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
   if (!Number.isInteger(raw.listen.port) || raw.listen.port < 1 || raw.listen.port > 65535) fail(path, 'listen.port must be 1-65535');
   if (raw.listen.publicOrigin !== undefined) raw.listen.publicOrigin = publicOrigin(path, raw.listen.publicOrigin);
   if (typeof raw.tls.cert !== 'string' || typeof raw.tls.key !== 'string') fail(path, 'tls.cert and tls.key are required: the service is HTTPS-only');
@@ -110,6 +111,8 @@ export function loadConfig(path: string): ServerConfig {
     if ('closed' in db && typeof db.closed !== 'boolean') fail(path, `${db.name}: closed must be the boolean true or false`);
     if ('devGrantClientToFullAccess' in db && typeof db.devGrantClientToFullAccess !== 'boolean') fail(path, `${db.name}: devGrantClientToFullAccess must be the boolean true or false`);
     if ('devGrantFmodataToFullAccess' in db && typeof db.devGrantFmodataToFullAccess !== 'boolean') fail(path, `${db.name}: devGrantFmodataToFullAccess must be the boolean true or false`);
+    if ('localFileAccess' in db && typeof db.localFileAccess !== 'boolean') fail(path, `${db.name}: localFileAccess must be the boolean true or false`);
+    if (db.localFileAccess === true && !loopback) fail(path, `${db.name}: localFileAccess is only permitted on loopback listen hosts (127.0.0.1, ::1, localhost)`);
   }
   const limits = { ...DEFAULT_LIMITS, ...(raw.limits ?? {}) };
   for (const [k, v] of Object.entries(limits)) if (!Number.isInteger(v) || (v as number) < 1) fail(path, `limits.${k} must be a positive integer`);
@@ -229,6 +232,7 @@ export function saveConfigDatabases(configPath: string, databases: DatabaseConfi
     ...(d.closed === true ? { closed: true } : {}),
     ...(d.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: d.devGrantFmodataToFullAccess } : {}),
     ...(d.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: d.devGrantClientToFullAccess } : {}),
+    ...(d.localFileAccess !== undefined ? { localFileAccess: d.localFileAccess } : {}),
   }));
 
   const realParent = realpathSync(parentDir);

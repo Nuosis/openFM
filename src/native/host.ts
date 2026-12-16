@@ -133,6 +133,11 @@ export interface DatabaseConfig {
    * audited per sign-in. Intended only for the configured public copies (Charts, Flicks).
    */
   devGrantClientToFullAccess?: boolean;
+  /**
+   * Local unhosted file mode (loopback listener only): authenticate native accounts and enforce all native
+   * privilege-set/table/field/record rules without requiring network-sharing extended privileges (fmapp/fmwebdirect/fmodata).
+   */
+  localFileAccess?: boolean;
 }
 
 export interface HostConfig {
@@ -156,6 +161,7 @@ export interface AdminDatabaseStatus {
   readonly refusedMessage?: string;
   readonly devGrantFmodataToFullAccess?: boolean;
   readonly devGrantClientToFullAccess?: boolean;
+  readonly localFileAccess?: boolean;
 }
 
 interface Hosted {
@@ -167,6 +173,7 @@ interface Hosted {
   closing?: boolean;
   readonly devGrantFmodataToFullAccess: boolean | undefined;
   readonly devGrantClientToFullAccess: boolean | undefined;
+  readonly localFileAccess: boolean | undefined;
   path: string;
   parentDir: string;
   parentId: { readonly dev: number; readonly ino: number };
@@ -435,6 +442,7 @@ function cloneDatabaseConfig(h: Hosted): DatabaseConfig {
     ...(h.closed ? { closed: true } : {}),
     ...(h.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess } : {}),
     ...(h.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: h.devGrantClientToFullAccess } : {}),
+    ...(h.localFileAccess !== undefined ? { localFileAccess: h.localFileAccess } : {}),
   };
 }
 
@@ -456,6 +464,7 @@ function toAdminDatabaseStatus(h: Hosted): AdminDatabaseStatus {
     ...(h.refused ? { refusedCode: h.refused.code, refusedMessage: h.refused.message } : {}),
     ...(h.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess } : {}),
     ...(h.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: h.devGrantClientToFullAccess } : {}),
+    ...(h.localFileAccess !== undefined ? { localFileAccess: h.localFileAccess } : {}),
   };
 }
 
@@ -1173,6 +1182,7 @@ export class Host {
       const dbClosed = db.closed === true;
       const devClient = db.devGrantClientToFullAccess;
       const devOdata = db.devGrantFmodataToFullAccess;
+      const localFileAccess = db.localFileAccess;
       if (typeof dbName !== 'string' || !/^[^/\\\x00-\x1f]{1,100}$/.test(dbName) || dbName.startsWith('.') || dbName.startsWith('$')) {
         throw new NativeError('config', `invalid database name ${JSON.stringify(dbName)}`);
       }
@@ -1187,6 +1197,9 @@ export class Host {
       }
       if (devOdata !== undefined && typeof devOdata !== 'boolean') {
         throw new NativeError('config', `${dbName}: devGrantFmodataToFullAccess must be true or false (got ${JSON.stringify(devOdata)})`);
+      }
+      if (localFileAccess !== undefined && typeof localFileAccess !== 'boolean') {
+        throw new NativeError('config', `${dbName}: localFileAccess must be true or false (got ${JSON.stringify(localFileAccess)})`);
       }
       const key = dbName.toLowerCase();
       if (names.has(key)) throw new NativeError('config', `duplicate database name ${dbName}`);
@@ -1211,6 +1224,7 @@ export class Host {
         closed: dbClosed,
         devGrantFmodataToFullAccess: devOdata,
         devGrantClientToFullAccess: devClient,
+        localFileAccess,
         path: resolvedPath,
         parentDir,
         parentId: Object.freeze({ dev: parentStat.dev, ino: parentStat.ino }),
@@ -1378,7 +1392,8 @@ export class Host {
       h.clonePath = clone;
       h.expectedOpenSha256 = undefined;
       h.refused = undefined;
-      this.#event('host.open', { db: h.name, generation: gen.seq, sha256, size: gen.size, devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess === true });
+      this.#event('host.open', { db: h.name, generation: gen.seq, sha256, size: gen.size, devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess === true, localFileAccess: h.localFileAccess === true });
+      if (h.localFileAccess === true) this.#event('policy.local-file-access', { db: h.name, note: 'local unhosted file access enabled on loopback (network extended privileges not required; native account and privilege-set rules enforced)' });
       if (h.devGrantClientToFullAccess === true) this.#event('policy.dev-override', { db: h.name, override: 'fmwebdirect/fmapp granted to [Full Access] for the client channel (development only; FileMaker would refuse)' });
       if (h.devGrantFmodataToFullAccess === true) this.#event('policy.dev-override', { db: h.name, override: 'fmodata granted to [Full Access] (development only; FileMaker Server would refuse)' });
     } catch (e) {
@@ -2242,6 +2257,7 @@ export class Host {
         closed: !shouldOpen,
         devGrantFmodataToFullAccess: cfg.devGrantFmodataToFullAccess,
         devGrantClientToFullAccess: cfg.devGrantClientToFullAccess,
+        localFileAccess: cfg.localFileAccess,
         path: validatedPath,
         parentDir: dirname(validatedPath),
         parentId: this.#rootId,
@@ -2461,6 +2477,7 @@ const ALLOWED_PRINCIPAL_KEYS = new Set([
   'privilegeSetName',
   'profile',
   'devOverride',
+  'localFileAccess',
   'channel',
   'layouts',
 ]);
@@ -3500,7 +3517,7 @@ export async function stageTransaction(
         }
 
         const extraPrincipalKey = findUnexpectedKey(captured.principal, ALLOWED_PRINCIPAL_KEYS);
-        if (extraPrincipalKey !== undefined) {
+        if (extraPrincipalKey !== undefined || (captured.principal.localFileAccess !== undefined && typeof captured.principal.localFileAccess !== 'boolean')) {
           return failStage('stage-refused', 'evidence-refusal', 'unsupported-principal-field', {
             profileId: plan.profileId,
             tableId: plan.binding.tableId,
@@ -3945,7 +3962,7 @@ export async function transact(
         const reconcileByReceiptVersion = rawReconcile === true;
         const allowSplit = rawKind === 'delete' ? (rawAllowSplit ?? false) : (rawAllowSplit ?? true);
 
-        if (findUnexpectedKey(captured.principal, ALLOWED_PRINCIPAL_KEYS) !== undefined) {
+        if (findUnexpectedKey(captured.principal, ALLOWED_PRINCIPAL_KEYS) !== undefined || (captured.principal.localFileAccess !== undefined && typeof captured.principal.localFileAccess !== 'boolean')) {
           return failTransact('tx-refused', 'evidence-refusal', 'unsupported-principal-field', {
             transactionId: txId,
             profileId: opDefaultProfile,

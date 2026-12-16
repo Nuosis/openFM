@@ -164,9 +164,10 @@ export function reconcilePrincipalAfterSecurityChange(
   }
 
   const devOverride = principal.devOverride && privilegeSetId === 1;
+  const localFileAccess = principal.localFileAccess === true;
   if (principal.channel === 'client') {
     const extOk = ['fmwebdirect', 'fmapp'].some((k) => extendedPrivilege(afterSec.extendedPrivileges, k, privilegeSetId).granted);
-    if (!extOk && !devOverride) return { ok: false, reason: 'client-extended-privilege-revoked' };
+    if (!extOk && !devOverride && !localFileAccess) return { ok: false, reason: 'client-extended-privilege-revoked' };
   }
 
   const profile = recordProfile(set, afterSnap);

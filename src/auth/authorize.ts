@@ -102,6 +102,9 @@ export function authorizeWritePolicy(
   if (principal.devOverride !== false) {
     return { effect: 'deny', reason: 'dev-override-not-permitted-for-write' };
   }
+  if (principal.localFileAccess !== undefined && typeof principal.localFileAccess !== 'boolean') {
+    return { effect: 'deny', reason: 'malformed-local-file-access' };
+  }
   if (!Number.isInteger(principal.accountId) || principal.accountId <= 0 || !Number.isInteger(principal.privilegeSetId) || principal.privilegeSetId <= 0) {
     return { effect: 'deny', reason: 'malformed-principal-identity' };
   }
@@ -126,17 +129,20 @@ export function authorizeWritePolicy(
     return { effect: 'unsupported', reason: 'unsupported-write-policy:principal-profile-mismatch', raw: carried?.raw };
   }
 
-  // Require native channel extended privilege (status 0101 with privilegeSetId in member list); no dev override.
-  if (principal.channel === 'odata') {
-    const ext = extendedPrivilege(sec.extendedPrivileges, 'fmodata', principal.privilegeSetId);
-    if (!ext.granted) {
-      return { effect: 'deny', reason: `native-fmodata-not-granted:${ext.reason}` };
-    }
-  } else {
-    const webd = extendedPrivilege(sec.extendedPrivileges, 'fmwebdirect', principal.privilegeSetId);
-    const app = webd.granted ? webd : extendedPrivilege(sec.extendedPrivileges, 'fmapp', principal.privilegeSetId);
-    if (!app.granted) {
-      return { effect: 'deny', reason: `native-client-ext-not-granted:${app.reason}` };
+  // Require native channel extended privilege (status 0101 with privilegeSetId in member list) unless in loopback
+  // local-file mode; no dev override is ever permitted for writes.
+  if (principal.localFileAccess !== true) {
+    if (principal.channel === 'odata') {
+      const ext = extendedPrivilege(sec.extendedPrivileges, 'fmodata', principal.privilegeSetId);
+      if (!ext.granted) {
+        return { effect: 'deny', reason: `native-fmodata-not-granted:${ext.reason}` };
+      }
+    } else {
+      const webd = extendedPrivilege(sec.extendedPrivileges, 'fmwebdirect', principal.privilegeSetId);
+      const app = webd.granted ? webd : extendedPrivilege(sec.extendedPrivileges, 'fmapp', principal.privilegeSetId);
+      if (!app.granted) {
+        return { effect: 'deny', reason: `native-client-ext-not-granted:${app.reason}` };
+      }
     }
   }
 

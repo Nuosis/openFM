@@ -25,6 +25,38 @@ def _parse_json_arg(raw: str, label: str) -> Any:
         raise SystemExit(f"Invalid JSON for {label}: {err}") from None
 
 
+def _resolve_repo(explicit_repo: str | None) -> Path:
+    candidates: list[Path] = []
+    if explicit_repo:
+        candidates.append(Path(explicit_repo).expanduser().resolve())
+    env_repo = os.environ.get("OPENFM_REPO")
+    if env_repo:
+        candidates.append(Path(env_repo).expanduser().resolve())
+    candidates.append(Path.cwd().resolve())
+    # Editable install inside <repo>/cli/src/openfm_cli/cli.py
+    pkg_parent = Path(__file__).resolve().parents[3]
+    candidates.append(pkg_parent)
+    for c in candidates:
+        if (c / "src" / "server" / "main.ts").is_file():
+            return c
+    return Path(explicit_repo or ".").expanduser().resolve()
+
+
+def _default_ca_file(url: str, explicit_ca: str | None, insecure: bool) -> str | None:
+    if insecure or explicit_ca:
+        return explicit_ca
+    env_ca = os.environ.get("OPENFM_CA")
+    if env_ca:
+        return env_ca
+    lower = url.lower()
+    if lower.startswith("https://127.0.0.1") or lower.startswith("https://localhost") or lower.startswith("https://[::1]"):
+        state_dir = os.environ.get("OPENFM_LOCAL_STATE_DIR")
+        ca = (Path(state_dir).expanduser() if state_dir else Path.home() / ".openfm" / "local") / "tls" / "ca.pem"
+        if ca.is_file():
+            return str(ca)
+    return None
+
+
 def _make_client(args: argparse.Namespace) -> OpenFMClient:
     url = args.url or os.environ.get("OPENFM_URL") or "https://127.0.0.1:7443"
     db = args.database or os.environ.get("OPENFM_DB")
@@ -39,7 +71,7 @@ def _make_client(args: argparse.Namespace) -> OpenFMClient:
             password = getpass.getpass(f"Password for {account}@{db}: ")
         else:
             password = ""
-    ca_file = args.ca or os.environ.get("OPENFM_CA")
+    ca_file = _default_ca_file(url, args.ca, bool(args.insecure))
     return OpenFMClient(
         base_url=url,
         database=db,
@@ -59,7 +91,7 @@ def _emit(data: Any) -> None:
 
 def _make_admin_client(args: argparse.Namespace) -> OpenFMAdminClient:
     url = args.url or os.environ.get("OPENFM_URL") or "https://127.0.0.1:7443"
-    ca_file = args.ca or os.environ.get("OPENFM_CA")
+    ca_file = _default_ca_file(url, args.ca, bool(args.insecure))
     token = getattr(args, "admin_token", None) or os.environ.get("OPENFM_ADMIN_TOKEN")
     if not token and getattr(args, "token_file", None):
         tf = Path(args.token_file)
@@ -182,15 +214,70 @@ def _cmd_admin(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    repo = Path(args.repo).resolve()
+    repo = _resolve_repo(args.repo)
     entry = repo / "src" / "server" / "main.ts"
     build = repo / "ops" / "client" / "build.mjs"
     if not entry.exists():
         raise SystemExit(f"Could not find openFM server at {entry}. Pass --repo <path-to-openFM>.")
     if not args.no_build and build.exists():
         subprocess.run(["node", "--no-warnings", str(build)], cwd=repo, check=True)
-    cmd = ["node", "--no-warnings", str(entry), "--config", str(Path(args.config).resolve())]
+    target = getattr(args, "target", None) or getattr(args, "file", None)
+    if target:
+        cmd = ["node", "--no-warnings", str(entry), "--file", str(Path(target).expanduser().resolve())]
+        if getattr(args, "port", None) is not None:
+            cmd.extend(["--port", str(args.port)])
+        if getattr(args, "host", None):
+            cmd.extend(["--host", args.host])
+        if getattr(args, "read_only", False):
+            cmd.append("--read-only")
+        if getattr(args, "name", None):
+            cmd.extend(["--name", args.name])
+        if getattr(args, "state_dir", None):
+            cmd.extend(["--state-dir", str(Path(args.state_dir).expanduser().resolve())])
+    else:
+        cmd = ["node", "--no-warnings", str(entry), "--config", str(Path(args.config).expanduser().resolve())]
     return subprocess.call(cmd, cwd=repo)
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    repo = _resolve_repo(args.repo)
+    entry = repo / "src" / "server" / "new-file.ts"
+    if not entry.exists():
+        raise SystemExit(f"Could not find openFM new-file tool at {entry}. Pass --repo <path-to-openFM>.")
+    out_path = str(Path(args.output).expanduser().resolve())
+    cmd = ["node", "--no-warnings", str(entry), out_path]
+    if args.table:
+        cmd.extend(["--table", args.table])
+    if args.force:
+        cmd.append("--force")
+    proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+    if proc.returncode != 0:
+        if proc.stderr:
+            print(proc.stderr.strip(), file=sys.stderr)
+        return proc.returncode
+    created_path = out_path
+    try:
+        info = json.loads(proc.stdout)
+        created_path = str(info.get("path", out_path))
+        _emit(info)
+    except json.JSONDecodeError:
+        if proc.stdout:
+            print(proc.stdout.strip())
+    if args.serve:
+        serve_args = argparse.Namespace(
+            repo=str(repo),
+            target=created_path,
+            file=None,
+            config=None,
+            port=args.port,
+            host=args.host,
+            read_only=False,
+            name=None,
+            state_dir=args.state_dir,
+            no_build=args.no_build,
+        )
+        return _cmd_serve(serve_args)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -209,10 +296,29 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # serve
-    sp_serve = sub.add_parser("serve", help="Build the PWA client and launch a local openFM server")
-    sp_serve.add_argument("--repo", default=".", help="Path to openFM repository checkout (default: .)")
-    sp_serve.add_argument("--config", default="runtime/config.json", help="Path to server config JSON")
+    sp_serve = sub.add_parser("serve", help="Build the PWA client and launch a local openFM server (supports a local .fmp12 file, directory, or --config)")
+    sp_serve.add_argument("target", nargs="?", help="Optional path to a local unhosted .fmp12 file or directory of .fmp12 files (zero-config loopback mode)")
+    sp_serve.add_argument("--file", help="Path to a local unhosted .fmp12 file or directory (alias for positional target)")
+    sp_serve.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
+    sp_serve.add_argument("--config", default="runtime/config.json", help="Path to server config JSON (used when no local file/dir target is given)")
+    sp_serve.add_argument("--port", type=int, help="Loopback HTTPS port for local file mode (default: 7443)")
+    sp_serve.add_argument("--host", help="Loopback host for local file mode (default: 127.0.0.1)")
+    sp_serve.add_argument("--name", help="Database name override when serving a single local .fmp12 file")
+    sp_serve.add_argument("--read-only", action="store_true", help="Serve local file(s) in read-only mode")
+    sp_serve.add_argument("--state-dir", help="State directory for local TLS certs and logs (default: ~/.openfm/local)")
     sp_serve.add_argument("--no-build", action="store_true", help="Skip rebuilding the browser PWA before starting")
+
+    # new
+    sp_new = sub.add_parser("new", help="Create a new blank, valid native .fmp12 file")
+    sp_new.add_argument("output", help="Destination path for the new .fmp12 file (e.g. ./MyApp.fmp12)")
+    sp_new.add_argument("--table", help="Starter base table and layout name (default: Main)")
+    sp_new.add_argument("--force", "-f", action="store_true", help="Overwrite destination file if it already exists")
+    sp_new.add_argument("--serve", action="store_true", help="Immediately serve the newly created file with openfm serve")
+    sp_new.add_argument("--port", type=int, help="Loopback HTTPS port when using --serve (default: 7443)")
+    sp_new.add_argument("--host", help="Loopback host when using --serve (default: 127.0.0.1)")
+    sp_new.add_argument("--state-dir", help="State directory for local TLS certs and logs when using --serve")
+    sp_new.add_argument("--no-build", action="store_true", help="Skip rebuilding the browser PWA when using --serve")
+    sp_new.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
 
     # capabilities / schema / layouts / scripts
     sub.add_parser("capabilities", help="Inspect server and principal capabilities")
@@ -371,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         return _cmd_serve(args)
+    if args.command == "new":
+        return _cmd_new(args)
     if args.command == "admin":
         return _cmd_admin(args)
 

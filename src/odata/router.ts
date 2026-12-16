@@ -232,7 +232,7 @@ export class Router {
       throw fms.locked();
     }
     const cfg = this.host.config(db);
-    const result = authenticate(snapshot, creds, { devGrantFmodataToFullAccess: cfg?.devGrantFmodataToFullAccess === true });
+    const result = authenticate(snapshot, creds, { devGrantFmodataToFullAccess: cfg?.devGrantFmodataToFullAccess === true, localFileAccess: cfg?.localFileAccess === true });
     if (!result.ok) {
       const account = result.accountId === undefined ? undefined : this.logs.id('account', db.toLowerCase(), result.accountId);
       ctx.account = account;
@@ -612,7 +612,7 @@ export class Router {
       try {
         const lockKey = lockoutKey(this.logs.id('db', db.name.toLowerCase()), resolveAccount(lease.snapshot, h.creds.account));
         if (lockKey && this.lockout.locked(lockKey)) continue;
-        const r = authenticate(lease.snapshot, h.creds, { devGrantFmodataToFullAccess: db.devGrantFmodataToFullAccess === true });
+        const r = authenticate(lease.snapshot, h.creds, { devGrantFmodataToFullAccess: db.devGrantFmodataToFullAccess === true, localFileAccess: db.localFileAccess === true });
         this.logs.audit({ requestId: ctx.requestId, db: this.logs.id('db', db.name.toLowerCase()), stage: 'authenticate', decision: r.ok ? 'allow' : 'deny', reason: r.ok ? 'service-root' : `${r.reason} (${r.fmCode})`, generation: lease.snapshot.generation.seq });
         if (r.ok && lockKey) this.lockout.clear(lockKey);
         if (r.ok) value.push({ name: db.name, kind: 'EntityContainer', url: `${this.origin}${ROOT}/${encodeSet(db.name)}` });

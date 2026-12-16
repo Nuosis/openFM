@@ -53,9 +53,18 @@ export OPENFM_CA="runtime/tls/ca.pem"
 
 ## Usage Examples
 
-### Start a local openFM server & PWA
+### Create a blank `.fmp12` file and serve local unhosted files
 
 ```bash
+# Create a new blank, valid native .fmp12 file (Admin / blank password, Main table + layout)
+openfm new ./MyApp.fmp12
+# Or customize the starter table/layout name and launch immediately:
+openfm new ./MyApp.fmp12 --table Projects --serve
+
+# Serve any local unhosted .fmp12 file (or folder of .fmp12 files) with zero config:
+openfm serve ./MyApp.fmp12
+
+# Or start a server with an explicit runtime config:
 openfm serve --repo /path/to/openFM --config runtime/config.json
 ```
 

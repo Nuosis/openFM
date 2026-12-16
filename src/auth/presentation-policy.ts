@@ -117,7 +117,8 @@ export function presentationAccess(snapshot: Snapshot, principal: Principal): Ac
   // (devGrantClientToFullAccess) that sign-in records as devOverride on a [Full Access] client principal.
   const extension = ['fmwebdirect', 'fmapp'].some((k) => extendedPrivilege(sec.extendedPrivileges, k, principal.privilegeSetId).granted);
   const override = principal.devOverride && channel === 'client' && principal.privilegeSetId === 1;
-  if (!extension && !override) return { ok: false, status: 403, reason: 'no-client-extended-privilege' };
+  const localAccess = principal.localFileAccess === true && channel === 'client';
+  if (!extension && !override && !localAccess) return { ok: false, status: 403, reason: 'no-client-extended-privilege' };
   const grants = designGrants(sec.privilegeSets?.child(principal.privilegeSetId), principal.privilegeSetId, snapshot);
   if (grants.layoutView !== 'all') return { ok: false, status: 403, reason: `layout-view-denied:${grants.reason}` };
   const sessionLayouts = (principal as Principal & { layouts?: { raw?: string } }).layouts;

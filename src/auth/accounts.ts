@@ -25,6 +25,8 @@ export interface Principal {
   profile: Exclude<Profile, { kind: 'unsupported' }>;
   /** The channel's extended privilege came from a development override, not from the file. */
   devOverride: boolean;
+  /** Opened via loopback local-file mode (unhosted .fmp12): network extended privileges are not required. */
+  localFileAccess?: boolean;
   /** Channel the principal was admitted for; a principal is never reused across channels. */
   channel: Channel;
   /**
@@ -73,6 +75,8 @@ export interface AuthOptions {
   devGrantFmodataToFullAccess?: boolean;
   /** DEVELOPMENT ONLY, client channel: treat [Full Access] as having fmwebdirect/fmapp (exactly true; audited). */
   devGrantClientToFullAccess?: boolean;
+  /** Local unhosted file mode (loopback listener only): skip network-sharing extended-privilege gates. */
+  localFileAccess?: boolean;
   now?: Date;
 }
 
@@ -126,14 +130,19 @@ export function authenticate(snapshot: Snapshot, creds: Credentials, opts: AuthO
   }
   const keywords = channel === 'client' ? ['fmwebdirect', 'fmapp'] : ['fmodata'];
   const grants = keywords.map((k) => extendedPrivilege(sec.extendedPrivileges, k, privilegeSetId));
+  let localFileAccess = false;
   if (!grants.some((g) => g.granted)) {
-    const dev = channel === 'client' ? opts.devGrantClientToFullAccess === true : opts.devGrantFmodataToFullAccess === true;
-    if (dev && privilegeSetId === 1 && profile.kind === 'all-records') devOverride = true;
-    else return { ok: false, reason: grants.map((g) => (g.granted ? 'granted' : g.reason)).join('|'), fmCode: 9, accountId };
+    if (opts.localFileAccess === true) {
+      localFileAccess = true;
+    } else {
+      const dev = channel === 'client' ? opts.devGrantClientToFullAccess === true : opts.devGrantFmodataToFullAccess === true;
+      if (dev && privilegeSetId === 1 && profile.kind === 'all-records') devOverride = true;
+      else return { ok: false, reason: grants.map((g) => (g.granted ? 'granted' : g.reason)).join('|'), fmCode: 9, accountId };
+    }
   }
   const accountName = node.name ?? '';
   const privilegeSetName = set.name ?? '';
-  return { ok: true, principal: { database: snapshot.database, generation: snapshot.generation.seq, accountId, accountName, privilegeSetId, privilegeSetName, profile, devOverride, channel, ...(layouts ? { layouts } : {}) } };
+  return { ok: true, principal: { database: snapshot.database, generation: snapshot.generation.seq, accountId, accountName, privilegeSetId, privilegeSetName, profile, devOverride, ...(localFileAccess ? { localFileAccess: true } : {}), channel, ...(layouts ? { layouts } : {}) } };
 }
 
 /**
