@@ -116,8 +116,11 @@ export async function submitPullRequest(cfg: PortalGitHubConfig | undefined, inp
   const repo = resolveRepo(cfg);
   const apiBase = resolveApiBase(cfg);
   const token = resolveGitHubToken(cfg);
-  const base = (input.base || 'main').trim();
-  const prBody = `${input.body.trim()}\n\n---\n_Submitted via openFM MCP${input.reporterEmail ? ` by ${input.reporterEmail}` : ''}_`;
+  const base = 'main';
+  if (input.base && input.base.trim() !== 'main') {
+    return { submitted: false, reason: 'invalid-request', message: 'Pull requests must target base branch "main".' };
+  }
+  const prBody = `${input.body.trim()}\n\n---\n_Submitted via openFM MCP (PR-only; requires owner review/merge)${input.reporterEmail ? ` by ${input.reporterEmail}` : ''}_`;
 
   if (!token) {
     return {
@@ -125,20 +128,24 @@ export async function submitPullRequest(cfg: PortalGitHubConfig | undefined, inp
       reason: 'github-not-configured',
       repo,
       repoUrl: `https://github.com/${repo}/pulls`,
-      message: 'GitHub token is not configured on this openFM server; push a branch and open a PR at repoUrl.',
+      message: 'GitHub token is not configured on this openFM server; fork the repo and open a PR at repoUrl.',
     };
   }
 
   let head = input.head?.trim();
+  if (head && (head === 'main' || head === 'refs/heads/main')) {
+    return { submitted: false, reason: 'invalid-request', message: 'Cannot submit a pull request with head "main".' };
+  }
   if (!head) {
     if (!input.files || input.files.length === 0) {
       return {
         submitted: false,
         reason: 'invalid-request',
-        message: 'Provide either an existing head branch name or a non-empty files array to commit on a new branch.',
+        message: 'Provide either an existing head branch name (e.g. forkuser:branch) or a non-empty files array to submit via a new contrib/ PR branch.',
       };
     }
-    const slug = (input.branchName || `mcp-pr-${Date.now()}`).replace(/[^a-zA-Z0-9._/-]/g, '-').slice(0, 80);
+    const rawSlug = (input.branchName || `pr-${Date.now()}`).replace(/^contrib\//, '').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 60);
+    const slug = `contrib/${rawSlug || `pr-${Date.now()}`}`;
     // 1. Resolve base branch SHA
     const baseRef = await ghFetch(apiBase, `/repos/${repo}/git/ref/heads/${encodeURIComponent(base)}`, token);
     if (!baseRef.ok) {
