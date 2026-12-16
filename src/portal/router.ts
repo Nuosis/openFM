@@ -8,7 +8,7 @@ import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from '
 import { handleHostedFilesRequest } from './hosted-files.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
-import { isValidEmail, maskEmail, PortalStore, toPublicHost, type PortalUser } from './store.ts';
+import { isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
 import {
   createBillingPortalSession,
   createCheckoutSession,
@@ -524,6 +524,24 @@ export class PortalRouter {
           createdAt: updated.createdAt,
           updatedAt: updated.updatedAt,
         },
+      });
+    }
+
+    if (segs[0] === 'org-slug-check' && segs.length === 1 && method === 'GET') {
+      const raw = url.searchParams.get('slug') ?? '';
+      const cleaned = sanitizeOrgSlug(raw);
+      if (!isValidOrgSlug(cleaned)) {
+        return sendJson(200, {
+          slug: cleaned,
+          available: false,
+          reason: 'Must be 2-40 lowercase letters, numbers, or hyphens (not reserved)',
+        });
+      }
+      const conflict = this.store.listUsers().some((u) => u.id !== user.id && u.orgSlug?.toLowerCase() === cleaned);
+      return sendJson(200, {
+        slug: cleaned,
+        available: !conflict,
+        ...(conflict ? { reason: `"${cleaned}" is already taken` } : {}),
       });
     }
 

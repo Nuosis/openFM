@@ -627,12 +627,13 @@ ${extTabPanesHtml}
               <input id="profile-company" type="text" maxlength="100" placeholder="Optional">
             </div>
             <div class="field">
-              <label for="profile-org-slug">Org ID (App URL Slug)</label>
+              <label for="profile-org-slug">Org ID (unique URL slug)</label>
               <input id="profile-org-slug" type="text" maxlength="40" placeholder="e.g. clarity" style="font-family:var(--mono);font-size:13px;">
+              <span id="profile-org-slug-status" class="item-sub" style="min-height:16px;"></span>
             </div>
-            <div class="field">
+            <div class="field" style="grid-column:1 / -1;">
               <label for="profile-app-url-preview">Customer App URL Pattern</label>
-              <input id="profile-app-url-preview" type="text" readonly style="font-family:var(--mono);font-size:12.5px;">
+              <div id="profile-app-url-preview" class="code-box" style="padding:10px 12px;max-height:none;word-break:break-all;color:var(--muted);"></div>
             </div>
           </div>
           <div class="row-actions">
@@ -956,7 +957,9 @@ ${extTabPanesHtml}
         $('profile-name').value = currentUser.name || '';
         $('profile-company').value = currentUser.company || '';
         $('profile-org-slug').value = currentUser.orgSlug || '';
-        $('profile-app-url-preview').value = window.location.origin + '/' + (currentUser.orgSlug || '<orgid>') + '/<filename>/login';
+        $('profile-org-slug-status').textContent = '';
+        $('profile-save-btn').disabled = false;
+        $('profile-app-url-preview').textContent = window.location.origin + '/' + (currentUser.orgSlug || '<orgid>') + '/<filename>/login';
         $('profile-created').textContent = currentUser.createdAt ? ('Member since ' + currentUser.createdAt.slice(0, 10)) : '';
 
         if (passkeySupported()) {
@@ -1115,9 +1118,38 @@ ${extTabPanesHtml}
 
       // ---- Settings: Profile ----
 
+      let slugCheckTimer = null;
       $('profile-org-slug').addEventListener('input', () => {
-        const s = $('profile-org-slug').value.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-') || '<orgid>';
-        $('profile-app-url-preview').value = window.location.origin + '/' + s + '/<filename>/login';
+        const raw = $('profile-org-slug').value.trim();
+        const s = raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || '<orgid>';
+        $('profile-app-url-preview').textContent = window.location.origin + '/' + s + '/<filename>/login';
+        const stEl = $('profile-org-slug-status');
+        if (slugCheckTimer) clearTimeout(slugCheckTimer);
+        if (!raw || (currentUser && s === currentUser.orgSlug)) {
+          stEl.textContent = '';
+          stEl.style.color = 'var(--muted)';
+          $('profile-save-btn').disabled = false;
+          return;
+        }
+        stEl.textContent = 'Checking availability...';
+        stEl.style.color = 'var(--muted)';
+        slugCheckTimer = setTimeout(async () => {
+          try {
+            const res = await api('GET', '/api/portal/v1/org-slug-check?slug=' + encodeURIComponent(raw));
+            if (res.available) {
+              stEl.textContent = 'Available';
+              stEl.style.color = '#86efac';
+              $('profile-save-btn').disabled = false;
+            } else {
+              stEl.textContent = res.reason || 'Unavailable';
+              stEl.style.color = '#fecaca';
+              $('profile-save-btn').disabled = true;
+            }
+          } catch {
+            stEl.textContent = '';
+            $('profile-save-btn').disabled = false;
+          }
+        }, 250);
       });
 
       $('profile-form').addEventListener('submit', async (ev) => {
