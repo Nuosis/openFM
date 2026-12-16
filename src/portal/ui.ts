@@ -1,6 +1,6 @@
 // Self-contained CIG-style dark-mode Developer Portal HTML/CSS/JS (/portal/).
 // Passwordless email magic link + WebAuthn passkey sign-in, free local CLI copy-paste kit,
-// paid $100/seat API key + downloadable Skill/Setup kit, auto-saved hosts + optional encrypted creds,
+// paid API key + downloadable Skill/Setup kit, auto-saved hosts + optional encrypted creds,
 // and one-click /app/ client launch.
 
 export function renderPortalHtml(): string {
@@ -266,14 +266,14 @@ export function renderPortalHtml(): string {
         <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
         <a href="https://github.com/Nuosis/openFM" target="_blank" rel="noopener" class="btn btn-outline btn-sm">GitHub Repo &amp; Issues</a>
       </div>
-      <p style="font-size:13px;">Want hosted MCP streaming for Claude Mobile, Claude.ai, and live remote FileMaker Servers without running a local server? Founding <strong>Dev Access</strong> is <strong>$100 once for life</strong> (first 1,000 paid signups), <strong>$100/year while current</strong> (#1,001&ndash;#2,000), then $100/seat/mo.</p>
+      <p style="font-size:13px;">Want to connect from your phone, tablet or computer? <a href="/#start">See current remote MCP pricing</a>.</p>
     </section>
 
     <!-- Paid Dev Tier: API Key & Downloadable Harness Kit -->
     <section id="dev-kit-card" class="card hidden">
       <div class="card-head">
         <h2>Hosted MCP API Keys &amp; Harness Kit</h2>
-        <span class="badge badge-dev">Dev Access · $100/seat/mo</span>
+        <span class="badge badge-dev">Dev Access</span>
       </div>
       <p>Generate a personal API key to stream openFM MCP directly from Claude Mobile, Claude.ai, Claude Desktop, Claude Code, Codex, or Cursor. Download the Skill and Setup file to point your coding harness at this server.</p>
 
@@ -408,7 +408,7 @@ export function renderPortalHtml(): string {
         $('user-email').textContent = currentUser.email;
         const badge = $('plan-badge');
         if (currentUser.plan === 'dev') {
-          badge.textContent = 'Dev Access · $100/mo';
+          badge.textContent = 'Dev Access';
           badge.className = 'badge badge-dev';
           $('dev-kit-card').classList.remove('hidden');
           $('free-kit-card').classList.add('hidden');

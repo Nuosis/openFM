@@ -133,7 +133,7 @@ export class AgentRouter {
         if (!portalAuth) throw new ClientError(401, 'unauthenticated', 'Invalid or revoked API key', { 'WWW-Authenticate': 'Bearer realm="fm-rebuild mcp"' });
         if (portalAuth.user.plan !== 'dev') {
           this.disposeApiKeyBinding(portalAuth.key.id);
-          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require an active Dev Access ($100/seat/mo) plan');
+          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require active Dev Access');
         }
         const entry = this.apiKeyBindings.get(portalAuth.key.id);
         if (entry) {

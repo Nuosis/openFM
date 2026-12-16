@@ -364,7 +364,7 @@ export class PortalRouter {
       }
       if (segs.length === 1 && method === 'POST') {
         if (user.plan !== 'dev') {
-          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require the Dev Access ($100/seat/mo) plan. Use the Free Local CLI kit or upgrade your account.');
+          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require Dev Access. Use the free local kit or upgrade your account.');
         }
         const body = await readJson(req, MAX_BODY).catch(() => ({} as Record<string, unknown>));
         const name = typeof body.name === 'string' ? body.name : 'Default key';

@@ -13,7 +13,7 @@ Use this skill whenever working on a FileMaker database through openFM (\`${clea
 
 ## 1. Connecting to openFM MCP
 
-### Hosted Dev Access (\`$100/seat/mo\`)
+### Hosted Dev Access
 - **MCP Endpoint:** \`${cleanOrigin}/mcp\` (Streamable HTTP, JSON-RPC 2.0)
 - **Header:** \`Authorization: Bearer <your-ofm_live-api-key>\`
 - Call \`list_saved_hosts\` to see the FileMaker Server hosts and files saved in the developer's account.
@@ -121,5 +121,5 @@ export function buildFreeLocalAgentPrompt(origin: string): string {
    export OPENFM_PASSWORD="<FileMakerPassword>"
    openfm schema
 
-6. You can also open https://127.0.0.1:7443/app/ in a browser to use the openFM PWA client, or sign in at ${cleanOrigin}/portal/ to upgrade to hosted $100/seat/mo MCP access for Claude Mobile, Claude.ai, and live remote FileMaker Servers.`;
+6. For remote MCP access, see ${cleanOrigin}/#start.`;
 }
