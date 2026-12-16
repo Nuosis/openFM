@@ -266,7 +266,7 @@ export function renderPortalHtml(): string {
         <a href="/api/portal/v1/downloads/skill" class="btn btn-outline btn-sm" download="openfm-developer-SKILL.md">Download Skill (SKILL.md)</a>
         <a href="https://github.com/Nuosis/openFM" target="_blank" rel="noopener" class="btn btn-outline btn-sm">GitHub Repo &amp; Issues</a>
       </div>
-      <p style="font-size:13px;">Want hosted MCP streaming for Claude Mobile, Claude.ai, and live remote FileMaker Servers without running a local server? Upgrade to <strong>Dev Access ($100/seat/mo)</strong>.</p>
+      <p style="font-size:13px;">Want hosted MCP streaming for Claude Mobile, Claude.ai, and live remote FileMaker Servers without running a local server? Founding <strong>Dev Access</strong> is <strong>$100 once for life</strong> (first 1,000 paid signups), <strong>$100/year while current</strong> (#1,001&ndash;#2,000), then $100/seat/mo.</p>
     </section>
 
     <!-- Paid Dev Tier: API Key & Downloadable Harness Kit -->
