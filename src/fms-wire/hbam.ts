@@ -423,9 +423,22 @@ export function compileSafeWirePlan(
     leafPutsByTarget.set(targetHex, { fullPath, targetKey, value, keyKind: edit.key.kind });
   }
 
+  const leafPuts = [...leafPutsByTarget.values()].map(({ fullPath, targetKey, value }) => ({ fullPath, targetKey, value }));
+  const deletes = [...deletesByTarget.values()];
+  for (const del of deletes) {
+    for (const put of leafPuts) {
+      if (pathStartsWith(put.fullPath, del.fullPath)) {
+        throw new FmsWireError(
+          'capability-unsupported',
+          'Remote FMS wire plan cannot delete an ancestor key after writing descendant keys in the same batch',
+        );
+      }
+    }
+  }
+
   return {
     newSubtrees: [],
-    leafPuts: [...leafPutsByTarget.values()].map(({ fullPath, targetKey, value }) => ({ fullPath, targetKey, value })),
-    deletes: [...deletesByTarget.values()],
+    leafPuts,
+    deletes,
   };
 }

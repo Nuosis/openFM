@@ -653,10 +653,25 @@ export function emitLayoutBlobEdits(
     if (!pbParse(newBlob)) {
       ctx.fail('validation-error', 'layout-blob7-corrupt', 'patched layout blob 7 failed protobuf verification');
     }
-    if (state.mode === 'inline') {
-      if (newBlob.length > 3800) {
-        ctx.fail('unsupported', 'layout-blob7-too-large', `patched layout blob 7 (${newBlob.length} bytes) exceeds inline segment limit (3800 bytes)`);
+    let promoted = false;
+    if (state.mode === 'inline' && newBlob.length > 3800) {
+      if (ctx.source.length === 0) {
+        ctx.fail(
+          'unsupported',
+          'layout-blob7-too-large',
+          `patched layout blob 7 (${newBlob.length} bytes) exceeds inline segment limit (3800 bytes); inline-to-chunked promotion is not supported on remote FMS wire`,
+        );
       }
+      if (state.inlineKind === 'kv') {
+        ctx.edits.push({ op: 'delete', path: layPath, key: { kind: 'kv', key: 7 } });
+      } else {
+        ctx.edits.push({ op: 'delete', path: layPath, key: { kind: 'segment', index: 7 } });
+      }
+      state.mode = 'chunked';
+      state.parts.clear();
+      promoted = true;
+    }
+    if (state.mode === 'inline') {
       if (state.inlineKind === 'kv' && newBlob.length <= MAX_INLINE_VALUE) {
         ctx.edits.push({ op: 'put', path: layPath, key: { kind: 'kv', key: 7 }, data: newBlob });
       } else {
@@ -701,7 +716,7 @@ export function emitLayoutBlobEdits(
           state.parts.delete(idx);
         }
       }
-      if (newBlob.length !== state.blob.length) {
+      if (promoted || newBlob.length !== state.blob.length) {
         ctx.edits.push({ op: 'put', path: blob7Path, key: { kind: 'kv', key: 0 }, data: u32be(newBlob.length) });
       }
     }

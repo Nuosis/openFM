@@ -352,6 +352,8 @@ export function checkDeleteEffects(
           return fail('unsupported-summary-field');
         }
         if (f.kind === 'calculation') {
+          // Unstored calculations carry no stored record payload or index entries to maintain on delete.
+          if (f.unstored && !f.index.value && !f.index.word) continue;
           const calcErr = checkStoredUpperField(wc, table, f);
           if (calcErr) return fail(calcErr);
           continue;
