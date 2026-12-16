@@ -266,6 +266,7 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
 
     <h2 class="section-title">Endpoints</h2>
     <ul class="endpoints">
+      <li><code>/portal/</code><span>Developer Portal &amp; Sign In</span></li>
       <li><code>/app/</code><span>Web App (PWA)</span></li>
       <li><code>/fmi/odata/v4/{db}</code><span>FileMaker OData v4 API</span></li>
       <li><code>/mcp</code><span>Model Context Protocol (JSON-RPC)</span></li>
@@ -273,7 +274,8 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     </ul>
 
     <div class="actions">
-      <a class="cta" href="/app/">Open openFM App</a>
+      <a class="cta" href="/portal/">Developer Portal</a>
+      <a class="cta" href="/app/" style="background:transparent;border:1px solid #2b3140;">Open openFM App</a>
       <a class="health-link" href="/health">/health</a>
     </div>
   </main>

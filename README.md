@@ -237,4 +237,8 @@ Vectorized brand marks and lockups live in [`assets/branding/`](assets/branding/
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+**Functional Source License, Version 1.1, MIT Future License (`FSL-1.1-MIT`)** — see [`LICENSE`](LICENSE).
+
+- **Allowed:** Free to self-host, modify, and use on internal projects, client projects, and paid consulting/development work for your customers.
+- **Not allowed:** Repackaging or offering openFM as a competing commercial product or managed service (such as competing openFM hosting or hosted openFM MCP SaaS).
+- **Future open source:** Each version automatically converts to the **MIT License** two years after publication.

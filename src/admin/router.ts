@@ -27,6 +27,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { FmpDatabase, FmpError, encryptionInfo, type BlockSource } from '../../vendor/fmp12-reader/src/index.ts';
 import type { SessionStore } from '../auth/sessions.ts';
+import type { PortalStore } from '../portal/store.ts';
 import type { Host } from '../native/host.ts';
 import { openExclusiveLocked } from '../native/platform-lock.ts';
 import { syncDirectory } from '../native/recover.ts';
@@ -97,6 +98,7 @@ export interface AdminRouterDeps {
   readonly sessions: SessionStore;
   readonly origin: string;
   readonly startedAtMs: number;
+  readonly portalStore?: PortalStore;
 }
 
 function sendAdminJson(
@@ -440,6 +442,28 @@ export class AdminRouter {
         bytes = sendAdminJson(res, 200, okBody({
           databases: this.deps.host.adminStatus(),
         }));
+        return;
+      }
+
+      // ---- Portal user management (/portal/users & /portal/users/:id) ----
+      if (subpath === '/portal/users' && method === 'GET') {
+        if (!this.deps.portalStore) throw new AdminHttpError(501, 'portal-disabled', 'Developer portal store is not enabled');
+        status = 200;
+        bytes = sendAdminJson(res, 200, okBody({ users: this.deps.portalStore.listUsers() }));
+        return;
+      }
+      if (subpath.startsWith('/portal/users/') && method === 'PATCH') {
+        if (!this.deps.portalStore) throw new AdminHttpError(501, 'portal-disabled', 'Developer portal store is not enabled');
+        const userId = decodeURIComponent(subpath.slice('/portal/users/'.length));
+        const body = await readAdminJson(req);
+        const plan = body.plan;
+        if (plan !== 'free' && plan !== 'dev') {
+          throw new AdminHttpError(400, 'invalid-parameter', 'plan must be "free" or "dev"');
+        }
+        const updated = this.deps.portalStore.setUserPlan(userId, plan);
+        if (!updated) throw new AdminHttpError(404, 'not-found', `Portal user not found: ${userId}`);
+        status = 200;
+        bytes = sendAdminJson(res, 200, okBody({ user: updated }));
         return;
       }
 

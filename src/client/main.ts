@@ -561,7 +561,11 @@ function showSignIn(file?: string, message?: string): void {
   ui.signinError.textContent = message ?? '';
   ui.signinError.hidden = !message;
   ui.signinCred.value = '';
-  if (file && !ui.serverAddress.value.trim()) {
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryHost = urlParams.get('host')?.trim();
+  if (queryHost && !ui.serverAddress.value.trim()) {
+    ui.serverAddress.value = queryHost;
+  } else if (file && !ui.serverAddress.value.trim()) {
     ui.serverAddress.value = 'openFM';
   }
   void refreshSources().then(() => {

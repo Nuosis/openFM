@@ -1,0 +1,70 @@
+// Pluggable magic-link mailer for openFM Developer Portal.
+// Supports Clarity backend send_system_mail, a generic HTTP webhook, or a local JSONL sink file for evals/dev.
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export interface PortalMailConfig {
+  clarityBackendUrl?: string;
+  clarityBackendToken?: string;
+  webhookUrl?: string;
+  sinkFile?: string;
+}
+
+export interface SendMagicLinkInput {
+  email: string;
+  verifyUrl: string;
+  token: string;
+}
+
+export async function sendMagicLinkEmail(cfg: PortalMailConfig | undefined, input: SendMagicLinkInput): Promise<{ ok: boolean; via: string; error?: string }> {
+  const subject = 'Your openFM sign-in link';
+  const text = `Sign in to openFM:\n\n${input.verifyUrl}\n\nThis link expires in 15 minutes and can only be used once.`;
+
+  if (cfg?.sinkFile) {
+    mkdirSync(dirname(cfg.sinkFile), { recursive: true });
+    appendFileSync(
+      cfg.sinkFile,
+      JSON.stringify({ email: input.email, subject, verifyUrl: input.verifyUrl, token: input.token, sentAt: new Date().toISOString() }) + '\n',
+      { mode: 0o600 },
+    );
+    return { ok: true, via: 'sink' };
+  }
+
+  const clarityUrl = cfg?.clarityBackendUrl ?? process.env.OPENFM_CLARITY_MAIL_URL;
+  const clarityToken = cfg?.clarityBackendToken ?? process.env.OPENFM_CLARITY_MAIL_TOKEN;
+  if (clarityUrl) {
+    try {
+      const res = await fetch(clarityUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(clarityToken ? { Authorization: `Bearer ${clarityToken}` } : {}),
+        },
+        body: JSON.stringify({ to: [{ email: input.email }], subject, text }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return { ok: false, via: 'clarity-backend', error: `Mail service returned HTTP ${res.status}` };
+      return { ok: true, via: 'clarity-backend' };
+    } catch (e) {
+      return { ok: false, via: 'clarity-backend', error: e instanceof Error ? e.message : 'Mail send failed' };
+    }
+  }
+
+  const webhookUrl = cfg?.webhookUrl ?? process.env.OPENFM_MAIL_WEBHOOK_URL;
+  if (webhookUrl) {
+    try {
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: input.email, subject, text, verifyUrl: input.verifyUrl }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return { ok: false, via: 'webhook', error: `Mail webhook returned HTTP ${res.status}` };
+      return { ok: true, via: 'webhook' };
+    } catch (e) {
+      return { ok: false, via: 'webhook', error: e instanceof Error ? e.message : 'Mail webhook failed' };
+    }
+  }
+
+  return { ok: false, via: 'unconfigured', error: 'Magic-link email delivery is not configured on this server' };
+}

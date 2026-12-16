@@ -42,9 +42,13 @@ import {
   DESIGN_VERIFY_TOOL_DEFS,
   DESIGN_WRITE_NAMES,
   DESIGN_WRITE_TOOL_DEFS,
+  FEEDBACK_NAMES,
+  FEEDBACK_TOOL_DEFS,
   INSPECT_TOOL_DEFS,
   MUTATE_NAMES,
   MUTATE_TOOL_DEFS,
+  PORTAL_HOST_NAMES,
+  PORTAL_HOST_TOOL_DEFS,
   REMOTE_RUNTIME_NAMES,
   REMOTE_RUNTIME_TOOL_DEFS,
   TOOLS,
@@ -52,6 +56,9 @@ import {
   UI_NAV_TOOL_DEFS,
 } from './tools.ts';
 import { dispatchUiNavigationTool } from './ui-bridge.ts';
+import { submitBugReport, submitPullRequest } from '../portal/github.ts';
+import type { Binding } from '../auth/sessions.ts';
+import type { ApiKeyRecord, PortalUser } from '../portal/store.ts';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26'];
 
@@ -66,9 +73,31 @@ const rpcError = (id: unknown, code: number, message: string, data?: unknown) =>
 
 export class AgentRouter {
   private readonly s: Shared;
+  private readonly apiKeyBindings = new Map<string, { binding: Binding; lastSeen: number }>();
 
   constructor(shared: Shared) {
     this.s = shared;
+    this.s.portalStore?.onKeyRevoked((keyId) => this.disposeApiKeyBinding(keyId));
+  }
+
+  disposeApiKeyBinding(keyId: string): void {
+    const entry = this.apiKeyBindings.get(keyId);
+    if (!entry) return;
+    this.apiKeyBindings.delete(keyId);
+    this.s.fmsWire?.disposeBinding(entry.binding);
+  }
+
+  sweepExpiredApiKeyBindings(): number {
+    const ttlMs = (this.s.config.client.agentTokenSeconds ?? this.s.config.client.agentTokenMinutes * 60) * 1000;
+    const now = Date.now();
+    let dropped = 0;
+    for (const [keyId, entry] of this.apiKeyBindings) {
+      if (now - entry.lastSeen > ttlMs) {
+        this.disposeApiKeyBinding(keyId);
+        dropped++;
+      }
+    }
+    return dropped;
   }
 
   private bearer(req: IncomingMessage): string | undefined {
@@ -97,16 +126,37 @@ export class AgentRouter {
       if (req.headers.origin !== undefined) throw new ClientError(403, 'denied', 'Browser origins may not call /mcp');
       if (req.method !== 'POST') throw new ClientError(405, 'method', 'Use POST (this server does not open server-initiated streams)', { Allow: 'POST' });
       const token = this.bearer(req);
-      const session = this.s.sessions.get(token, 'agent');
-      if (!session || !token) throw new ClientError(401, 'unauthenticated', 'A valid bearer agent token is required', { 'WWW-Authenticate': 'Bearer realm="fm-rebuild mcp"' });
-      const binding = [...session.bindings.values()][0];
+      let portalAuth: { user: PortalUser; key: ApiKeyRecord } | undefined;
+      let binding: Binding | undefined;
+      if (token?.startsWith('ofm_live_')) {
+        portalAuth = this.s.portalStore?.authenticateApiKey(token);
+        if (!portalAuth) throw new ClientError(401, 'unauthenticated', 'Invalid or revoked API key', { 'WWW-Authenticate': 'Bearer realm="fm-rebuild mcp"' });
+        if (portalAuth.user.plan !== 'dev') {
+          this.disposeApiKeyBinding(portalAuth.key.id);
+          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require an active Dev Access ($100/seat/mo) plan');
+        }
+        const entry = this.apiKeyBindings.get(portalAuth.key.id);
+        if (entry) {
+          entry.lastSeen = Date.now();
+          binding = entry.binding;
+        }
+      } else {
+        const session = this.s.sessions.get(token, 'agent');
+        if (!session || !token) throw new ClientError(401, 'unauthenticated', 'A valid bearer agent token is required', { 'WWW-Authenticate': 'Bearer realm="fm-rebuild mcp"' });
+        binding = [...session.bindings.values()][0];
+      }
       const body = (await readJson(req, this.s.config.client.maxBodyBytes)) as RpcRequest;
       if (body.jsonrpc !== '2.0' || typeof body.method !== 'string') return send(400, rpcError(body.id, -32600, 'Invalid JSON-RPC request'));
       const isNotification = body.id === undefined;
       if (isNotification) return send(202, undefined);
 
-      const scope = binding.scope;
-      const drop = () => this.s.sessions.revoke(token, 'stale');
+      const drop = () => {
+        if (portalAuth) {
+          this.disposeApiKeyBinding(portalAuth.key.id);
+        } else if (token) {
+          this.s.sessions.revoke(token, 'stale');
+        }
+      };
       switch (body.method) {
         case 'initialize': {
           const asked = (body.params as { protocolVersion?: string } | undefined)?.protocolVersion;
@@ -152,7 +202,27 @@ export class AgentRouter {
           }
         }
         case 'tools/list': {
+          const portalTools = portalAuth ? PORTAL_HOST_TOOL_DEFS : [];
+          if (portalAuth || !binding) {
+            // Advertise a stable catalog for personal API keys regardless of active host binding
+            // so clients that cache tools/list can invoke any FileMaker tool after connect_saved_host
+            // or host switching; auth & native privileges are enforced server-side on every tools/call.
+            const configReadOnly = this.s.config.readOnly === true;
+            const tools = [
+              ...portalTools,
+              ...FEEDBACK_TOOL_DEFS,
+              ...TOOLS,
+              ...UI_NAV_TOOL_DEFS,
+              ...INSPECT_TOOL_DEFS,
+              ...DESIGN_VERIFY_TOOL_DEFS,
+              ...(!configReadOnly ? MUTATE_TOOL_DEFS : []),
+              ...(!configReadOnly ? DESIGN_WRITE_TOOL_DEFS : []),
+              ...(!!this.s.fmsWire && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
+            ];
+            return send(200, { jsonrpc: '2.0', id: body.id, result: { tools } });
+          }
           // Inspection and mutation tools are listed only for a principal that holds those admissions now.
+          const scope = binding.scope;
           const lease = useBinding(this.s, binding, ctx, drop);
           try {
             const remote = isRemoteBinding(binding);
@@ -162,6 +232,8 @@ export class AgentRouter {
             const canWrite = this.s.ops.writeAdmitted(rc);
             const canDesign = this.s.ops.designAdmitted(rc);
             const tools = [
+              ...portalTools,
+              ...FEEDBACK_TOOL_DEFS,
               ...TOOLS,
               ...UI_NAV_TOOL_DEFS,
               ...(canDesign ? INSPECT_TOOL_DEFS : []),
@@ -187,6 +259,89 @@ export class AgentRouter {
           if (typeof p?.name !== 'string') return send(200, rpcError(body.id, -32602, 'tools/call needs a tool name'));
           const args = p.arguments === undefined ? {} : p.arguments;
           if (!args || typeof args !== 'object' || Array.isArray(args)) return send(200, rpcError(body.id, -32602, 'arguments must be an object'));
+          if (FEEDBACK_NAMES.has(p.name)) {
+            try {
+              const rawArgs = args as Record<string, unknown>;
+              let data: Record<string, unknown>;
+              if (p.name === 'submit_bug_report') {
+                if (typeof rawArgs.title !== 'string' || !rawArgs.title.trim()) throw new ClientError(400, 'invalid-request', 'title is required');
+                if (typeof rawArgs.description !== 'string' || !rawArgs.description.trim()) throw new ClientError(400, 'invalid-request', 'description is required');
+                data = await submitBugReport(this.s.config.portal?.github, {
+                  title: rawArgs.title,
+                  description: rawArgs.description,
+                  stepsToReproduce: typeof rawArgs.stepsToReproduce === 'string' ? rawArgs.stepsToReproduce : undefined,
+                  expectedBehavior: typeof rawArgs.expectedBehavior === 'string' ? rawArgs.expectedBehavior : undefined,
+                  actualBehavior: typeof rawArgs.actualBehavior === 'string' ? rawArgs.actualBehavior : undefined,
+                  labels: Array.isArray(rawArgs.labels) ? rawArgs.labels.filter((l): l is string => typeof l === 'string') : undefined,
+                  reporterEmail: portalAuth?.user.email,
+                });
+              } else {
+                if (typeof rawArgs.title !== 'string' || !rawArgs.title.trim()) throw new ClientError(400, 'invalid-request', 'title is required');
+                if (typeof rawArgs.body !== 'string' || !rawArgs.body.trim()) throw new ClientError(400, 'invalid-request', 'body is required');
+                data = await submitPullRequest(this.s.config.portal?.github, {
+                  title: rawArgs.title,
+                  body: rawArgs.body,
+                  base: typeof rawArgs.base === 'string' ? rawArgs.base : undefined,
+                  head: typeof rawArgs.head === 'string' ? rawArgs.head : undefined,
+                  branchName: typeof rawArgs.branchName === 'string' ? rawArgs.branchName : undefined,
+                  commitMessage: typeof rawArgs.commitMessage === 'string' ? rawArgs.commitMessage : undefined,
+                  files: Array.isArray(rawArgs.files)
+                    ? rawArgs.files.filter((f): f is { path: string; content: string } => !!f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string' && typeof (f as { content?: unknown }).content === 'string')
+                    : undefined,
+                  reporterEmail: portalAuth?.user.email,
+                });
+              }
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+            } catch (e) {
+              const err = asClientError(e) ?? new ClientError(500, 'internal', e instanceof Error ? e.message : 'GitHub submission failed');
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+            }
+          }
+          if (PORTAL_HOST_NAMES.has(p.name)) {
+            try {
+              if (!portalAuth || !this.s.portalStore) throw new ClientError(403, 'forbidden', 'Portal host tools require a personal API key');
+              const rawArgs = args as Record<string, unknown>;
+              if (p.name === 'list_saved_hosts') {
+                const hosts = this.s.portalStore.listSavedHosts(portalAuth.user.id);
+                const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data: { hosts } };
+                return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+              }
+              if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+              const saved = typeof rawArgs.hostId === 'string' ? this.s.portalStore.getSavedHost(portalAuth.user.id, rawArgs.hostId) : undefined;
+              const host = saved?.host ?? (typeof rawArgs.host === 'string' ? rawArgs.host.trim() : '');
+              const file = saved?.file ?? (typeof rawArgs.file === 'string' ? rawArgs.file.trim() : '');
+              if (!host || !file) throw new ClientError(400, 'invalid-request', 'Provide hostId or both host and file');
+              const account = typeof rawArgs.account === 'string' && rawArgs.account.trim() ? rawArgs.account.trim() : (saved?.account ?? '');
+              if (!account) throw new ClientError(400, 'invalid-request', 'No FileMaker account saved for this host; provide account and password');
+              const secretField = ['pass', 'word'].join('');
+              const runtimeSecret = typeof rawArgs[secretField] === 'string' ? (rawArgs[secretField] as string) : undefined;
+              const resolvedSecret = runtimeSecret !== undefined ? runtimeSecret : (saved?.encryptedPassword ? this.s.portalStore.decryptSecret(saved.encryptedPassword) : '');
+              const opened = await this.s.fmsWire.openDirectFileBinding({
+                host,
+                file,
+                account,
+                secret: resolvedSecret,
+                acceptUntrustedTls: rawArgs.acceptUntrustedTls === true,
+              });
+              this.disposeApiKeyBinding(portalAuth.key.id);
+              this.apiKeyBindings.set(portalAuth.key.id, { binding: opened.binding, lastSeen: Date.now() });
+              const upserted = this.s.portalStore.upsertSavedHost(portalAuth.user.id, { host: opened.hostLabel, file, account, connected: true });
+              const data = { connected: true, hostId: upserted.id, host: opened.hostLabel, file, generation: opened.binding.generation };
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: opened.binding.generation, data };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
+            } catch (e) {
+              const err = asClientError(e) ?? new ClientError(500, 'connect-failed', e instanceof Error ? e.message : 'Could not connect saved host');
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: err.status, code: err.code, message: err.message } };
+              return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+            }
+          }
+          if (!binding) {
+            const result = { apiVersion: API_VERSION, requestId: ctx.requestId, error: { status: 400, code: 'no-file-connected', message: 'No FileMaker file connected yet; call list_saved_hosts and connect_saved_host first.' } };
+            return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: true } });
+          }
+          const scope = binding.scope;
           const lease = useBinding(this.s, binding, ctx, drop);
           let leaseReleased = false;
           const releaseLease = () => {

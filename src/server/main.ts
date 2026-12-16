@@ -12,6 +12,8 @@ import { ReadOperations } from '../client-api/read-adapter.ts';
 import { sessionGlobals } from '../read/session-globals.ts';
 import { UiNavigationBridge } from '../agent/ui-bridge.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
+import { PortalStore } from '../portal/store.ts';
+import { PortalRouter } from '../portal/router.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
 import { loadConfig } from './config.ts';
@@ -61,18 +63,24 @@ const sessions = new SessionStore({ idleMs: (config.client.sessionIdleSeconds ??
   logs.event('client.binding-disposed', { db: binding.dbId, reason: why });
 });
 const fmsWire = new FmsWireSource(config.fmsWire, () => sessions.sweepExpired());
-const sessionSweepTimer = setInterval(() => sessions.sweepExpired(), 30_000);
+const sessionSweepTimer = setInterval(() => {
+  sessions.sweepExpired();
+  agent.sweepExpiredApiKeyBindings();
+}, 30_000);
 sessionSweepTimer.unref();
+const portalStore = new PortalStore(config.portal!.dataFile!, config.portal!.keyFile!);
+const portal = new PortalRouter({ store: portalStore, origin, logs, mail: config.portal?.mail });
 const shared: Shared = {
   host, fmsWire, uiBridge, config, logs, ops, origin,
   sessions,
   accountLimiter: new FailureLimiter(config.limits.failuresPerMinute),
   ipLimiter: new FailureLimiter(config.limits.failuresPerMinute * 10),
+  portalStore,
 };
 const client = new ClientRouter(shared);
 const agent = new AgentRouter(shared);
 const startedAtMs = Date.now();
-const admin = new AdminRouter({ host, config, configPath, logs, sessions: shared.sessions, origin, startedAtMs });
+const admin = new AdminRouter({ host, config, configPath, logs, sessions: shared.sessions, origin, startedAtMs, portalStore });
 const adminInit = loadAdminCredentialsFile(config.admin.credentialsFile!);
 logs.event('admin.status', { initialized: adminInit.ok, ...(adminInit.ok ? {} : { reason: adminInit.reason }) });
 // One HTTPS listener: OData stays on its own router unchanged; public status/landing, Admin API, Client API, MCP and app shell are separate.
@@ -84,6 +92,7 @@ const server = createServer({ ...tlsOptions(config.tls), requestTimeout: 300_000
     : path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + '/') ? admin.handle(req, res)
     : path === CLIENT_ROOT || path.startsWith(CLIENT_ROOT + '/') ? client.handle(req, res)
     : path === '/mcp' ? agent.handle(req, res)
+    : path === '/portal' || path === '/portal/' || path.startsWith('/auth/') || path.startsWith('/api/portal/v1/') ? portal.handle(req, res)
     : path === '/app' || path.startsWith('/app/') ? serveShell(req, res, logs)
     : router.handle(req, res);
   handler.catch(() => {

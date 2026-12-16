@@ -21,6 +21,15 @@ import { dirname, join, resolve } from 'node:path';
 import type { DatabaseConfig, HostConfig } from '../native/host.ts';
 import { syncDirectory } from '../native/recover.ts';
 import { DEFAULT_FMS_WIRE_LIMITS, type FmsAllowedHostConfig, type FmsWireConfig } from '../fms-wire/types.ts';
+import type { PortalMailConfig } from '../portal/mail.ts';
+import type { PortalGitHubConfig } from '../portal/github.ts';
+
+export interface PortalConfig {
+  dataFile?: string;
+  keyFile?: string;
+  mail?: PortalMailConfig;
+  github?: PortalGitHubConfig;
+}
 
 export interface AdminConfig {
   /** Path to the 0600 scrypt admin credentials JSON file (defaults to sibling admin.json). */
@@ -55,6 +64,8 @@ export interface ServerConfig extends HostConfig {
   admin: AdminConfig;
   /** Outbound native FileMaker Server wire client (port 5003 / GIOP 1.2) policy & limits. */
   fmsWire: FmsWireConfig;
+  /** Optional developer portal, magic-link mailer, and GitHub feedback integration config. */
+  portal?: PortalConfig;
 }
 
 const DEFAULT_CLIENT: ServerConfig['client'] = { sessionIdleMinutes: 30, sessionAbsoluteMinutes: 480, agentTokenMinutes: 60, maxSessions: 1000, maxBodyBytes: 16_384, maxResponseBytes: 16 * 1024 * 1024 };
@@ -183,7 +194,15 @@ export function loadConfig(path: string): ServerConfig {
     allowPublicHosts: rawFmsWire.allowPublicHosts !== false,
     limits: fmsLimits,
   };
-  return { ...(raw as ServerConfig), limits, client, admin, fmsWire };
+  const rawPortal = (raw as { portal?: PortalConfig }).portal;
+  const portalDir = dirname(resolve(path));
+  const portal: PortalConfig = {
+    dataFile: rawPortal?.dataFile ? resolve(portalDir, rawPortal.dataFile) : join(portalDir, 'portal.json'),
+    keyFile: rawPortal?.keyFile ? resolve(portalDir, rawPortal.keyFile) : join(portalDir, 'portal.key'),
+    mail: rawPortal?.mail,
+    github: rawPortal?.github,
+  };
+  return { ...(raw as ServerConfig), limits, client, admin, fmsWire, portal };
 }
 
 /** Atomically persist the databases array into config.json, preserving all other configuration fields. */

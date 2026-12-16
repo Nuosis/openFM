@@ -1,0 +1,527 @@
+// Durable developer-portal store (users, magic links, WebAuthn passkeys, sessions, API keys, saved FMS hosts).
+// Pure Node 26 built-ins only; credentials are encrypted at rest with AES-256-GCM using a 0600 server key file.
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export type PortalPlan = 'free' | 'dev';
+
+export interface PortalUser {
+  id: string;
+  email: string;
+  plan: PortalPlan;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MagicLinkRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  email: string;
+  expiresAt: number;
+  usedAt?: number;
+}
+
+export interface PasskeyRecord {
+  id: string;
+  userId: string;
+  credentialId: string;
+  publicKeySpkiBase64: string;
+  alg: number;
+  signCount: number;
+  label: string;
+  createdAt: string;
+}
+
+export interface PortalSessionRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  kind: 'human';
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ApiKeyRecord {
+  id: string;
+  userId: string;
+  name: string;
+  prefix: string;
+  keyHash: string;
+  createdAt: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
+}
+
+export interface EncryptedBlob {
+  iv: string;
+  tag: string;
+  ct: string;
+}
+
+export interface SavedHostRecord {
+  id: string;
+  userId: string;
+  host: string;
+  file: string;
+  label?: string;
+  account?: string;
+  encryptedPassword?: EncryptedBlob;
+  lastConnectedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicSavedHost {
+  id: string;
+  host: string;
+  file: string;
+  label?: string;
+  account?: string;
+  hasCredentials: boolean;
+  lastConnectedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PortalDbData {
+  version: 1;
+  users: PortalUser[];
+  magicLinks: MagicLinkRecord[];
+  passkeys: PasskeyRecord[];
+  sessions: PortalSessionRecord[];
+  apiKeys: ApiKeyRecord[];
+  savedHosts: SavedHostRecord[];
+}
+
+interface WebAuthnChallenge {
+  id: string;
+  challenge: string;
+  kind: 'register' | 'login';
+  userId?: string;
+  expiresAt: number;
+}
+
+const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+
+export const hashSecret = (raw: string): string => createHash('sha256').update(raw, 'utf8').digest('hex');
+
+export function normalizeEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function isValidEmail(raw: string): boolean {
+  const email = normalizeEmail(raw);
+  return email.length >= 5 && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return '***';
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}${'*'.repeat(Math.max(1, local.length - visible.length))}@${domain}`;
+}
+
+export function toPublicHost(h: SavedHostRecord): PublicSavedHost {
+  return {
+    id: h.id,
+    host: h.host,
+    file: h.file,
+    ...(h.label ? { label: h.label } : {}),
+    ...(h.account ? { account: h.account } : {}),
+    hasCredentials: Boolean(h.encryptedPassword),
+    ...(h.lastConnectedAt ? { lastConnectedAt: h.lastConnectedAt } : {}),
+    createdAt: h.createdAt,
+    updatedAt: h.updatedAt,
+  };
+}
+
+export class PortalStore {
+  private readonly dataFile: string;
+  private readonly masterKey: Buffer;
+  private data: PortalDbData;
+  private readonly challenges = new Map<string, WebAuthnChallenge>();
+  private readonly keyRevokeListeners: Array<(keyId: string) => void> = [];
+
+  onKeyRevoked(listener: (keyId: string) => void): void {
+    this.keyRevokeListeners.push(listener);
+  }
+
+  private emitKeyRevoked(keyId: string): void {
+    for (const fn of this.keyRevokeListeners) {
+      try { fn(keyId); } catch { /* ignore */ }
+    }
+  }
+
+  constructor(dataFile: string, keyFile: string) {
+    this.dataFile = dataFile;
+    mkdirSync(dirname(dataFile), { recursive: true });
+    mkdirSync(dirname(keyFile), { recursive: true });
+    this.masterKey = this.loadOrCreateKey(keyFile);
+    this.data = this.loadData();
+  }
+
+  private loadOrCreateKey(keyFile: string): Buffer {
+    if (existsSync(keyFile)) {
+      const hex = readFileSync(keyFile, 'utf8').trim();
+      const buf = Buffer.from(hex, 'hex');
+      if (buf.length === 32) return buf;
+    }
+    const key = randomBytes(32);
+    const tmp = `${keyFile}.tmp.${process.pid}`;
+    writeFileSync(tmp, key.toString('hex') + '\n', { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    renameSync(tmp, keyFile);
+    return key;
+  }
+
+  private loadData(): PortalDbData {
+    if (!existsSync(this.dataFile)) {
+      return { version: 1, users: [], magicLinks: [], passkeys: [], sessions: [], apiKeys: [], savedHosts: [] };
+    }
+    const parsed = JSON.parse(readFileSync(this.dataFile, 'utf8')) as Partial<PortalDbData>;
+    return {
+      version: 1,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      magicLinks: Array.isArray(parsed.magicLinks) ? parsed.magicLinks : [],
+      passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
+      savedHosts: Array.isArray(parsed.savedHosts) ? parsed.savedHosts : [],
+    };
+  }
+
+  private save(): void {
+    const tmp = `${this.dataFile}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2) + '\n', { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    renameSync(tmp, this.dataFile);
+  }
+
+  encryptSecret(plaintext: string): EncryptedBlob {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.masterKey, iv);
+    const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return { iv: iv.toString('base64'), tag: tag.toString('base64'), ct: ct.toString('base64') };
+  }
+
+  decryptSecret(blob: EncryptedBlob): string {
+    const decipher = createDecipheriv('aes-256-gcm', this.masterKey, Buffer.from(blob.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(blob.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(blob.ct, 'base64')), decipher.final()]).toString('utf8');
+  }
+
+  // ---- Users ----
+
+  findOrCreateUser(rawEmail: string, defaultPlan: PortalPlan = 'free'): PortalUser {
+    const email = normalizeEmail(rawEmail);
+    let user = this.data.users.find((u) => u.email === email);
+    if (!user) {
+      const now = new Date().toISOString();
+      user = { id: `usr_${randomUUID().replace(/-/g, '').slice(0, 16)}`, email, plan: defaultPlan, createdAt: now, updatedAt: now };
+      this.data.users.push(user);
+      this.save();
+    }
+    return user;
+  }
+
+  getUserById(userId: string): PortalUser | undefined {
+    return this.data.users.find((u) => u.id === userId);
+  }
+
+  getUserByEmail(rawEmail: string): PortalUser | undefined {
+    const email = normalizeEmail(rawEmail);
+    return this.data.users.find((u) => u.email === email);
+  }
+
+  listUsers(): PortalUser[] {
+    return [...this.data.users];
+  }
+
+  setUserPlan(userIdOrEmail: string, plan: PortalPlan): PortalUser | undefined {
+    const target = this.data.users.find((u) => u.id === userIdOrEmail || u.email === normalizeEmail(userIdOrEmail));
+    if (!target) return undefined;
+    const prevPlan = target.plan;
+    target.plan = plan;
+    target.updatedAt = new Date().toISOString();
+    this.save();
+    if (prevPlan === 'dev' && plan !== 'dev') {
+      for (const k of this.data.apiKeys) {
+        if (k.userId === target.id && !k.revokedAt) this.emitKeyRevoked(k.id);
+      }
+    }
+    return target;
+  }
+
+  // ---- Magic Links ----
+
+  createMagicLink(rawEmail: string): { user: PortalUser; token: string; expiresAt: number } {
+    const now = Date.now();
+    this.data.magicLinks = this.data.magicLinks.filter((m) => m.expiresAt > now && !m.usedAt);
+    const user = this.findOrCreateUser(rawEmail);
+    const token = randomBytes(32).toString('base64url');
+    const expiresAt = now + MAGIC_LINK_TTL_MS;
+    this.data.magicLinks.push({
+      id: randomUUID(),
+      tokenHash: hashSecret(token),
+      userId: user.id,
+      email: user.email,
+      expiresAt,
+    });
+    this.save();
+    return { user, token, expiresAt };
+  }
+
+  consumeMagicLink(token: string): PortalUser | undefined {
+    if (!token || token.length > 200) return undefined;
+    const now = Date.now();
+    const h = hashSecret(token);
+    const row = this.data.magicLinks.find((m) => {
+      if (m.usedAt || m.expiresAt <= now) return false;
+      const a = Buffer.from(m.tokenHash, 'hex');
+      const b = Buffer.from(h, 'hex');
+      return a.length === b.length && timingSafeEqual(a, b);
+    });
+    if (!row) return undefined;
+    row.usedAt = now;
+    this.save();
+    return this.getUserById(row.userId);
+  }
+
+  // ---- Human Sessions ----
+
+  createSession(userId: string): { token: string; expiresAt: number } {
+    const now = Date.now();
+    this.data.sessions = this.data.sessions.filter((s) => s.expiresAt > now);
+    const token = randomBytes(32).toString('base64url');
+    const expiresAt = now + SESSION_TTL_MS;
+    this.data.sessions.push({
+      id: randomUUID(),
+      tokenHash: hashSecret(token),
+      userId,
+      kind: 'human',
+      createdAt: now,
+      expiresAt,
+    });
+    this.save();
+    return { token, expiresAt };
+  }
+
+  getSessionUser(token: string | undefined): PortalUser | undefined {
+    if (!token || token.length > 200) return undefined;
+    const now = Date.now();
+    const h = hashSecret(token);
+    const row = this.data.sessions.find((s) => {
+      if (s.expiresAt <= now) return false;
+      const a = Buffer.from(s.tokenHash, 'hex');
+      const b = Buffer.from(h, 'hex');
+      return a.length === b.length && timingSafeEqual(a, b);
+    });
+    if (!row) return undefined;
+    return this.getUserById(row.userId);
+  }
+
+  revokeSession(token: string | undefined): void {
+    if (!token) return;
+    const h = hashSecret(token);
+    const before = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter((s) => s.tokenHash !== h);
+    if (this.data.sessions.length !== before) this.save();
+  }
+
+  // ---- Passkeys ----
+
+  createChallenge(kind: 'register' | 'login', userId?: string): WebAuthnChallenge {
+    const now = Date.now();
+    for (const [k, v] of this.challenges) if (v.expiresAt <= now) this.challenges.delete(k);
+    const rec: WebAuthnChallenge = {
+      id: randomUUID(),
+      challenge: randomBytes(32).toString('base64url'),
+      kind,
+      userId,
+      expiresAt: now + CHALLENGE_TTL_MS,
+    };
+    this.challenges.set(rec.id, rec);
+    return rec;
+  }
+
+  consumeChallenge(id: string, kind: 'register' | 'login'): WebAuthnChallenge | undefined {
+    const rec = this.challenges.get(id);
+    this.challenges.delete(id);
+    if (!rec || rec.kind !== kind || rec.expiresAt <= Date.now()) return undefined;
+    return rec;
+  }
+
+  listPasskeys(userId: string): PasskeyRecord[] {
+    return this.data.passkeys.filter((p) => p.userId === userId);
+  }
+
+  findPasskeyByCredentialId(credentialId: string): PasskeyRecord | undefined {
+    return this.data.passkeys.find((p) => p.credentialId === credentialId);
+  }
+
+  addPasskey(rec: Omit<PasskeyRecord, 'id' | 'createdAt'>): PasskeyRecord {
+    const existing = this.data.passkeys.find((p) => p.credentialId === rec.credentialId);
+    if (existing) return existing;
+    const created: PasskeyRecord = { ...rec, id: `pk_${randomUUID().replace(/-/g, '').slice(0, 12)}`, createdAt: new Date().toISOString() };
+    this.data.passkeys.push(created);
+    this.save();
+    return created;
+  }
+
+  updatePasskeySignCount(id: string, signCount: number): void {
+    const pk = this.data.passkeys.find((p) => p.id === id);
+    if (pk) {
+      pk.signCount = signCount;
+      this.save();
+    }
+  }
+
+  // ---- API Keys ----
+
+  createApiKey(userId: string, name: string): { record: ApiKeyRecord; rawKey: string } {
+    const rawKey = `ofm_live_${randomBytes(24).toString('base64url')}`;
+    const prefix = rawKey.slice(0, 16);
+    const record: ApiKeyRecord = {
+      id: `key_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      userId,
+      name: name.trim().slice(0, 80) || 'Default key',
+      prefix,
+      keyHash: hashSecret(rawKey),
+      createdAt: new Date().toISOString(),
+    };
+    this.data.apiKeys.push(record);
+    this.save();
+    return { record, rawKey };
+  }
+
+  listApiKeys(userId: string): Array<Omit<ApiKeyRecord, 'keyHash'>> {
+    return this.data.apiKeys
+      .filter((k) => k.userId === userId && !k.revokedAt)
+      .map(({ keyHash: _h, ...rest }) => rest);
+  }
+
+  revokeApiKey(userId: string, keyId: string): boolean {
+    const k = this.data.apiKeys.find((r) => r.id === keyId && r.userId === userId && !r.revokedAt);
+    if (!k) return false;
+    k.revokedAt = new Date().toISOString();
+    this.save();
+    this.emitKeyRevoked(k.id);
+    return true;
+  }
+
+  authenticateApiKey(rawKey: string | undefined): { user: PortalUser; key: ApiKeyRecord } | undefined {
+    if (!rawKey || !rawKey.startsWith('ofm_live_') || rawKey.length > 160) return undefined;
+    const h = hashSecret(rawKey);
+    const key = this.data.apiKeys.find((k) => {
+      if (k.revokedAt) return false;
+      const a = Buffer.from(k.keyHash, 'hex');
+      const b = Buffer.from(h, 'hex');
+      return a.length === b.length && timingSafeEqual(a, b);
+    });
+    if (!key) return undefined;
+    const user = this.getUserById(key.userId);
+    if (!user) return undefined;
+    key.lastUsedAt = new Date().toISOString();
+    this.save();
+    return { user, key };
+  }
+
+  // ---- Saved Hosts ----
+
+  listSavedHosts(userId: string): PublicSavedHost[] {
+    return this.data.savedHosts
+      .filter((h) => h.userId === userId)
+      .sort((a, b) => (b.lastConnectedAt ?? b.updatedAt).localeCompare(a.lastConnectedAt ?? a.updatedAt))
+      .map(toPublicHost);
+  }
+
+  getSavedHost(userId: string, hostId: string): SavedHostRecord | undefined {
+    return this.data.savedHosts.find((h) => h.id === hostId && h.userId === userId);
+  }
+
+  upsertSavedHost(
+    userId: string,
+    input: {
+      host: string;
+      file: string;
+      label?: string;
+      account?: string;
+      secret?: string;
+      clearCredentials?: boolean;
+      connected?: boolean;
+    },
+  ): SavedHostRecord {
+    const host = input.host.trim();
+    const file = input.file.trim();
+    const now = new Date().toISOString();
+    let row = this.data.savedHosts.find(
+      (h) => h.userId === userId && h.host.toLowerCase() === host.toLowerCase() && h.file.toLowerCase() === file.toLowerCase(),
+    );
+    if (!row) {
+      row = {
+        id: `hst_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        userId,
+        host,
+        file,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.data.savedHosts.push(row);
+    }
+    if (input.label !== undefined) row.label = input.label.trim() || undefined;
+    if (input.clearCredentials) {
+      delete row.encryptedPassword;
+      if (input.account === undefined) delete row.account;
+    }
+    const isAutoConnectOnly = input.connected === true && input.secret === undefined && !input.clearCredentials;
+    if (input.account !== undefined) {
+      // Preserve existing stored (account, encryptedPassword) pair during automatic connect saves.
+      if (!isAutoConnectOnly || !row.encryptedPassword) {
+        row.account = input.account.trim() || undefined;
+      }
+    }
+    if (input.secret !== undefined && input.secret.length > 0) {
+      row.encryptedPassword = this.encryptSecret(input.secret);
+    }
+    if (input.connected) row.lastConnectedAt = now;
+    row.updatedAt = now;
+    this.save();
+    return row;
+  }
+
+  updateSavedHostById(
+    userId: string,
+    hostId: string,
+    patch: { host?: string; file?: string; label?: string; account?: string; secret?: string; clearCredentials?: boolean },
+  ): SavedHostRecord | undefined {
+    const row = this.getSavedHost(userId, hostId);
+    if (!row) return undefined;
+    if (patch.host !== undefined && patch.host.trim()) row.host = patch.host.trim();
+    if (patch.file !== undefined && patch.file.trim()) row.file = patch.file.trim();
+    if (patch.label !== undefined) row.label = patch.label.trim() || undefined;
+    if (patch.clearCredentials) {
+      delete row.encryptedPassword;
+      if (patch.account === undefined) delete row.account;
+    }
+    if (patch.account !== undefined) row.account = patch.account.trim() || undefined;
+    if (patch.secret !== undefined && patch.secret.length > 0) {
+      row.encryptedPassword = this.encryptSecret(patch.secret);
+    }
+    row.updatedAt = new Date().toISOString();
+    this.save();
+    return row;
+  }
+
+  deleteSavedHost(userId: string, hostId: string): boolean {
+    const before = this.data.savedHosts.length;
+    this.data.savedHosts = this.data.savedHosts.filter((h) => !(h.id === hostId && h.userId === userId));
+    if (this.data.savedHosts.length === before) return false;
+    this.save();
+    return true;
+  }
+}

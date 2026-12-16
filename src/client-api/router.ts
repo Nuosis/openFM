@@ -20,6 +20,8 @@ import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
 import { FmsWireError } from '../fms-wire/errors.ts';
 import type { FmsWireSource } from '../fms-wire/read-source.ts';
+import type { PortalStore } from '../portal/store.ts';
+import { PORTAL_COOKIE } from '../portal/router.ts';
 import { acquireBindingSnapshot, isRemoteBinding } from './source.ts';
 import type { ServerConfig } from '../server/config.ts';
 import type { Logs } from '../server/logs.ts';
@@ -69,6 +71,7 @@ export interface Shared {
   origin: string;
   accountLimiter: FailureLimiter;
   ipLimiter: FailureLimiter;
+  portalStore?: PortalStore;
 }
 
 interface Ctx {
@@ -620,6 +623,12 @@ export class ClientRouter {
             ctx.db = binding.dbId;
             ctx.generation = binding.generation;
             this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/browser]`, generation: binding.generation });
+            const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
+            if (portalUser) {
+              try {
+                this.s.portalStore?.upsertSavedHost(portalUser.id, { host: opened.hostLabel, file, account, connected: true });
+              } catch { /* non-fatal auto-save */ }
+            }
           } catch (e) {
             this.s.ipLimiter.fail(`client-ip:${remote}`);
             this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/browser]` });

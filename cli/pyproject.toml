@@ -7,7 +7,7 @@ name = "openfm"
 version = "0.1.0"
 description = "CLI for openFM — query, edit, run scripts, and author native .fmp12 schema, calculations, scripts, and layouts over HTTPS"
 readme = "README.md"
-license = "MIT"
+license = "FSL-1.1-MIT"
 requires-python = ">=3.10"
 authors = [
   { name = "Nuosis" },

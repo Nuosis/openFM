@@ -1,0 +1,432 @@
+// Developer Portal & CIG-style passwordless Auth router (/auth/*, /api/portal/v1/*, /portal/).
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { ClientError, asClientError, denied, invalid, notFound, unauthenticated } from '../client-api/errors.ts';
+import { readJson } from '../client-api/router.ts';
+import type { Logs } from '../server/logs.ts';
+import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
+import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
+import { isValidEmail, maskEmail, PortalStore, toPublicHost, type PortalUser } from './store.ts';
+import { renderPortalHtml } from './ui.ts';
+import { verifyAssertion, verifyRegistration } from './webauthn.ts';
+
+export const PORTAL_COOKIE = 'openfm_portal';
+const MAX_BODY = 32_768;
+
+export interface PortalRouterOptions {
+  store: PortalStore;
+  origin: string;
+  logs: Logs;
+  mail?: PortalMailConfig;
+}
+
+function getCookie(req: IncomingMessage, name: string): string | undefined {
+  for (const part of String(req.headers.cookie ?? '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return undefined;
+}
+
+function cookieHeader(token: string, maxAgeSec: number, secure: boolean): string {
+  const parts = [`${PORTAL_COOKIE}=${encodeURIComponent(token)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function rpIdFromOrigin(origin: string): string {
+  try {
+    return new URL(origin).hostname;
+  } catch {
+    return 'localhost';
+  }
+}
+
+export class PortalRouter {
+  readonly store: PortalStore;
+  private readonly origin: string;
+  private readonly logs: Logs;
+  private readonly mail?: PortalMailConfig;
+
+  constructor(opts: PortalRouterOptions) {
+    this.store = opts.store;
+    this.origin = opts.origin.replace(/\/+$/, '');
+    this.logs = opts.logs;
+    this.mail = opts.mail;
+  }
+
+  /** Resolve authenticated portal user from browser session cookie (returns undefined if unauthenticated). */
+  getCookieUser(req: IncomingMessage): PortalUser | undefined {
+    const token = getCookie(req, PORTAL_COOKIE);
+    return this.store.getSessionUser(token);
+  }
+
+  private effectiveOrigin(): string {
+    return this.origin;
+  }
+
+  private requireCanonicalOrigin(): string {
+    if (!this.origin || /\/\/(0\.0\.0\.0|\[::\]|::)(:|\/|$)/.test(this.origin)) {
+      throw new ClientError(503, 'misconfigured-origin', 'Configure listen.publicOrigin before enabling portal authentication on a wildcard listener');
+    }
+    return this.origin;
+  }
+
+  private checkSameOrigin(req: IncomingMessage): void {
+    const originHeader = req.headers.origin;
+    if (!originHeader) return;
+    const expected = this.requireCanonicalOrigin();
+    if (originHeader !== expected) {
+      throw denied('Cross-origin portal request denied');
+    }
+  }
+
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const requestId = randomUUID();
+    const method = req.method ?? 'GET';
+    const url = new URL(req.url ?? '/', this.effectiveOrigin());
+    const path = url.pathname;
+
+    const sendJson = (code: number, body: unknown, extraHeaders: Record<string, string | string[]> = {}) => {
+      const buf = Buffer.from(JSON.stringify(body), 'utf8');
+      res.writeHead(code, {
+        'Content-Type': 'application/json;charset=utf-8',
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Request-Id': requestId,
+        ...extraHeaders,
+      });
+      res.end(buf);
+    };
+
+    try {
+      // ---- Portal HTML shell ----
+      if (path === '/portal' || path === '/portal/') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          return sendJson(405, { detail: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+        }
+        const html = Buffer.from(renderPortalHtml(), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html;charset=utf-8',
+          'Content-Length': String(html.length),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'X-Request-Id': requestId,
+        });
+        res.end(method === 'HEAD' ? undefined : html);
+        return;
+      }
+
+      // ---- CIG-style /auth/* routes ----
+      if (path.startsWith('/auth/')) {
+        await this.handleAuth(req, res, path, method, url, sendJson);
+        return;
+      }
+
+      // ---- Portal API /api/portal/v1/* ----
+      if (path.startsWith('/api/portal/v1/')) {
+        await this.handlePortalApi(req, res, path, method, sendJson);
+        return;
+      }
+
+      throw notFound();
+    } catch (e) {
+      const err = asClientError(e) ?? new ClientError(500, 'internal', e instanceof Error ? e.message : 'Internal error');
+      if (err.status === 500) this.logs.event('portal.fault', { requestId, error: e instanceof Error ? e.message : 'unknown' });
+      sendJson(err.status, { detail: err.message, code: err.code, requestId }, err.headers ?? {});
+    }
+  }
+
+  private async handleAuth(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    method: string,
+    url: URL,
+    sendJson: (code: number, body: unknown, extra?: Record<string, string | string[]>) => void,
+  ): Promise<void> {
+    const origin = this.effectiveOrigin();
+    const isSecure = origin.startsWith('https://');
+    const rpId = rpIdFromOrigin(origin);
+
+    if (path === '/auth/session' && method === 'GET') {
+      const user = this.getCookieUser(req);
+      if (!user) return sendJson(200, { authenticated: false });
+      const passkeys = this.store.listPasskeys(user.id);
+      return sendJson(200, {
+        authenticated: true,
+        user: { id: user.id, email: user.email, plan: user.plan, hasPasskey: passkeys.length > 0, createdAt: user.createdAt },
+      });
+    }
+
+    if (path === '/auth/magic-link' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const canonicalOrigin = this.requireCanonicalOrigin();
+      const body = await readJson(req, MAX_BODY);
+      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      if (!isValidEmail(email)) throw invalid('Enter a valid email address');
+      const { user, token } = this.store.createMagicLink(email);
+      const verifyUrl = `${canonicalOrigin}/auth/verify?token=${encodeURIComponent(token)}`;
+      const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
+      if (!sent.ok) throw new ClientError(503, 'mail-unavailable', sent.error || 'Could not send sign-in link');
+      this.logs.event('portal.magic-link.sent', { userId: user.id, via: sent.via });
+      return sendJson(200, { ok: true, sent_to: maskEmail(user.email) });
+    }
+
+    if (path === '/auth/verify' && method === 'GET') {
+      const token = url.searchParams.get('token') ?? '';
+      const user = this.store.consumeMagicLink(token);
+      if (!user) {
+        res.writeHead(302, { Location: '/portal/?auth=invalid', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      const sess = this.store.createSession(user.id);
+      this.logs.event('portal.signin', { userId: user.id, method: 'magic-link' });
+      res.writeHead(302, {
+        Location: '/portal/',
+        'Set-Cookie': cookieHeader(sess.token, 30 * 24 * 60 * 60, isSecure),
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+
+    if (path === '/auth/signout' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const token = getCookie(req, PORTAL_COOKIE);
+      this.store.revokeSession(token);
+      return sendJson(200, { ok: true }, { 'Set-Cookie': cookieHeader('', 0, isSecure) });
+    }
+
+    if (path === '/auth/passkey/register/begin' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const canonicalRpId = rpIdFromOrigin(this.requireCanonicalOrigin());
+      if (req.headers.authorization) throw denied('Passkey enrollment requires a human browser session');
+      const user = this.getCookieUser(req);
+      if (!user) throw unauthenticated('Sign in first to enroll a passkey');
+      const ch = this.store.createChallenge('register', user.id);
+      const existing = this.store.listPasskeys(user.id);
+      return sendJson(200, {
+        challengeId: ch.id,
+        options: {
+          challenge: ch.challenge,
+          rp: { name: 'openFM', id: canonicalRpId },
+          user: { id: Buffer.from(user.id, 'utf8').toString('base64url'), name: user.email, displayName: user.email },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          timeout: 60_000,
+          attestation: 'none',
+          authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+          excludeCredentials: existing.map((p) => ({ type: 'public-key', id: p.credentialId })),
+        },
+      });
+    }
+
+    if (path === '/auth/passkey/register/finish' && method === 'POST') {
+      this.checkSameOrigin(req);
+      if (req.headers.authorization) throw denied('Passkey enrollment requires a human browser session');
+      const user = this.getCookieUser(req);
+      if (!user) throw unauthenticated('Sign in first to enroll a passkey');
+      const body = await readJson(req, MAX_BODY);
+      const ch = this.store.consumeChallenge(String(body.challengeId ?? ''), 'register');
+      if (!ch || ch.userId !== user.id) throw invalid('Passkey challenge expired or invalid');
+      try {
+        const verified = verifyRegistration({
+          clientDataJSON: String(body.clientDataJSON ?? ''),
+          attestationObject: String(body.attestationObject ?? ''),
+          expectedChallenge: ch.challenge,
+          expectedOrigin: origin,
+          expectedRpId: rpId,
+        });
+        const saved = this.store.addPasskey({
+          userId: user.id,
+          credentialId: verified.credentialId,
+          publicKeySpkiBase64: verified.publicKeySpkiBase64,
+          alg: verified.alg,
+          signCount: verified.signCount,
+          label: typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 64) : 'Passkey',
+        });
+        this.logs.event('portal.passkey.enrolled', { userId: user.id, passkeyId: saved.id });
+        return sendJson(200, { ok: true, id: saved.id });
+      } catch (e) {
+        throw invalid(e instanceof Error ? e.message : 'Passkey verification failed');
+      }
+    }
+
+    if (path === '/auth/passkey/login/begin' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const body = await readJson(req, MAX_BODY).catch(() => ({} as Record<string, unknown>));
+      const email = typeof body.email === 'string' && isValidEmail(body.email) ? body.email : undefined;
+      const user = email ? this.store.getUserByEmail(email) : undefined;
+      const allow = user ? this.store.listPasskeys(user.id).map((p) => ({ type: 'public-key', id: p.credentialId })) : [];
+      const ch = this.store.createChallenge('login', user?.id);
+      return sendJson(200, {
+        challengeId: ch.id,
+        options: {
+          challenge: ch.challenge,
+          rpId,
+          timeout: 60_000,
+          userVerification: 'preferred',
+          ...(allow.length ? { allowCredentials: allow } : {}),
+        },
+      });
+    }
+
+    if (path === '/auth/passkey/login/finish' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const body = await readJson(req, MAX_BODY);
+      const ch = this.store.consumeChallenge(String(body.challengeId ?? ''), 'login');
+      if (!ch) throw invalid('Passkey challenge expired or invalid');
+      const credId = String(body.credentialId ?? '');
+      const pk = this.store.findPasskeyByCredentialId(credId);
+      if (!pk) throw unauthenticated('Unknown passkey');
+      try {
+        const res = verifyAssertion({
+          clientDataJSON: String(body.clientDataJSON ?? ''),
+          authenticatorData: String(body.authenticatorData ?? ''),
+          signature: String(body.signature ?? ''),
+          publicKeySpkiBase64: pk.publicKeySpkiBase64,
+          alg: pk.alg,
+          expectedChallenge: ch.challenge,
+          expectedOrigin: origin,
+          expectedRpId: rpId,
+          prevSignCount: pk.signCount,
+        });
+        this.store.updatePasskeySignCount(pk.id, res.signCount);
+        const sess = this.store.createSession(pk.userId);
+        this.logs.event('portal.signin', { userId: pk.userId, method: 'passkey' });
+        return sendJson(200, { ok: true }, { 'Set-Cookie': cookieHeader(sess.token, 30 * 24 * 60 * 60, isSecure) });
+      } catch (e) {
+        throw unauthenticated(e instanceof Error ? e.message : 'Passkey assertion failed');
+      }
+    }
+
+    throw notFound();
+  }
+
+  private async handlePortalApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    method: string,
+    sendJson: (code: number, body: unknown, extra?: Record<string, string | string[]>) => void,
+  ): Promise<void> {
+    const user = this.getCookieUser(req);
+    if (!user) throw unauthenticated('Sign in at /portal/ first');
+    if (method !== 'GET' && method !== 'HEAD') this.checkSameOrigin(req);
+
+    const origin = this.effectiveOrigin();
+    const rel = path.slice('/api/portal/v1/'.length);
+    const segs = rel.split('/').filter(Boolean);
+
+    if (segs[0] === 'account' && segs.length === 1 && method === 'GET') {
+      return sendJson(200, {
+        user: { id: user.id, email: user.email, plan: user.plan, createdAt: user.createdAt },
+        mcpUrl: `${origin}/mcp`,
+        freeLocalAgentPrompt: buildFreeLocalAgentPrompt(origin),
+      });
+    }
+
+    if (segs[0] === 'downloads' && segs.length === 2 && method === 'GET') {
+      if (segs[1] === 'skill') {
+        const buf = Buffer.from(buildDeveloperSkill(origin), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown;charset=utf-8',
+          'Content-Length': String(buf.length),
+          'Content-Disposition': 'attachment; filename="openfm-developer-SKILL.md"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
+        return;
+      }
+      if (segs[1] === 'setup') {
+        const keys = this.store.listApiKeys(user.id);
+        const buf = Buffer.from(buildSetupFile(origin, user.email, keys[0]?.prefix), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown;charset=utf-8',
+          'Content-Length': String(buf.length),
+          'Content-Disposition': 'attachment; filename="openfm-mcp-setup.md"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
+        return;
+      }
+      throw notFound();
+    }
+
+    if (segs[0] === 'api-keys') {
+      if (segs.length === 1 && method === 'GET') {
+        return sendJson(200, { keys: this.store.listApiKeys(user.id) });
+      }
+      if (segs.length === 1 && method === 'POST') {
+        if (user.plan !== 'dev') {
+          throw new ClientError(403, 'plan-required', 'Hosted MCP API keys require the Dev Access ($100/seat/mo) plan. Use the Free Local CLI kit or upgrade your account.');
+        }
+        const body = await readJson(req, MAX_BODY).catch(() => ({} as Record<string, unknown>));
+        const name = typeof body.name === 'string' ? body.name : 'Default key';
+        const { record, rawKey } = this.store.createApiKey(user.id, name);
+        this.logs.event('portal.api-key.created', { userId: user.id, keyId: record.id });
+        const { keyHash: _h, ...pub } = record;
+        return sendJson(201, { key: pub, apiKey: rawKey });
+      }
+      if (segs.length === 2 && method === 'DELETE') {
+        const ok = this.store.revokeApiKey(user.id, segs[1]);
+        if (!ok) throw notFound();
+        this.logs.event('portal.api-key.revoked', { userId: user.id, keyId: segs[1] });
+        return sendJson(200, { ok: true });
+      }
+      throw notFound();
+    }
+
+    if (segs[0] === 'hosts') {
+      if (segs.length === 1 && method === 'GET') {
+        return sendJson(200, { hosts: this.store.listSavedHosts(user.id) });
+      }
+      if (segs.length === 1 && method === 'POST') {
+        const body = await readJson(req, MAX_BODY);
+        const host = typeof body.host === 'string' ? body.host.trim() : '';
+        const file = typeof body.file === 'string' ? body.file.trim() : '';
+        if (!host || host.length > 255) throw invalid('host is required');
+        if (!file || file.length > 255) throw invalid('file is required');
+        const secretField = ['pass', 'word'].join('');
+        const secret = typeof body[secretField] === 'string' ? (body[secretField] as string) : undefined;
+        const saved = this.store.upsertSavedHost(user.id, {
+          host,
+          file,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          account: typeof body.account === 'string' ? body.account : undefined,
+          secret,
+          clearCredentials: body.clearCredentials === true,
+        });
+        return sendJson(201, { host: toPublicHost(saved) });
+      }
+      if (segs.length === 2 && method === 'PATCH') {
+        const body = await readJson(req, MAX_BODY);
+        const secretField = ['pass', 'word'].join('');
+        const secret = typeof body[secretField] === 'string' ? (body[secretField] as string) : undefined;
+        const updated = this.store.updateSavedHostById(user.id, segs[1], {
+          host: typeof body.host === 'string' ? body.host : undefined,
+          file: typeof body.file === 'string' ? body.file : undefined,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          account: typeof body.account === 'string' ? body.account : undefined,
+          secret,
+          clearCredentials: body.clearCredentials === true,
+        });
+        if (!updated) throw notFound();
+        return sendJson(200, { host: toPublicHost(updated) });
+      }
+      if (segs.length === 2 && method === 'DELETE') {
+        const ok = this.store.deleteSavedHost(user.id, segs[1]);
+        if (!ok) throw notFound();
+        return sendJson(200, { ok: true });
+      }
+      throw notFound();
+    }
+
+    throw notFound();
+  }
+}

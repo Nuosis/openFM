@@ -1314,6 +1314,82 @@ export const UI_NAV_TOOL_DEFS: ToolDef[] = [
 ];
 export const UI_NAV_NAMES = new Set(UI_NAV_TOOL_DEFS.map((t) => t.name));
 
+const FEEDBACK_ANNOT = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true, capability: 'execute' as const };
+
+export const FEEDBACK_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'submit_bug_report',
+    description: 'Submit a bug report issue directly to the Nuosis/openFM GitHub repository.',
+    inputSchema: obj(
+      {
+        title: { type: 'string', maxLength: 200 },
+        description: { type: 'string', maxLength: 16000 },
+        stepsToReproduce: { type: 'string', maxLength: 8000 },
+        expectedBehavior: { type: 'string', maxLength: 4000 },
+        actualBehavior: { type: 'string', maxLength: 4000 },
+        labels: { type: 'array', items: { type: 'string', maxLength: 40 } },
+      },
+      ['title', 'description'],
+    ),
+    annotations: FEEDBACK_ANNOT,
+  },
+  {
+    name: 'submit_pull_request',
+    description: 'Submit a pull request to Nuosis/openFM from an existing branch or by committing supplied file changes to a new branch.',
+    inputSchema: obj(
+      {
+        title: { type: 'string', maxLength: 200 },
+        body: { type: 'string', maxLength: 16000 },
+        base: { type: 'string', maxLength: 80 },
+        head: { type: 'string', maxLength: 120 },
+        branchName: { type: 'string', maxLength: 80 },
+        commitMessage: { type: 'string', maxLength: 200 },
+        files: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', maxLength: 260 },
+              content: { type: 'string', maxLength: 200000 },
+            },
+            required: ['path', 'content'],
+            additionalProperties: false,
+          },
+        },
+      },
+      ['title', 'body'],
+    ),
+    annotations: FEEDBACK_ANNOT,
+  },
+];
+export const FEEDBACK_NAMES = new Set(FEEDBACK_TOOL_DEFS.map((t) => t.name));
+
+export const PORTAL_HOST_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'list_saved_hosts',
+    description: 'List FileMaker Server hosts and files saved in your openFM developer account (passwords are never returned).',
+    inputSchema: obj({}),
+    annotations: READ,
+  },
+  {
+    name: 'connect_saved_host',
+    description: 'Connect this MCP session to one of your saved FileMaker Server hosts (uses encrypted stored credentials if saved, or optional runtime account/password).',
+    inputSchema: obj(
+      {
+        hostId: { type: 'string', maxLength: 64 },
+        host: { type: 'string', maxLength: 255 },
+        file: { type: 'string', maxLength: 255 },
+        account: { type: 'string', maxLength: 256 },
+        password: { type: 'string', maxLength: 512 },
+        acceptUntrustedTls: { type: 'boolean' },
+      },
+      [],
+    ),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true, capability: 'execute' as const },
+  },
+];
+export const PORTAL_HOST_NAMES = new Set(PORTAL_HOST_TOOL_DEFS.map((t) => t.name));
+
 const int = (v: unknown, what: string) => {
   if (!Number.isInteger(v) || (v as number) < 0) throw invalid(`${what} must be a native numeric id`);
   return v as number;
