@@ -22,6 +22,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { FmpDatabase, bufferSource, encryptionInfo } from '../../vendor/fmp12-reader/src/index.ts';
 import { checkTree } from './validate.ts';
+import { unwrapEarForWrite } from './ear.ts';
 import { isHostJournalAuthority } from './host.ts';
 import { R6_A_PROFILE_ID, R6_B_PROFILE_ID, R6_C_PROFILE_ID, type WriteProfileId } from './write-plan.ts';
 import { R7_DESIGN_PROFILE_ID, type DesignOperationResult } from './design-write.ts';
@@ -184,6 +185,7 @@ export interface RecoveryParams {
   readonly parentDir: string;
   readonly parentId: { readonly dev: number; readonly ino: number };
   readonly inputFd: number;
+  readonly earKey?: string;
 }
 
 export type RecoveryResult =
@@ -2023,13 +2025,15 @@ function cleanupProvenOwnedStageFile(
   }
 }
 
-function validateRecoveredNativeBytes(bytes: Buffer): boolean {
+function validateRecoveredNativeBytes(bytes: Buffer, earKey?: string): boolean {
   try {
     const src = bufferSource(bytes);
-    if (encryptionInfo(src).encrypted) return false;
-    const db = new FmpDatabase(src);
+    const enc = encryptionInfo(src).encrypted;
+    if (enc && earKey === undefined) return false;
+    const db = new FmpDatabase(src, enc ? earKey : undefined);
     void db.schema;
-    if (checkTree(bytes).length > 0) return false;
+    const plain = enc ? unwrapEarForWrite(bytes, earKey).plainBytes : bytes;
+    if (checkTree(plain).length > 0) return false;
     return true;
   } catch {
     return false;
@@ -2208,7 +2212,7 @@ export function recoverDatabase(params: RecoveryParams, authority: unknown): Rec
     }
     const rec = reconcileJournalRecords(loaded.artifacts, intent);
     if (!rec.ok) return { ok: false, code: rec.code };
-    if (!validateRecoveredNativeBytes(actual.bytes)) {
+    if (!validateRecoveredNativeBytes(actual.bytes, params.earKey)) {
       return { ok: false, code: 'recovery-native-invalid' };
     }
     if (intentInspect.pendingTemp) {

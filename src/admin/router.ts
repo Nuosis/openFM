@@ -294,7 +294,7 @@ export class AdminRouter {
   /** Serialize config.json updates so concurrent admin mutations never clobber each other. */
   private persistConfig(): Promise<void> {
     const next = this.configWriteChain.then(() => {
-      saveConfigDatabases(this.deps.configPath, this.deps.host.databases());
+      saveConfigDatabases(this.deps.configPath, this.deps.host.persistedConfigDatabases());
     });
     this.configWriteChain = next.catch(() => {});
     return next;

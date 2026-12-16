@@ -3,6 +3,7 @@ import { closeSync, readSync } from 'node:fs';
 import { FmpDatabase, FmpError, buildTree, encryptionInfo, metadataTree, pathValue, type BlockSource, type DateStyle, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import { buildCatalog } from './catalog.ts';
 import { decodeSerialKey } from './encode.ts';
+import { unwrapEarForWrite } from './ear.ts';
 import { readSavedGlobals, type SavedGlobals } from './globals.ts';
 import { Presentation } from './layouts.ts';
 import { MediaCache, containerKey, imageKey, readSingleContainerBlob, readSingleContainerPayload, readSingleImageAsset, type ContainerPayload, type MediaAsset } from './media.ts';
@@ -42,6 +43,7 @@ export class Snapshot implements ReadSnapshot {
   readonly generation: Generation;
   private readonly fd: number;
   private readonly db: FmpDatabase;
+  private readonly earKey?: string;
   private catalogCache?: Catalog;
   private rootNodeCache?: Node;
   private securityCache?: SecurityNodes;
@@ -56,14 +58,18 @@ export class Snapshot implements ReadSnapshot {
   private retired = false;
   private closed = false;
 
-  constructor(database: string, fd: number, generation: Generation, onClosed?: () => void) {
+  constructor(database: string, fd: number, generation: Generation, onClosed?: () => void, earKey?: string) {
     this.database = database;
     this.fd = fd;
     this.generation = generation;
     this.onClosed = onClosed;
+    this.earKey = earKey;
     const source = fdSource(fd, generation.size);
-    if (encryptionInfo(source).encrypted) throw new NativeError('unsupported-encrypted', 'Encrypted (EAR) files are not served in S1');
-    this.db = new FmpDatabase(source);
+    const enc = encryptionInfo(source);
+    if (enc.encrypted && earKey === undefined) {
+      throw new NativeError('ear-locked', 'Encrypted (EAR) file requires encryption key to unlock');
+    }
+    this.db = new FmpDatabase(source, enc.encrypted ? earKey : undefined);
     // Force schema decoding now so a parse failure refuses the file at open, not mid-request.
     void this.db.schema;
   }
@@ -199,6 +205,11 @@ export class Snapshot implements ReadSnapshot {
       offset += got;
     }
     return buf;
+  }
+
+  /** Return a decrypted HBAM7 working buffer for write preflight when this generation is EAR-encrypted. */
+  unwrapRawBytes(raw: Buffer): Buffer {
+    return this.earKey !== undefined ? unwrapEarForWrite(raw, this.earKey).plainBytes : raw;
   }
 
   /**

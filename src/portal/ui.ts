@@ -305,6 +305,39 @@ export function renderPortalHtml(): string {
       <div id="api-keys-list" class="list"></div>
     </section>
 
+    <!-- Hosted .fmp12 Files (Core Server Hosting + EAR Support) -->
+    <section id="hosted-files-card" class="card">
+      <div class="card-head">
+        <h2>Hosted FileMaker Files</h2>
+        <button id="toggle-upload-hosted-btn" type="button" class="btn btn-primary btn-sm">Upload .fmp12</button>
+      </div>
+      <p>Host and serve standard or Encryption at Rest (EAR) .fmp12 files directly from your openFM account. Once unlocked, EAR files survive Stop/Start power cycles and server restarts without re-entering your encryption key.</p>
+
+      <form id="hosted-upload-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+        <div class="grid-2">
+          <div class="field">
+            <label for="hosted-file-input">.fmp12 File</label>
+            <input id="hosted-file-input" type="file" accept=".fmp12" required>
+          </div>
+          <div class="field">
+            <label for="hosted-name-input">Display Name (optional)</label>
+            <input id="hosted-name-input" type="text" placeholder="Defaults to filename">
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;">
+          <input id="hosted-readonly-input" type="checkbox">
+          <span>Serve in Read-Only mode</span>
+        </label>
+        <div class="row-actions">
+          <button id="hosted-upload-submit" type="submit" class="btn btn-primary btn-sm">Upload &amp; Host</button>
+          <button id="cancel-hosted-upload-btn" type="button" class="btn btn-outline btn-sm">Cancel</button>
+        </div>
+      </form>
+
+      <input id="hosted-replace-input" type="file" accept=".fmp12" class="hidden">
+      <div id="hosted-files-list" class="list"></div>
+    </section>
+
     <!-- Saved FileMaker Server Hosts & Optional Encrypted Credentials -->
     <section class="card">
       <div class="card-head">
@@ -456,7 +489,268 @@ export function renderPortalHtml(): string {
         freePromptText = acct.freeLocalAgentPrompt || '';
         $('free-prompt-box').textContent = freePromptText;
         if (currentUser.plan === 'dev') await refreshApiKeys();
+        await refreshHostedFiles();
         await refreshHosts();
+      }
+
+      function formatBytes(n) {
+        if (!Number.isFinite(n) || n <= 0) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+
+      let replaceTargetId = null;
+
+      async function refreshHostedFiles() {
+        const res = await api('GET', '/api/portal/v1/hosted-files');
+        const list = $('hosted-files-list');
+        list.innerHTML = '';
+        if (!res.files || res.files.length === 0) {
+          const p = document.createElement('p');
+          p.textContent = 'No hosted .fmp12 files yet. Click Upload .fmp12 to host a database.';
+          list.appendChild(p);
+          return;
+        }
+        for (const f of res.files) {
+          const wrap = document.createElement('div');
+          wrap.className = 'item';
+          wrap.style.flexDirection = 'column';
+          wrap.style.alignItems = 'stretch';
+          wrap.style.gap = '10px';
+          wrap.setAttribute('data-hosted-id', f.id);
+
+          const top = document.createElement('div');
+          top.style.display = 'flex';
+          top.style.justifyContent = 'space-between';
+          top.style.alignItems = 'center';
+          top.style.flexWrap = 'wrap';
+          top.style.gap = '10px';
+
+          const meta = document.createElement('div');
+          meta.className = 'item-meta';
+
+          const titleRow = document.createElement('div');
+          titleRow.className = 'item-title';
+          titleRow.style.display = 'flex';
+          titleRow.style.alignItems = 'center';
+          titleRow.style.flexWrap = 'wrap';
+          titleRow.style.gap = '8px';
+
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = f.displayName;
+          titleRow.appendChild(nameSpan);
+
+          const statusBadge = document.createElement('span');
+          statusBadge.className = 'badge';
+          if (f.status === 'serving') {
+            statusBadge.textContent = 'Serving';
+            statusBadge.style.background = '#0c2215';
+            statusBadge.style.borderColor = '#1c5a35';
+            statusBadge.style.color = '#86efac';
+          } else if (f.status === 'locked') {
+            statusBadge.textContent = 'Locked (EAR)';
+            statusBadge.style.background = '#271b07';
+            statusBadge.style.borderColor = '#6b4509';
+            statusBadge.style.color = '#fde68a';
+          } else if (f.status === 'refused') {
+            statusBadge.textContent = 'Refused';
+            statusBadge.style.background = '#2a1013';
+            statusBadge.style.borderColor = '#6b1d24';
+            statusBadge.style.color = '#fecaca';
+          } else {
+            statusBadge.textContent = 'Stopped';
+            statusBadge.style.background = '#181b22';
+            statusBadge.style.borderColor = '#2e3340';
+            statusBadge.style.color = '#98a1b2';
+          }
+          titleRow.appendChild(statusBadge);
+
+          if (f.encrypted) {
+            const earBadge = document.createElement('span');
+            earBadge.className = 'badge';
+            earBadge.textContent = f.hasStoredEarKey ? 'EAR · Unlocked' : 'EAR';
+            earBadge.style.background = '#141a2b';
+            earBadge.style.borderColor = '#28395e';
+            earBadge.style.color = '#93c5fd';
+            titleRow.appendChild(earBadge);
+          }
+
+          if (f.readOnly) {
+            const roBadge = document.createElement('span');
+            roBadge.className = 'badge';
+            roBadge.textContent = 'Read-Only';
+            roBadge.style.background = '#1f1c12';
+            roBadge.style.borderColor = '#52441b';
+            roBadge.style.color = '#fcd34d';
+            titleRow.appendChild(roBadge);
+          }
+
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          const parts = ['DB: ' + f.dbName, formatBytes(f.sizeBytes)];
+          if (f.generation !== undefined) parts.push('Gen ' + f.generation);
+          if (f.encrypted && f.earHint) parts.push('Hint: ' + f.earHint);
+          if (f.refusedMessage) parts.push('Error: ' + f.refusedMessage);
+          sub.textContent = parts.join(' · ');
+
+          meta.appendChild(titleRow);
+          meta.appendChild(sub);
+
+          const actions = document.createElement('div');
+          actions.className = 'row-actions';
+
+          if (f.status === 'serving') {
+            const openBtn = document.createElement('a');
+            openBtn.className = 'btn btn-primary btn-sm';
+            openBtn.textContent = 'Open in Client';
+            openBtn.href = '/app/?db=' + encodeURIComponent(f.dbName);
+            actions.appendChild(openBtn);
+
+            const stopBtn = document.createElement('button');
+            stopBtn.type = 'button';
+            stopBtn.className = 'btn btn-outline btn-sm';
+            stopBtn.textContent = 'Stop Serving';
+            stopBtn.addEventListener('click', async () => {
+              try {
+                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/power', { action: 'stop' });
+                showBanner('ok', f.displayName + ' stopped.');
+                await refreshHostedFiles();
+              } catch (err) {
+                showBanner('err', err.message || 'Could not stop file.');
+              }
+            });
+            actions.appendChild(stopBtn);
+          } else if (f.status === 'stopped' || (f.status === 'refused' && (!f.encrypted || f.hasStoredEarKey))) {
+            const startBtn = document.createElement('button');
+            startBtn.type = 'button';
+            startBtn.className = 'btn btn-primary btn-sm';
+            startBtn.textContent = 'Start Serving';
+            startBtn.addEventListener('click', async () => {
+              try {
+                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/power', { action: 'start' });
+                showBanner('ok', f.displayName + ' is now serving.');
+                await refreshHostedFiles();
+              } catch (err) {
+                showBanner('err', err.message || 'Could not start file.');
+              }
+            });
+            actions.appendChild(startBtn);
+          }
+
+          const roBtn = document.createElement('button');
+          roBtn.type = 'button';
+          roBtn.className = 'btn btn-outline btn-sm';
+          roBtn.textContent = f.readOnly ? 'Set Read-Write' : 'Set Read-Only';
+          roBtn.addEventListener('click', async () => {
+            try {
+              await api('PATCH', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id), { readOnly: !f.readOnly });
+              showBanner('ok', f.displayName + (f.readOnly ? ' is now read-write.' : ' is now read-only.'));
+              await refreshHostedFiles();
+            } catch (err) {
+              showBanner('err', err.message || 'Could not update read-only mode.');
+            }
+          });
+          actions.appendChild(roBtn);
+
+          const dlBtn = document.createElement('a');
+          dlBtn.className = 'btn btn-outline btn-sm';
+          dlBtn.textContent = 'Download';
+          dlBtn.href = '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/download';
+          actions.appendChild(dlBtn);
+
+          const replaceBtn = document.createElement('button');
+          replaceBtn.type = 'button';
+          replaceBtn.className = 'btn btn-outline btn-sm';
+          replaceBtn.textContent = 'Replace';
+          replaceBtn.addEventListener('click', () => {
+            replaceTargetId = f.id;
+            $('hosted-replace-input').value = '';
+            $('hosted-replace-input').click();
+          });
+          actions.appendChild(replaceBtn);
+
+          if (f.encrypted && f.hasStoredEarKey) {
+            const forgetBtn = document.createElement('button');
+            forgetBtn.type = 'button';
+            forgetBtn.className = 'btn btn-outline btn-sm';
+            forgetBtn.textContent = 'Lock & Forget Key';
+            forgetBtn.addEventListener('click', async () => {
+              try {
+                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/lock', { forgetKey: true });
+                showBanner('ok', f.displayName + ' locked and saved EAR key removed.');
+                await refreshHostedFiles();
+              } catch (err) {
+                showBanner('err', err.message || 'Could not lock file.');
+              }
+            });
+            actions.appendChild(forgetBtn);
+          }
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger btn-sm';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            try {
+              await api('DELETE', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id));
+              showBanner('ok', f.displayName + ' deleted.');
+              await refreshHostedFiles();
+            } catch (err) {
+              showBanner('err', err.message || 'Could not delete file.');
+            }
+          });
+          actions.appendChild(delBtn);
+
+          top.appendChild(meta);
+          top.appendChild(actions);
+          wrap.appendChild(top);
+
+          if (f.encrypted && f.status === 'locked') {
+            const unlockForm = document.createElement('form');
+            unlockForm.className = 'row-actions';
+            unlockForm.style.paddingTop = '6px';
+            unlockForm.style.borderTop = '1px solid var(--border)';
+            const inp = document.createElement('input');
+            inp.type = 'password';
+            inp.required = true;
+            inp.autocomplete = 'off';
+            inp.placeholder = f.earHint ? 'Enter EAR encryption key (Hint: ' + f.earHint + ')' : 'Enter EAR encryption key';
+            inp.style.flex = '1';
+            inp.style.minWidth = '220px';
+            inp.style.background = '#07080a';
+            inp.style.color = 'var(--text)';
+            inp.style.border = '1px solid var(--border)';
+            inp.style.borderRadius = '8px';
+            inp.style.padding = '8px 11px';
+            inp.style.fontSize = '13.5px';
+            const btn = document.createElement('button');
+            btn.type = 'submit';
+            btn.className = 'btn btn-primary btn-sm';
+            btn.textContent = 'Unlock & Serve';
+            unlockForm.appendChild(inp);
+            unlockForm.appendChild(btn);
+            unlockForm.addEventListener('submit', async (ev) => {
+              ev.preventDefault();
+              const val = inp.value;
+              if (!val) return;
+              btn.disabled = true;
+              try {
+                await api('POST', '/api/portal/v1/hosted-files/' + encodeURIComponent(f.id) + '/unlock', { earKey: val });
+                inp.value = '';
+                showBanner('ok', f.displayName + ' unlocked and serving. Power cycles will no longer require re-authentication.');
+                await refreshHostedFiles();
+              } catch (err) {
+                showBanner('err', err.message || 'Incorrect EAR encryption key.');
+              } finally {
+                btn.disabled = false;
+              }
+            });
+            wrap.appendChild(unlockForm);
+          }
+
+          list.appendChild(wrap);
+        }
       }
 
       async function refreshApiKeys() {
@@ -694,6 +988,78 @@ export function renderPortalHtml(): string {
           setTimeout(() => { $('copy-new-key-btn').textContent = 'Copy API Key'; }, 2000);
         } catch {
           showBanner('warn', 'Copy the key text manually from the green box.');
+        }
+      });
+
+      // Hosted files upload & atomic replace
+      $('toggle-upload-hosted-btn').addEventListener('click', () => {
+        $('hosted-upload-form').classList.toggle('hidden');
+      });
+      $('cancel-hosted-upload-btn').addEventListener('click', () => {
+        $('hosted-upload-form').classList.add('hidden');
+      });
+      $('hosted-upload-form').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const fileInput = $('hosted-file-input');
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) {
+          showBanner('err', 'Choose a .fmp12 file to upload.');
+          return;
+        }
+        const submitBtn = $('hosted-upload-submit');
+        submitBtn.disabled = true;
+        try {
+          const name = $('hosted-name-input').value.trim() || file.name;
+          const ro = $('hosted-readonly-input').checked ? 'true' : 'false';
+          const url = '/api/portal/v1/hosted-files/upload?name=' + encodeURIComponent(name) + '&readOnly=' + ro;
+          const res = await fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file,
+          });
+          let data = {};
+          try { data = await res.json(); } catch {}
+          if (!res.ok) {
+            throw new Error((data && (data.detail || (data.error && data.error.message))) || ('HTTP ' + res.status));
+          }
+          $('hosted-upload-form').reset();
+          $('hosted-upload-form').classList.add('hidden');
+          if (data.file && data.file.status === 'locked') {
+            showBanner('warn', data.file.displayName + ' uploaded (EAR encrypted). Enter its encryption key below to unlock and serve.');
+          } else {
+            showBanner('ok', (data.file ? data.file.displayName : 'Database') + ' uploaded and serving.');
+          }
+          await refreshHostedFiles();
+        } catch (err) {
+          showBanner('err', err.message || 'Upload failed.');
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      $('hosted-replace-input').addEventListener('change', async () => {
+        const inp = $('hosted-replace-input');
+        const file = inp.files && inp.files[0];
+        const targetId = replaceTargetId;
+        replaceTargetId = null;
+        if (!file || !targetId) return;
+        try {
+          const res = await fetch('/api/portal/v1/hosted-files/' + encodeURIComponent(targetId) + '/replace', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file,
+          });
+          let data = {};
+          try { data = await res.json(); } catch {}
+          if (!res.ok) {
+            throw new Error((data && (data.detail || (data.error && data.error.message))) || ('HTTP ' + res.status));
+          }
+          showBanner('ok', (data.file ? data.file.displayName : 'Database') + ' replaced.');
+          await refreshHostedFiles();
+        } catch (err) {
+          showBanner('err', err.message || 'Replace failed.');
         }
       });
 

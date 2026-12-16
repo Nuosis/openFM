@@ -99,6 +99,39 @@ export interface FulfilledCheckoutRecord {
   fulfilledAt: string;
 }
 
+export interface HostedFileRecord {
+  id: string;
+  userId: string;
+  dbName: string;
+  displayName: string;
+  relPath: string;
+  encrypted: boolean;
+  earHint?: string;
+  encryptedEarPassphrase?: EncryptedBlob;
+  desiredServing: boolean;
+  readOnly: boolean;
+  sizeBytes: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicHostedFile {
+  id: string;
+  dbName: string;
+  displayName: string;
+  status: 'serving' | 'stopped' | 'locked' | 'refused';
+  encrypted: boolean;
+  earHint?: string;
+  hasStoredEarKey: boolean;
+  readOnly: boolean;
+  sizeBytes: number;
+  generation?: number;
+  openedAt?: string;
+  refusedMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface PortalDbData {
   version: 1;
   users: PortalUser[];
@@ -108,6 +141,7 @@ interface PortalDbData {
   apiKeys: ApiKeyRecord[];
   savedHosts: SavedHostRecord[];
   fulfilledCheckouts?: FulfilledCheckoutRecord[];
+  hostedFiles?: HostedFileRecord[];
 }
 
 interface WebAuthnChallenge {
@@ -154,6 +188,47 @@ export function toPublicHost(h: SavedHostRecord): PublicSavedHost {
   };
 }
 
+export function toPublicHostedFile(
+  rec: HostedFileRecord,
+  live?: {
+    status: 'NORMAL' | 'CLOSED' | 'REFUSED';
+    isOpen: boolean;
+    readOnly: boolean;
+    generation?: number;
+    sizeBytes?: number;
+    openedAt?: string;
+    refusedCode?: string;
+    refusedMessage?: string;
+  },
+): PublicHostedFile {
+  let status: PublicHostedFile['status'];
+  if (live?.isOpen) {
+    status = 'serving';
+  } else if (rec.encrypted && !rec.encryptedEarPassphrase) {
+    status = 'locked';
+  } else if (live?.status === 'REFUSED') {
+    status = live.refusedCode === 'ear-locked' ? 'locked' : 'refused';
+  } else {
+    status = 'stopped';
+  }
+  return {
+    id: rec.id,
+    dbName: rec.dbName,
+    displayName: rec.displayName,
+    status,
+    encrypted: rec.encrypted,
+    ...(rec.earHint ? { earHint: rec.earHint } : {}),
+    hasStoredEarKey: Boolean(rec.encryptedEarPassphrase),
+    readOnly: live ? live.readOnly : rec.readOnly,
+    sizeBytes: live?.sizeBytes ?? rec.sizeBytes,
+    ...(live?.generation !== undefined ? { generation: live.generation } : {}),
+    ...(live?.openedAt ? { openedAt: live.openedAt } : {}),
+    ...(status === 'refused' && live?.refusedMessage ? { refusedMessage: live.refusedMessage } : {}),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
 export class PortalStore {
   private readonly dataFile: string;
   private readonly masterKey: Buffer;
@@ -195,7 +270,17 @@ export class PortalStore {
 
   private loadData(): PortalDbData {
     if (!existsSync(this.dataFile)) {
-      return { version: 1, users: [], magicLinks: [], passkeys: [], sessions: [], apiKeys: [], savedHosts: [], fulfilledCheckouts: [] };
+      return {
+        version: 1,
+        users: [],
+        magicLinks: [],
+        passkeys: [],
+        sessions: [],
+        apiKeys: [],
+        savedHosts: [],
+        fulfilledCheckouts: [],
+        hostedFiles: [],
+      };
     }
     const parsed = JSON.parse(readFileSync(this.dataFile, 'utf8')) as Partial<PortalDbData>;
     return {
@@ -207,6 +292,7 @@ export class PortalStore {
       apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
       savedHosts: Array.isArray(parsed.savedHosts) ? parsed.savedHosts : [],
       fulfilledCheckouts: Array.isArray(parsed.fulfilledCheckouts) ? parsed.fulfilledCheckouts : [],
+      hostedFiles: Array.isArray(parsed.hostedFiles) ? parsed.hostedFiles : [],
     };
   }
 
@@ -593,5 +679,126 @@ export class PortalStore {
     if (this.data.savedHosts.length === before) return false;
     this.save();
     return true;
+  }
+
+  // ---- Hosted .fmp12 Files (Per-User Isolated) ----
+
+  listHostedFiles(userId: string): HostedFileRecord[] {
+    return (this.data.hostedFiles ?? [])
+      .filter((f) => f.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  listAllHostedFiles(): HostedFileRecord[] {
+    return [...(this.data.hostedFiles ?? [])];
+  }
+
+  getHostedFile(userId: string, fileId: string): HostedFileRecord | undefined {
+    return (this.data.hostedFiles ?? []).find((f) => f.id === fileId && f.userId === userId);
+  }
+
+  getHostedFileByDbName(dbName: string): HostedFileRecord | undefined {
+    const lower = dbName.toLowerCase();
+    return (this.data.hostedFiles ?? []).find((f) => f.dbName.toLowerCase() === lower);
+  }
+
+  createHostedFile(input: {
+    id: string;
+    userId: string;
+    dbName: string;
+    displayName: string;
+    relPath: string;
+    encrypted: boolean;
+    earHint?: string;
+    desiredServing: boolean;
+    readOnly: boolean;
+    sizeBytes: number;
+  }): HostedFileRecord {
+    this.data.hostedFiles ??= [];
+    const now = new Date().toISOString();
+    const rec: HostedFileRecord = {
+      id: input.id,
+      userId: input.userId,
+      dbName: input.dbName,
+      displayName: input.displayName,
+      relPath: input.relPath,
+      encrypted: input.encrypted,
+      ...(input.earHint ? { earHint: input.earHint } : {}),
+      desiredServing: input.desiredServing,
+      readOnly: input.readOnly,
+      sizeBytes: input.sizeBytes,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.data.hostedFiles.push(rec);
+    this.save();
+    return rec;
+  }
+
+  updateHostedFile(
+    userId: string,
+    fileId: string,
+    patch: {
+      displayName?: string;
+      encrypted?: boolean;
+      earHint?: string | null;
+      desiredServing?: boolean;
+      readOnly?: boolean;
+      sizeBytes?: number;
+    },
+  ): HostedFileRecord | undefined {
+    const rec = this.getHostedFile(userId, fileId);
+    if (!rec) return undefined;
+    if (patch.displayName !== undefined) rec.displayName = patch.displayName;
+    if (patch.encrypted !== undefined) rec.encrypted = patch.encrypted;
+    if (patch.earHint === null) delete rec.earHint;
+    else if (patch.earHint !== undefined) rec.earHint = patch.earHint;
+    if (patch.desiredServing !== undefined) rec.desiredServing = patch.desiredServing;
+    if (patch.readOnly !== undefined) rec.readOnly = patch.readOnly;
+    if (patch.sizeBytes !== undefined) rec.sizeBytes = patch.sizeBytes;
+    rec.updatedAt = new Date().toISOString();
+    this.save();
+    return rec;
+  }
+
+  setHostedFileEarKey(userId: string, fileId: string, earKey: string | undefined): HostedFileRecord | undefined {
+    const rec = this.getHostedFile(userId, fileId);
+    if (!rec) return undefined;
+    if (earKey === undefined) {
+      delete rec.encryptedEarPassphrase;
+    } else {
+      rec.encryptedEarPassphrase = this.encryptSecret(earKey);
+    }
+    rec.updatedAt = new Date().toISOString();
+    this.save();
+    return rec;
+  }
+
+  getHostedFileEarKey(userId: string, fileId: string): string | undefined {
+    const rec = this.getHostedFile(userId, fileId);
+    if (!rec?.encryptedEarPassphrase) return undefined;
+    try {
+      return this.decryptSecret(rec.encryptedEarPassphrase);
+    } catch {
+      return undefined;
+    }
+  }
+
+  getHostedFileEarKeyInternal(rec: HostedFileRecord): string | undefined {
+    if (!rec.encryptedEarPassphrase) return undefined;
+    try {
+      return this.decryptSecret(rec.encryptedEarPassphrase);
+    } catch {
+      return undefined;
+    }
+  }
+
+  deleteHostedFile(userId: string, fileId: string): HostedFileRecord | undefined {
+    this.data.hostedFiles ??= [];
+    const idx = this.data.hostedFiles.findIndex((f) => f.id === fileId && f.userId === userId);
+    if (idx < 0) return undefined;
+    const [removed] = this.data.hostedFiles.splice(idx, 1);
+    this.save();
+    return removed;
   }
 }

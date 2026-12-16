@@ -5,6 +5,8 @@ import { ClientError, asClientError, denied, invalid, notFound, unauthenticated 
 import { readJson } from '../client-api/router.ts';
 import type { Logs } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
+import { handleHostedFilesRequest } from './hosted-files.ts';
+import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { isValidEmail, maskEmail, PortalStore, toPublicHost, type PortalUser } from './store.ts';
 import {
@@ -28,6 +30,8 @@ export interface PortalRouterOptions {
   logs: Logs;
   mail?: PortalMailConfig;
   stripe?: PortalStripeConfig;
+  host?: Host;
+  hostingRoot?: string;
 }
 
 function getCookie(req: IncomingMessage, name: string): string | undefined {
@@ -60,6 +64,8 @@ export class PortalRouter {
   private readonly logs: Logs;
   private readonly mail?: PortalMailConfig;
   private readonly stripe?: PortalStripeConfig;
+  private readonly host?: Host;
+  private readonly hostingRoot?: string;
 
   constructor(opts: PortalRouterOptions) {
     this.store = opts.store;
@@ -67,6 +73,8 @@ export class PortalRouter {
     this.logs = opts.logs;
     this.mail = opts.mail;
     this.stripe = opts.stripe;
+    this.host = opts.host;
+    this.hostingRoot = opts.hostingRoot;
   }
 
   /** Resolve authenticated portal user from browser session cookie (returns undefined if unauthenticated). */
@@ -147,7 +155,7 @@ export class PortalRouter {
 
       // ---- Portal API /api/portal/v1/* ----
       if (path.startsWith('/api/portal/v1/')) {
-        await this.handlePortalApi(req, res, path, method, sendJson);
+        await this.handlePortalApi(req, res, url, path, method, sendJson);
         return;
       }
 
@@ -391,6 +399,7 @@ export class PortalRouter {
   private async handlePortalApi(
     req: IncomingMessage,
     res: ServerResponse,
+    url: URL,
     path: string,
     method: string,
     sendJson: (code: number, body: unknown, extra?: Record<string, string | string[]>) => void,
@@ -402,6 +411,22 @@ export class PortalRouter {
     const origin = this.effectiveOrigin();
     const rel = path.slice('/api/portal/v1/'.length);
     const segs = rel.split('/').filter(Boolean);
+
+    if (segs[0] === 'hosted-files') {
+      if (!this.host || !this.hostingRoot) {
+        throw new ClientError(503, 'hosting-unavailable', 'File hosting is not configured on this server');
+      }
+      const handled = await handleHostedFilesRequest(
+        req,
+        res,
+        url,
+        user,
+        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs },
+        sendJson,
+      );
+      if (handled) return;
+      throw notFound();
+    }
 
     if (segs[0] === 'account' && segs.length === 1 && method === 'GET') {
       return sendJson(200, {

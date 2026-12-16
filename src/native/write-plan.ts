@@ -31,6 +31,7 @@ import {
   readHeader,
 } from './blocks.ts';
 import { verifyDeleteCandidate } from './delete-candidate.ts';
+import { rewrapEarAfterWrite, unwrapEarForWrite, type EarWriteContext } from './ear.ts';
 import { checkDeleteEffects } from './delete-effects.ts';
 import { MAX_INLINE_VALUE, checkNumberText, decodeSerialKey, encodeSerialKey, encodeText } from './encode.ts';
 import { EMPTY_KEY, indexKinds, valueIndexKey, wordKeys, type KeyChange } from './indexes.ts';
@@ -2131,8 +2132,8 @@ function planDelete(
   }
 
   cancel?.check();
-  const sourceBytes = snapshot.readRawBytes();
-  const actualSourceSha256 = sha256Buf(sourceBytes);
+  const rawSourceBytes = snapshot.readRawBytes();
+  const actualSourceSha256 = sha256Buf(rawSourceBytes);
   if (actualSourceSha256 !== snapshot.generation.sha256) {
     return refuse('version-conflict', 'source-digest-mismatch', {
       tableId,
@@ -2140,6 +2141,7 @@ function planDelete(
       profileId: R6_C_PROFILE_ID,
     });
   }
+  const sourceBytes = snapshot.unwrapRawBytes(rawSourceBytes);
 
   const deleteCancel: Cancellation = cancel ?? { deadline: Number.POSITIVE_INFINITY, check() {} };
   const effects = checkDeleteEffects(sourceBytes, tableId, deleteCancel);
@@ -2957,11 +2959,12 @@ export function planWrite(
     if (checkedSourceBytes !== undefined && checkedSourceSha256 !== undefined) {
       return { ok: true, bytes: checkedSourceBytes, sha256: checkedSourceSha256 };
     }
-    const bytes = snapshot.readRawBytes();
-    const digest = sha256Buf(bytes);
+    const rawBytes = snapshot.readRawBytes();
+    const digest = sha256Buf(rawBytes);
     if (digest !== snapshot.generation.sha256) {
       return { ok: false, refusal: refuse('version-conflict', 'source-digest-mismatch', { tableId }) };
     }
+    const bytes = snapshot.unwrapRawBytes(rawBytes);
     checkedSourceBytes = bytes;
     checkedSourceSha256 = digest;
     return { ok: true, bytes, sha256: digest };
@@ -8473,7 +8476,11 @@ function verifyDeletePlanReconciliation(
  *   manufacturing `dependents:'caller-supplied'` or `researchCandidate`, then reparses and verifies
  *   the complete expected write set. Discards the private candidate on any failure; `source` is never mutated.
  */
-export function buildCandidate(source: Buffer, preparedWrite: PreparedWrite): CandidateResult {
+export function buildCandidate(
+  source: Buffer,
+  preparedWrite: PreparedWrite,
+  opts?: { earKey?: string },
+): CandidateResult {
   if (!Buffer.isBuffer(source) || utilTypes.isProxy(source)) {
     return {
       ok: false,
@@ -8591,8 +8598,25 @@ export function buildCandidate(source: Buffer, preparedWrite: PreparedWrite): Ca
     };
   }
 
+  let earCtx: EarWriteContext;
+  try {
+    earCtx = unwrapEarForWrite(source, opts?.earKey);
+  } catch (err) {
+    return {
+      ok: false,
+      kind: 'candidate-failed',
+      category: 'candidate-build-failed',
+      code: 'ear-unwrap-failed',
+      detailCode: err instanceof Error ? err.message : 'ear-unwrap-error',
+      publicationGate: 'closed',
+      profileId: internal.profileId,
+      planId: internal.planId,
+    };
+  }
+  const plainSource = earCtx.plainBytes;
+
   // Always clone source into a fresh owned buffer before any low-level native call.
-  const owned = Buffer.from(source);
+  const owned = Buffer.from(plainSource);
   let candidate: Buffer;
   let dirtyBlocks: number[];
   let newBlocks: number[];
@@ -8706,8 +8730,8 @@ export function buildCandidate(source: Buffer, preparedWrite: PreparedWrite): Ca
   try {
     problems =
       internal.binding.operation === 'delete'
-        ? verifyDeletePlanReconciliation(source, candidate, dirtyBlocks, deleteReport!, internal)
-        : verifyCandidateAgainstPlan(source, candidate, dirtyBlocks, internal);
+        ? verifyDeletePlanReconciliation(plainSource, candidate, dirtyBlocks, deleteReport!, internal)
+        : verifyCandidateAgainstPlan(plainSource, candidate, dirtyBlocks, internal);
   } catch {
     problems = ['candidate-reparse-threw'];
   }
@@ -8724,6 +8748,25 @@ export function buildCandidate(source: Buffer, preparedWrite: PreparedWrite): Ca
     };
   }
 
+  let finalBytes = candidate;
+  let finalSha256: string;
+  try {
+    const wrapped = rewrapEarAfterWrite(candidate, earCtx);
+    finalBytes = wrapped.bytes;
+    finalSha256 = wrapped.sha256;
+  } catch (err) {
+    return {
+      ok: false,
+      kind: 'candidate-failed',
+      category: 'candidate-build-failed',
+      code: 'ear-reencrypt-failed',
+      detailCode: err instanceof Error ? err.message : 'ear-reencrypt-error',
+      publicationGate: 'closed',
+      profileId: internal.profileId,
+      planId: internal.planId,
+    };
+  }
+
   return {
     ok: true,
     kind: 'candidate-built',
@@ -8732,8 +8775,8 @@ export function buildCandidate(source: Buffer, preparedWrite: PreparedWrite): Ca
     profileId: internal.profileId,
     planId: internal.planId,
     binding: internal.binding,
-    candidate,
-    candidateSha256: sha256Buf(candidate),
+    candidate: finalBytes,
+    candidateSha256: finalSha256,
     dirtyBlocks,
     newBlocks,
     fileSeq: outSeq,

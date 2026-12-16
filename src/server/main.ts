@@ -14,6 +14,7 @@ import { UiNavigationBridge } from '../agent/ui-bridge.ts';
 import { FmsWireSource } from '../fms-wire/read-source.ts';
 import { PortalStore } from '../portal/store.ts';
 import { PortalRouter } from '../portal/router.ts';
+import { restorePersistedHostedFiles } from '../portal/hosted-files.ts';
 import { serveShell } from './shell.ts';
 import { isBrandAssetPath, serveBrandAsset, serveHealth, serveLanding } from './landing.ts';
 import { loadConfig } from './config.ts';
@@ -89,7 +90,16 @@ const sessionSweepTimer = setInterval(() => {
 }, 30_000);
 sessionSweepTimer.unref();
 const portalStore = new PortalStore(config.portal!.dataFile!, config.portal!.keyFile!);
-const portal = new PortalRouter({ store: portalStore, origin, logs, mail: config.portal?.mail, stripe: config.portal?.stripe });
+await restorePersistedHostedFiles(host, config.hostingRoot, portalStore, logs);
+const portal = new PortalRouter({
+  store: portalStore,
+  origin,
+  logs,
+  mail: config.portal?.mail,
+  stripe: config.portal?.stripe,
+  host,
+  hostingRoot: config.hostingRoot,
+});
 const shared: Shared = {
   host, fmsWire, uiBridge, config, logs, ops, origin,
   sessions,

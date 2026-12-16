@@ -90,6 +90,7 @@ import {
   type ReceiptLookupResult,
 } from './recover.ts';
 import { Snapshot } from './snapshot.ts';
+import { rewrapEarAfterWrite, unwrapEarForWrite } from './ear.ts';
 import { NativeError, type Generation } from './types.ts';
 import {
   R6_A_PROFILE_ID,
@@ -159,6 +160,8 @@ export interface AdminDatabaseStatus {
   readonly openedAt?: string;
   readonly refusedCode?: string;
   readonly refusedMessage?: string;
+  readonly earEncrypted?: boolean;
+  readonly earHint?: string;
   readonly devGrantFmodataToFullAccess?: boolean;
   readonly devGrantClientToFullAccess?: boolean;
   readonly localFileAccess?: boolean;
@@ -184,6 +187,10 @@ interface Hosted {
   readonly handedOff: Set<Snapshot>;
   clonePath?: string;
   expectedOpenSha256?: string;
+  earKey?: string;
+  earEncrypted?: boolean;
+  earHint?: string;
+  managedExternally?: boolean;
   refused?: { code: string; message: string };
   seq: number;
 }
@@ -194,6 +201,7 @@ export interface HostStageSession {
   readonly parentDir: string;
   readonly parentId: { readonly dev: number; readonly ino: number };
   readonly sourceDev: number;
+  readonly earKey?: string;
   readonly readSourceBytes: () => Buffer;
   readonly confirmUnchanged: () => void;
   readonly releaseLease: () => void;
@@ -401,6 +409,7 @@ interface InternalHostTxSession {
   readonly parentDir: string;
   readonly parentId: { readonly dev: number; readonly ino: number };
   readonly sourceDev: number;
+  readonly earKey?: string;
   readonly readSourceBytes: () => Buffer;
   readonly confirmUnchanged: () => void;
   readonly lookupReceipt: (transactionId: string) => ReceiptLookupResult;
@@ -462,6 +471,8 @@ function toAdminDatabaseStatus(h: Hosted): AdminDatabaseStatus {
       openedAt: h.current.generation.openedAt,
     } : {}),
     ...(h.refused ? { refusedCode: h.refused.code, refusedMessage: h.refused.message } : {}),
+    ...(h.earEncrypted !== undefined ? { earEncrypted: h.earEncrypted } : {}),
+    ...(h.earHint ? { earHint: h.earHint } : {}),
     ...(h.devGrantFmodataToFullAccess !== undefined ? { devGrantFmodataToFullAccess: h.devGrantFmodataToFullAccess } : {}),
     ...(h.devGrantClientToFullAccess !== undefined ? { devGrantClientToFullAccess: h.devGrantClientToFullAccess } : {}),
     ...(h.localFileAccess !== undefined ? { localFileAccess: h.localFileAccess } : {}),
@@ -1273,6 +1284,7 @@ export class Host {
           parentDir: h.parentDir,
           parentId: h.parentId,
           inputFd: h.inputFd,
+          earKey: h.earKey,
         },
         HOST_JOURNAL_AUTHORITY,
       );
@@ -1385,7 +1397,7 @@ export class Host {
       const snap = new Snapshot(h.name, cloneFd, gen, () => {
         if (snapRef) h.handedOff.delete(snapRef);
         this.#discard(clone!, own);
-      });
+      }, h.earKey);
       snapRef = snap;
       h.current = snap;
       cloneFd = undefined;
@@ -1419,6 +1431,17 @@ export class Host {
 
   databases(): DatabaseConfig[] {
     return [...this.#hosted.values()].map(cloneDatabaseConfig);
+  }
+
+  /** Databases owned by config.json (excludes portal-managed hosted files whose state is persisted in PortalStore). */
+  persistedConfigDatabases(): DatabaseConfig[] {
+    return [...this.#hosted.values()].filter((h) => !h.managedExternally).map(cloneDatabaseConfig);
+  }
+
+  /** Mark a database as managed outside config.json (e.g. PortalStore) so admin config saves never duplicate it. */
+  markManagedExternally(name: string, managedExternally: boolean): void {
+    const h = this.#hosted.get(name.toLowerCase());
+    if (h) h.managedExternally = managedExternally;
   }
 
   config(name: string): DatabaseConfig | undefined {
@@ -1603,7 +1626,7 @@ export class Host {
       const snapshot = new Snapshot(h.name, cloneFd, gen, () => {
         if (snapRef) h.handedOff.delete(snapRef);
         this.#discard(clonePath, own);
-      });
+      }, h.earKey);
       snapRef = snapshot;
       cloneFd = undefined;
       transferred = true;
@@ -1890,6 +1913,7 @@ export class Host {
         parentDir: h.parentDir,
         parentId: Object.freeze({ dev: h.parentId.dev, ino: h.parentId.ino }),
         sourceDev: snap.generation.dev,
+        earKey: h.earKey,
         readSourceBytes: (): Buffer => this.#readInputPositional(h, snap),
         confirmUnchanged: (): void => this.#verifyStageEnvironment(h, snap),
         lookupReceipt: (transactionId: string): ReceiptLookupResult => {
@@ -2066,6 +2090,7 @@ export class Host {
         parentDir: h.parentDir,
         parentId: Object.freeze({ dev: h.parentId.dev, ino: h.parentId.ino }),
         sourceDev: snap.generation.dev,
+        earKey: h.earKey,
         readSourceBytes: (): Buffer => this.#readInputPositional(h, snap),
         confirmUnchanged: (): void => this.#verifyStageEnvironment(h, snap),
         releaseLease,
@@ -2189,6 +2214,7 @@ export class Host {
         parentDir: h.parentDir,
         parentId: h.parentId,
         inputFd: h.inputFd,
+        earKey: h.earKey,
       },
       HOST_JOURNAL_AUTHORITY,
     );
@@ -2227,7 +2253,7 @@ export class Host {
   /** Register a new database at runtime (optionally admitting and opening it immediately). */
   async addDatabase(
     cfg: DatabaseConfig,
-    opts?: { open?: boolean; rollbackOnOpenFailure?: boolean },
+    opts?: { open?: boolean; rollbackOnOpenFailure?: boolean; managedExternally?: boolean },
   ): Promise<AdminDatabaseStatus> {
     if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
     const dbName = cfg.name;
@@ -2262,6 +2288,7 @@ export class Host {
         parentDir: dirname(validatedPath),
         parentId: this.#rootId,
         handedOff: new Set<Snapshot>(),
+        managedExternally: opts?.managedExternally === true,
         seq: 0,
       };
       this.#hosted.set(key, h);
@@ -2362,6 +2389,24 @@ export class Host {
       if (!h) throw new NativeError('no-database', 'unknown database');
       h.readOnly = readOnly;
       this.#event('host.config-updated', { db: h.name, readOnly });
+      return toAdminDatabaseStatus(h);
+    });
+  }
+
+  /** Set or clear the in-memory EAR decryption key for a hosted database (never logged or written to config). */
+  async setDatabaseEarKey(
+    name: string,
+    earKey: string | undefined,
+    meta?: { encrypted?: boolean; hint?: string },
+  ): Promise<AdminDatabaseStatus> {
+    if (this.#closing || this.#closed) throw new NativeError('host-closed', 'host is closed');
+    const key = name.toLowerCase();
+    return withDatabaseWriteQueue(this, key, async () => {
+      const h = this.#hosted.get(key);
+      if (!h) throw new NativeError('no-database', 'unknown database');
+      h.earKey = earKey;
+      if (meta?.encrypted !== undefined) h.earEncrypted = meta.encrypted;
+      if (meta?.hint !== undefined) h.earHint = meta.hint;
       return toAdminDatabaseStatus(h);
     });
   }
@@ -3410,6 +3455,7 @@ export async function stageTransaction(
         parentDir,
         parentId,
         sourceDev,
+        earKey,
         readSourceBytes,
         confirmUnchanged,
         releaseLease,
@@ -3585,7 +3631,7 @@ export async function stageTransaction(
 
         let built: ReturnType<typeof buildCandidate>;
         try {
-          built = buildCandidate(sourceBytes, plan);
+          built = buildCandidate(sourceBytes, plan, { earKey });
         } catch {
           return failStage('stage-failed', 'candidate-build-failed', 'unexpected-candidate-error', {
             profileId: plan.profileId,
@@ -3835,6 +3881,7 @@ export async function transact(
         parentDir,
         parentId,
         sourceDev,
+        earKey,
         readSourceBytes,
         confirmUnchanged,
         lookupReceipt,
@@ -4201,7 +4248,7 @@ export async function transact(
 
         let built: ReturnType<typeof buildCandidate>;
         try {
-          built = buildCandidate(sourceBytes, plan);
+          built = buildCandidate(sourceBytes, plan, { earKey });
         } catch {
           return failTransact('tx-failed', 'candidate-build-failed', 'unexpected-candidate-error', {
             transactionId: txId,
@@ -4599,6 +4646,7 @@ export async function transactDesign(
         parentDir,
         parentId,
         sourceDev,
+        earKey,
         readSourceBytes,
         confirmUnchanged,
         lookupReceipt,
@@ -4724,8 +4772,21 @@ export async function transactDesign(
         }
 
         // 3. Plan & build candidate purely in memory (zero file mutation on failure)
-        const sourceBytes = readSourceBytes();
-        const plan = planDesignTransaction(sourceBytes, snapshot, clonedOps, principal.accountName ?? 'Admin');
+        const rawSourceBytes = readSourceBytes();
+        let earCtx;
+        try {
+          earCtx = unwrapEarForWrite(rawSourceBytes, earKey);
+        } catch (err) {
+          return {
+            ok: false,
+            status: 500,
+            category: 'internal-error',
+            code: 'ear-unwrap-failed',
+            message: err instanceof Error ? err.message : 'failed to decrypt EAR source for design write',
+            transactionId: txId,
+          };
+        }
+        const plan = planDesignTransaction(earCtx.plainBytes, snapshot, clonedOps, principal.accountName ?? 'Admin');
         if (!plan.ok) {
           const status =
             plan.category === 'conflict' ? 409 : plan.category === 'unsupported' ? 501 : plan.category === 'validation-error' ? 400 : 500;
@@ -4735,6 +4796,22 @@ export async function transactDesign(
             category: plan.category,
             code: plan.code,
             message: plan.message,
+            transactionId: txId,
+          };
+        }
+        let finalCandidate: Buffer;
+        let finalCandidateSha256: string;
+        try {
+          const wrapped = rewrapEarAfterWrite(plan.candidate, earCtx);
+          finalCandidate = wrapped.bytes;
+          finalCandidateSha256 = wrapped.sha256;
+        } catch (err) {
+          return {
+            ok: false,
+            status: 500,
+            category: 'internal-error',
+            code: 'ear-reencrypt-failed',
+            message: err instanceof Error ? err.message : 'failed to re-encrypt EAR design candidate',
             transactionId: txId,
           };
         }
@@ -4753,8 +4830,8 @@ export async function transactDesign(
           parentDir,
           expectedParentId: parentId,
           expectedSourceDev: sourceDev,
-          candidate: plan.candidate,
-          expectedCandidateSha256: plan.candidateSha256,
+          candidate: finalCandidate,
+          expectedCandidateSha256: finalCandidateSha256,
         });
         if (!staged.ok) {
           return { ok: false, status: 503, category: 'commit-failed', code: staged.code, message: 'failed to stage design candidate', transactionId: txId };
@@ -4777,7 +4854,7 @@ export async function transactDesign(
             channel: principal.channel ?? 'client',
             requestDigest,
             oldSha256: snapshot.generation.sha256,
-            newSha256: plan.candidateSha256,
+            newSha256: finalCandidateSha256,
             tableId: 0,
             operation: 'design',
             recordId: 0,
@@ -4899,6 +4976,7 @@ export async function transactContainer(
         parentDir,
         parentId,
         sourceDev,
+        earKey,
         readSourceBytes,
         confirmUnchanged,
         commitCandidate,
@@ -4932,8 +5010,9 @@ export async function transactContainer(
         const expectedRecordModId = rec.modId ?? 0;
         const nextRecordModId = expectedRecordModId + 1;
 
-        const srcBytes = readSourceBytes();
-        const file = new FmpFile(srcBytes);
+        const rawSrcBytes = readSourceBytes();
+        const earCtx = unwrapEarForWrite(rawSrcBytes, earKey);
+        const file = new FmpFile(earCtx.plainBytes);
         const root = buildTree(file, () => true, file.chunks(undefined, [req.tableId]));
         const built = buildLocalContainerBlobEdits(root, req.tableId, req.recordId, req.fieldId, req.repetition, req.payload);
         if (built.edits.length === 0) {
@@ -4945,8 +5024,10 @@ export async function transactContainer(
             blobId: built.blobId,
           };
         }
-        const mutated = mutateCatalog(srcBytes, built.edits);
-        const candidateSha256 = createHash('sha256').update(mutated.file).digest('hex');
+        const mutated = mutateCatalog(earCtx.plainBytes, built.edits);
+        const wrapped = rewrapEarAfterWrite(mutated.file, earCtx);
+        const candidateBytes = wrapped.bytes;
+        const candidateSha256 = wrapped.sha256;
         confirmUnchanged();
         const txId = `cnt-${randomUUID()}`;
         const planId = `r6a_${randomUUID()}`;
@@ -4963,7 +5044,7 @@ export async function transactContainer(
           parentDir,
           expectedParentId: parentId,
           expectedSourceDev: sourceDev,
-          candidate: mutated.file,
+          candidate: candidateBytes,
           expectedCandidateSha256: candidateSha256,
         });
         if (!staged.ok) {
