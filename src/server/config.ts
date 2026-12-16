@@ -23,12 +23,14 @@ import { syncDirectory } from '../native/recover.ts';
 import { DEFAULT_FMS_WIRE_LIMITS, type FmsAllowedHostConfig, type FmsWireConfig } from '../fms-wire/types.ts';
 import type { PortalMailConfig } from '../portal/mail.ts';
 import type { PortalGitHubConfig } from '../portal/github.ts';
+import type { PortalStripeConfig } from '../portal/stripe.ts';
 
 export interface PortalConfig {
   dataFile?: string;
   keyFile?: string;
   mail?: PortalMailConfig;
   github?: PortalGitHubConfig;
+  stripe?: PortalStripeConfig;
 }
 
 export interface AdminConfig {
@@ -201,6 +203,7 @@ export function loadConfig(path: string): ServerConfig {
     keyFile: rawPortal?.keyFile ? resolve(portalDir, rawPortal.keyFile) : join(portalDir, 'portal.key'),
     mail: rawPortal?.mail,
     github: rawPortal?.github,
+    stripe: rawPortal?.stripe,
   };
   return { ...(raw as ServerConfig), limits, client, admin, fmsWire, portal };
 }

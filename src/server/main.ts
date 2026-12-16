@@ -69,7 +69,7 @@ const sessionSweepTimer = setInterval(() => {
 }, 30_000);
 sessionSweepTimer.unref();
 const portalStore = new PortalStore(config.portal!.dataFile!, config.portal!.keyFile!);
-const portal = new PortalRouter({ store: portalStore, origin, logs, mail: config.portal?.mail });
+const portal = new PortalRouter({ store: portalStore, origin, logs, mail: config.portal?.mail, stripe: config.portal?.stripe });
 const shared: Shared = {
   host, fmsWire, uiBridge, config, logs, ops, origin,
   sessions,

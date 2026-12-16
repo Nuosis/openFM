@@ -176,8 +176,8 @@ try {
   assert.ok(landing.text.includes('/portal/'), 'Landing missing /portal/ link');
   const portalPage = await reqHttps('GET', '/portal/');
   assert.equal(portalPage.status, 200);
-  assert.ok(portalPage.text.includes('Email a sign-in link'), 'Portal missing CIG magic-link button');
-  assert.ok(portalPage.text.includes('Sign in with passkey'), 'Portal missing CIG passkey button');
+  assert.ok(portalPage.text.includes('Sign in with passkey'), 'Portal missing passkey-first button');
+  assert.ok(portalPage.text.includes('Set up access'), 'Portal missing Set up access button');
 
   // 2. Magic-link sign-in + replay rejection
   const u1 = await signInUser('dev1@example.com');

@@ -203,35 +203,41 @@ export function renderPortalHtml(): string {
   </style>
 </head>
 <body>
-  <!-- Unauthenticated CIG-style Sign-In -->
+  <!-- Unauthenticated Passkey-First Sign-In & Setup / Stripe Flow -->
   <div id="signin-view" class="signin-wrap hidden">
     <div class="signin-card">
       <div class="signin-header">
         <img src="/assets/openfm-logo-dark.svg" alt="openFM">
         <h1>Sign in</h1>
-        <p>openFM Developer Portal</p>
+        <p>openFM Hosted ADK</p>
       </div>
 
       <div id="auth-invalid-alert" class="alert alert-warn hidden">
-        That sign-in link was invalid or expired. Request a new one.
+        That sign-in link was invalid or expired. Use Set up access below to request a new one.
       </div>
 
-      <form id="magic-form" class="field" autocomplete="on">
-        <label for="login-email">Email</label>
+      <div id="checkout-status" class="alert hidden"></div>
+
+      <div id="passkey-block" style="display:flex;flex-direction:column;gap:12px;">
+        <button id="passkey-btn" type="button" class="btn btn-primary">Sign in with passkey</button>
+        <div id="passkey-err" class="alert alert-err hidden"></div>
+      </div>
+
+      <div class="divider">or</div>
+
+      <button id="show-setup-btn" type="button" class="btn btn-outline">Don&rsquo;t have a passkey? Set up access</button>
+
+      <form id="setup-form" class="field hidden" autocomplete="on" style="margin-top:4px;">
+        <label for="login-email">Email address</label>
         <input id="login-email" name="email" type="email" required placeholder="you@company.com" autocomplete="email">
-        <button id="magic-btn" type="submit" class="btn btn-primary" style="margin-top: 8px;">Email a sign-in link</button>
+        <p style="font-size:12.5px;color:var(--muted);margin:4px 0 6px;">Returning customers receive a sign-in link. New customers go to Stripe ($100 USD once) and receive their sign-in link right after payment.</p>
+        <button id="setup-btn" type="submit" class="btn btn-primary">Continue</button>
       </form>
 
       <div id="link-status" class="alert hidden"></div>
 
-      <div id="passkey-block" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="divider">or</div>
-        <button id="passkey-btn" type="button" class="btn btn-outline">Sign in with passkey</button>
-        <div id="passkey-err" class="alert alert-err hidden"></div>
-      </div>
-
       <div style="text-align:center;font-size:13px;color:var(--muted);">
-        <a href="/">Server Status</a> &middot; <a href="/app/">Open openFM Client</a>
+        <a href="/">&larr; Back to openFM</a>
       </div>
     </div>
   </div>
@@ -392,9 +398,31 @@ export function renderPortalHtml(): string {
         const params = new URLSearchParams(window.location.search);
         if (params.get('auth') === 'invalid') {
           $('auth-invalid-alert').classList.remove('hidden');
+          $('setup-form').classList.remove('hidden');
         }
-        if (passkeySupported()) {
-          $('passkey-block').classList.remove('hidden');
+        if (params.get('checkout') === 'cancelled') {
+          const cs = $('checkout-status');
+          cs.className = 'alert alert-warn';
+          cs.textContent = 'Checkout was cancelled. Enter your email under Set up access whenever you are ready.';
+          cs.classList.remove('hidden');
+          $('setup-form').classList.remove('hidden');
+        }
+        if (params.get('checkout') === 'success' && params.get('session_id')) {
+          const cs = $('checkout-status');
+          cs.className = 'alert alert-ok';
+          cs.textContent = 'Confirming your payment and sending your sign-in link...';
+          cs.classList.remove('hidden');
+          try {
+            const done = await api('POST', '/auth/checkout-complete', { sessionId: params.get('session_id') });
+            cs.textContent = 'Payment confirmed! We emailed your sign-in link to ' + done.sent_to + '. Click it to enter your portal and add a passkey.';
+          } catch (err) {
+            cs.className = 'alert alert-err';
+            cs.textContent = err.message || 'Could not confirm payment. Use Set up access with your email to request your sign-in link.';
+          }
+        }
+        if (!passkeySupported()) {
+          $('passkey-block').classList.add('hidden');
+          $('setup-form').classList.remove('hidden');
         }
         const sess = await api('GET', '/auth/session');
         if (!sess.authenticated) {
@@ -539,22 +567,35 @@ export function renderPortalHtml(): string {
         }
       }
 
-      // Sign-in form
-      $('magic-form').addEventListener('submit', async (ev) => {
+      // Toggle Setup / Email form
+      $('show-setup-btn').addEventListener('click', () => {
+        $('setup-form').classList.remove('hidden');
+        $('login-email').focus();
+      });
+
+      // Setup / Email submit -> returning paid customer gets magic link; new customer goes to Stripe
+      $('setup-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const email = $('login-email').value.trim();
-        const btn = $('magic-btn');
+        const btn = $('setup-btn');
         const st = $('link-status');
         btn.disabled = true;
         st.classList.add('hidden');
         try {
-          const res = await api('POST', '/auth/magic-link', { email });
+          const res = await api('POST', '/auth/setup', { email });
+          if (res.action === 'checkout' && res.checkoutUrl) {
+            st.className = 'alert alert-ok';
+            st.textContent = 'Redirecting to Stripe checkout...';
+            st.classList.remove('hidden');
+            window.location.href = res.checkoutUrl;
+            return;
+          }
           st.className = 'alert alert-ok';
           st.textContent = 'Sign-in link sent to ' + res.sent_to + '. Check your email.';
           st.classList.remove('hidden');
         } catch (err) {
           st.className = 'alert alert-err';
-          st.textContent = err.message || 'Could not send sign-in link.';
+          st.textContent = err.message || 'Could not continue setup.';
           st.classList.remove('hidden');
         } finally {
           btn.disabled = false;

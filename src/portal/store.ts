@@ -10,6 +10,10 @@ export interface PortalUser {
   id: string;
   email: string;
   plan: PortalPlan;
+  entitlementKind?: 'lifetime' | 'annual' | 'monthly';
+  stripeCustomerId?: string;
+  stripeSubscriptionId?: string;
+  billingSuspended?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -85,6 +89,16 @@ export interface PublicSavedHost {
   updatedAt: string;
 }
 
+export interface FulfilledCheckoutRecord {
+  sessionId: string;
+  userId: string;
+  email: string;
+  cohort?: 'lifetime' | 'annual' | 'monthly';
+  customerId?: string;
+  subscriptionId?: string;
+  fulfilledAt: string;
+}
+
 interface PortalDbData {
   version: 1;
   users: PortalUser[];
@@ -93,6 +107,7 @@ interface PortalDbData {
   sessions: PortalSessionRecord[];
   apiKeys: ApiKeyRecord[];
   savedHosts: SavedHostRecord[];
+  fulfilledCheckouts?: FulfilledCheckoutRecord[];
 }
 
 interface WebAuthnChallenge {
@@ -180,7 +195,7 @@ export class PortalStore {
 
   private loadData(): PortalDbData {
     if (!existsSync(this.dataFile)) {
-      return { version: 1, users: [], magicLinks: [], passkeys: [], sessions: [], apiKeys: [], savedHosts: [] };
+      return { version: 1, users: [], magicLinks: [], passkeys: [], sessions: [], apiKeys: [], savedHosts: [], fulfilledCheckouts: [] };
     }
     const parsed = JSON.parse(readFileSync(this.dataFile, 'utf8')) as Partial<PortalDbData>;
     return {
@@ -191,6 +206,7 @@ export class PortalStore {
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
       apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
       savedHosts: Array.isArray(parsed.savedHosts) ? parsed.savedHosts : [],
+      fulfilledCheckouts: Array.isArray(parsed.fulfilledCheckouts) ? parsed.fulfilledCheckouts : [],
     };
   }
 
@@ -242,11 +258,12 @@ export class PortalStore {
     return [...this.data.users];
   }
 
-  setUserPlan(userIdOrEmail: string, plan: PortalPlan): PortalUser | undefined {
+  setUserPlan(userIdOrEmail: string, plan: PortalPlan, opts?: { billingSuspended?: boolean }): PortalUser | undefined {
     const target = this.data.users.find((u) => u.id === userIdOrEmail || u.email === normalizeEmail(userIdOrEmail));
     if (!target) return undefined;
     const prevPlan = target.plan;
     target.plan = plan;
+    target.billingSuspended = opts?.billingSuspended === true ? true : undefined;
     target.updatedAt = new Date().toISOString();
     this.save();
     if (prevPlan === 'dev' && plan !== 'dev') {
@@ -255,6 +272,59 @@ export class PortalStore {
       }
     }
     return target;
+  }
+
+  // ---- Stripe Checkout Fulfillment (Idempotent) ----
+
+  getConfirmedSalesCount(): number {
+    const envBase = Number(process.env.OPENFM_CONFIRMED_SALES ?? '0');
+    const base = Number.isFinite(envBase) && envBase > 0 ? Math.floor(envBase) : 0;
+    return Math.max(base, (this.data.fulfilledCheckouts ?? []).length);
+  }
+
+  recordFulfilledCheckout(params: {
+    sessionId: string;
+    email: string;
+    cohort?: 'lifetime' | 'annual' | 'monthly';
+    customerId?: string;
+    subscriptionId?: string;
+  }): { user: PortalUser; newlyFulfilled: boolean } {
+    this.data.fulfilledCheckouts ??= [];
+    const existing = this.data.fulfilledCheckouts.find((c) => c.sessionId === params.sessionId);
+    if (existing) {
+      // Never re-upgrade an admin-downgraded user on a replayed checkout session.
+      const priorUser = this.getUserById(existing.userId) ?? this.getUserByEmail(existing.email) ?? this.findOrCreateUser(existing.email, 'free');
+      return { user: priorUser, newlyFulfilled: false };
+    }
+    const user = this.findOrCreateUser(params.email, 'dev');
+    user.plan = 'dev';
+    if (params.cohort) user.entitlementKind = params.cohort;
+    if (params.customerId) user.stripeCustomerId = params.customerId;
+    if (params.subscriptionId) user.stripeSubscriptionId = params.subscriptionId;
+    user.updatedAt = new Date().toISOString();
+    this.data.fulfilledCheckouts.push({
+      sessionId: params.sessionId,
+      userId: user.id,
+      email: user.email,
+      ...(params.cohort ? { cohort: params.cohort } : {}),
+      ...(params.customerId ? { customerId: params.customerId } : {}),
+      ...(params.subscriptionId ? { subscriptionId: params.subscriptionId } : {}),
+      fulfilledAt: new Date().toISOString(),
+    });
+    this.save();
+    return { user, newlyFulfilled: true };
+  }
+
+  revokeSubscriptionAccess(subscriptionId: string): PortalUser | undefined {
+    const user = this.data.users.find((u) => u.stripeSubscriptionId === subscriptionId);
+    if (!user || user.entitlementKind === 'lifetime' || user.plan !== 'dev') return undefined;
+    return this.setUserPlan(user.id, 'free', { billingSuspended: true });
+  }
+
+  restoreSubscriptionAccess(subscriptionId: string): PortalUser | undefined {
+    const user = this.data.users.find((u) => u.stripeSubscriptionId === subscriptionId);
+    if (!user || user.billingSuspended !== true) return undefined;
+    return this.setUserPlan(user.id, 'dev', { billingSuspended: false });
   }
 
   // ---- Magic Links ----

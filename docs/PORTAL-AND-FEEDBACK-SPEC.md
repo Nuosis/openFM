@@ -7,16 +7,20 @@
 
 ## 1. User Flows
 
-### Flow P1 — CIG-Style Passwordless Sign-In (`/portal/` & `/auth/*`)
-1. From `/` (landing page), clicking **Developer Portal / Sign In** navigates to `/portal/`.
-2. Unauthenticated users see a centered dark-mode sign-in card (`#000000` background, max-width `440px`, openFM logo):
-   - **Email address** input + primary **"Email a sign-in link"** button (`POST /auth/magic-link`).
-   - `"or"` divider + **"Sign in with passkey"** button (`POST /auth/passkey/login/begin` → WebAuthn → `/finish`) when browser supports WebAuthn.
-   - Invalid/expired link query (`?auth=invalid`) displays a warning alert.
-3. Requesting a magic link sends a single-use link (15-minute TTL, SHA-256 hashed at rest) via the configured mailer (Clarity backend system mail, webhook, or local dev sink) and shows confirmation with masked email.
+### Flow P1 — Passkey-First Sign-In & Setup / Stripe `$100` Onboarding (`/portal/` & `/auth/*`)
+1. Opening `/portal/` unauthenticated renders a centered dark-mode sign-in card (`#000000` background, max-width `440px`, openFM logo):
+   - **Primary action:** **"Sign in with passkey"** (`POST /auth/passkey/login/begin` → WebAuthn → `/finish`).
+   - **Secondary action:** **"Don't have a passkey? Set up access"** button which reveals the **Setup / Email** form.
+   - Invalid/expired link query (`?auth=invalid`) displays a warning alert; cancelled checkout (`?checkout=cancelled`) displays an informational notice.
+2. In the Setup form, the user enters their **Email** and submits (`POST /auth/setup`):
+   - **Returning paid customer (`user` exists with `plan === 'dev'`):** immediately emails a single-use magic link (15-minute TTL, SHA-256 hashed at rest) and returns `{ action: "magic-link", sent_to: masked }`.
+   - **New customer (email not found, or existing `plan === 'free'`):** creates a Stripe Checkout Session for the active Founding offer (`$100 USD` one-time for first 1,000 confirmed sales; `$100 USD/year` for #1,001–#2,000; `$100 USD/month` thereafter) and returns `{ action: "checkout", checkoutUrl }`, redirecting the browser to Stripe Checkout.
+3. On Stripe Checkout success:
+   - Both the Stripe return flow (`GET /portal/?checkout=success&session_id=...` → `POST /auth/checkout-complete`) and `POST /api/portal/v1/stripe/webhook` verify payment with Stripe (`payment_status === 'paid'`), idempotently create/upgrade the user to `plan: 'dev'` (incrementing `confirmedSales` once per `checkoutSessionId`), and email their single-use magic link **once**.
+   - `/portal/?checkout=success` confirms payment and tells the user to check their email for the sign-in link.
 4. Opening `GET /auth/verify?token=...` consumes the token, sets a `Secure; HttpOnly; SameSite=Lax` session cookie, and redirects to `/portal/`.
 5. Authenticated human sessions can enroll a passkey (`POST /auth/passkey/register/begin|finish`); API-key or non-human sessions are rejected with `403`.
-6. Clicking **Sign out** (`POST /auth/signout`) clears the cookie and returns to the sign-in card.
+6. Clicking **Sign out** (`POST /auth/signout`) clears the cookie and returns to the passkey-first sign-in card.
 
 ### Flow P2 — Free Tier: Copy-Paste Local CLI & Server Agent Kit
 1. New accounts start on `plan: "free"`.

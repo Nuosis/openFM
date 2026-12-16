@@ -7,6 +7,15 @@ import type { Logs } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { isValidEmail, maskEmail, PortalStore, toPublicHost, type PortalUser } from './store.ts';
+import {
+  createCheckoutSession,
+  resolveStripeSecretKey,
+  resolveStripeWebhookSecret,
+  retrieveCheckoutSession,
+  validateStripeSessionObject,
+  verifyStripeWebhookSignature,
+  type PortalStripeConfig,
+} from './stripe.ts';
 import { renderPortalHtml } from './ui.ts';
 import { verifyAssertion, verifyRegistration } from './webauthn.ts';
 
@@ -18,6 +27,7 @@ export interface PortalRouterOptions {
   origin: string;
   logs: Logs;
   mail?: PortalMailConfig;
+  stripe?: PortalStripeConfig;
 }
 
 function getCookie(req: IncomingMessage, name: string): string | undefined {
@@ -49,12 +59,14 @@ export class PortalRouter {
   private readonly origin: string;
   private readonly logs: Logs;
   private readonly mail?: PortalMailConfig;
+  private readonly stripe?: PortalStripeConfig;
 
   constructor(opts: PortalRouterOptions) {
     this.store = opts.store;
     this.origin = opts.origin.replace(/\/+$/, '');
     this.logs = opts.logs;
     this.mail = opts.mail;
+    this.stripe = opts.stripe;
   }
 
   /** Resolve authenticated portal user from browser session cookie (returns undefined if unauthenticated). */
@@ -127,6 +139,12 @@ export class PortalRouter {
         return;
       }
 
+      // ---- Stripe Webhook (unauthenticated; verified by Stripe-Signature HMAC) ----
+      if (path === '/api/portal/v1/stripe/webhook' && method === 'POST') {
+        await this.handleStripeWebhook(req, sendJson);
+        return;
+      }
+
       // ---- Portal API /api/portal/v1/* ----
       if (path.startsWith('/api/portal/v1/')) {
         await this.handlePortalApi(req, res, path, method, sendJson);
@@ -163,12 +181,74 @@ export class PortalRouter {
       });
     }
 
+    if (path === '/auth/setup' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const canonicalOrigin = this.requireCanonicalOrigin();
+      const body = await readJson(req, MAX_BODY);
+      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      if (!isValidEmail(email)) throw invalid('Enter a valid email address');
+      const existing = this.store.getUserByEmail(email);
+      const stripeEnabled = Boolean(resolveStripeSecretKey(this.stripe));
+      if ((existing && existing.plan === 'dev') || !stripeEnabled) {
+        const { user, token } = this.store.createMagicLink(email);
+        const verifyUrl = `${canonicalOrigin}/auth/verify?token=${encodeURIComponent(token)}`;
+        const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
+        if (!sent.ok) throw new ClientError(503, 'mail-unavailable', sent.error || 'Could not send sign-in link');
+        this.logs.event('portal.magic-link.sent', { userId: user.id, via: sent.via, flow: 'setup-returning' });
+        return sendJson(200, { ok: true, action: 'magic-link', sent_to: maskEmail(user.email) });
+      }
+      try {
+        const checkout = await createCheckoutSession(this.stripe, {
+          email: email.toLowerCase(),
+          origin: canonicalOrigin,
+          confirmedSales: this.store.getConfirmedSalesCount(),
+        });
+        this.logs.event('portal.checkout.created', { sessionId: checkout.id });
+        return sendJson(200, { ok: true, action: 'checkout', checkoutUrl: checkout.url, sessionId: checkout.id });
+      } catch (e) {
+        throw new ClientError(503, 'checkout-unavailable', e instanceof Error ? e.message : 'Could not start Stripe checkout');
+      }
+    }
+
+    if (path === '/auth/checkout-complete' && method === 'POST') {
+      this.checkSameOrigin(req);
+      const canonicalOrigin = this.requireCanonicalOrigin();
+      const body = await readJson(req, MAX_BODY);
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sessionId) throw invalid('sessionId is required');
+      const verified = await retrieveCheckoutSession(this.stripe, sessionId).catch((e) => {
+        throw new ClientError(400, 'invalid-checkout', e instanceof Error ? e.message : 'Could not verify Stripe session');
+      });
+      if (!verified.validOpenFmPurchase || !verified.email) {
+        throw new ClientError(402, 'payment-incomplete', 'Valid paid openFM checkout not found. Please finish checkout or try again in a moment.');
+      }
+      const { user, newlyFulfilled } = this.store.recordFulfilledCheckout({
+        sessionId: verified.id,
+        email: verified.email,
+        cohort: verified.cohort,
+        customerId: verified.customerId,
+        subscriptionId: verified.subscriptionId,
+      });
+      if (newlyFulfilled) {
+        const { token } = this.store.createMagicLink(user.email);
+        const verifyUrl = `${canonicalOrigin}/auth/verify?token=${encodeURIComponent(token)}`;
+        const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
+        if (!sent.ok) throw new ClientError(503, 'mail-unavailable', sent.error || 'Payment succeeded, but sign-in email failed to send. Use Set up access with your email to resend.');
+        this.logs.event('portal.checkout.fulfilled', { userId: user.id, sessionId: verified.id, via: sent.via });
+      }
+      return sendJson(200, { ok: true, sent_to: maskEmail(user.email), alreadySent: !newlyFulfilled });
+    }
+
     if (path === '/auth/magic-link' && method === 'POST') {
       this.checkSameOrigin(req);
       const canonicalOrigin = this.requireCanonicalOrigin();
       const body = await readJson(req, MAX_BODY);
       const email = typeof body.email === 'string' ? body.email.trim() : '';
       if (!isValidEmail(email)) throw invalid('Enter a valid email address');
+      const existing = this.store.getUserByEmail(email);
+      if (resolveStripeSecretKey(this.stripe) && (!existing || existing.plan !== 'dev')) {
+        throw new ClientError(402, 'payment-required', 'New hosted accounts require checkout via Set up access first.');
+      }
       const { user, token } = this.store.createMagicLink(email);
       const verifyUrl = `${canonicalOrigin}/auth/verify?token=${encodeURIComponent(token)}`;
       const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
@@ -428,5 +508,78 @@ export class PortalRouter {
     }
 
     throw notFound();
+  }
+
+  private async handleStripeWebhook(
+    req: IncomingMessage,
+    sendJson: (code: number, body: unknown) => void,
+  ): Promise<void> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += b.length;
+      if (size > 131_072) throw new ClientError(413, 'too-large', 'Webhook payload too large');
+      chunks.push(b);
+    }
+    const rawBody = Buffer.concat(chunks);
+    const webhookSecret = resolveStripeWebhookSecret(this.stripe);
+    if (!webhookSecret) throw new ClientError(503, 'webhook-unconfigured', 'Stripe webhook secret is not configured');
+    const sig = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined;
+    if (!verifyStripeWebhookSignature(rawBody, sig, webhookSecret)) {
+      throw new ClientError(400, 'invalid-signature', 'Invalid Stripe webhook signature');
+    }
+    const event = JSON.parse(rawBody.toString('utf8')) as {
+      type?: string;
+      data?: {
+        object?: {
+          id?: string;
+          mode?: string;
+          status?: string;
+          payment_status?: string;
+          currency?: string;
+          amount_total?: number;
+          customer?: string;
+          subscription?: string;
+          customer_email?: string;
+          customer_details?: { email?: string };
+          metadata?: { openfm_product?: string; openfm_email?: string; openfm_cohort?: string };
+        };
+      };
+    };
+    const obj = event.data?.object;
+    if (event.type === 'checkout.session.completed' && obj?.id) {
+      const verified = validateStripeSessionObject(obj);
+      if (verified.validOpenFmPurchase && verified.email && isValidEmail(verified.email)) {
+        const canonicalOrigin = this.requireCanonicalOrigin();
+        const { user, newlyFulfilled } = this.store.recordFulfilledCheckout({
+          sessionId: verified.id,
+          email: verified.email,
+          cohort: verified.cohort,
+          customerId: verified.customerId,
+          subscriptionId: verified.subscriptionId,
+        });
+        if (newlyFulfilled) {
+          const { token } = this.store.createMagicLink(user.email);
+          const verifyUrl = `${canonicalOrigin}/auth/verify?token=${encodeURIComponent(token)}`;
+          const sent = await sendMagicLinkEmail(this.mail, { email: user.email, verifyUrl, token });
+          this.logs.event('portal.checkout.webhook-fulfilled', { userId: user.id, sessionId: verified.id, mailOk: sent.ok });
+        }
+      }
+    } else if (
+      (event.type === 'customer.subscription.deleted' && obj?.id) ||
+      (event.type === 'customer.subscription.updated' && obj?.id && ['canceled', 'unpaid', 'incomplete_expired'].includes(String(obj.status ?? '')))
+    ) {
+      const revoked = this.store.revokeSubscriptionAccess(obj.id);
+      if (revoked) this.logs.event('portal.subscription.revoked', { userId: revoked.id, subscriptionId: obj.id, event: event.type });
+    } else if (
+      (event.type === 'customer.subscription.updated' && obj?.id && obj.status === 'active') ||
+      (event.type === 'invoice.paid' && typeof obj?.subscription === 'string')
+    ) {
+      const subId = event.type === 'invoice.paid' ? String(obj!.subscription) : String(obj!.id);
+      const restored = this.store.restoreSubscriptionAccess(subId);
+      if (restored) this.logs.event('portal.subscription.restored', { userId: restored.id, subscriptionId: subId, event: event.type });
+    }
+    return sendJson(200, { received: true });
   }
 }
