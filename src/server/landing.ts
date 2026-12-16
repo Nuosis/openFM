@@ -1,6 +1,6 @@
 // Unauthenticated public status & landing routes:
 //   - GET /health                         -> JSON liveness/version/uptime (no DB/tenant/path metadata)
-//   - GET /                               -> Dark-mode branded landing & status page (no DB/tenant/path metadata)
+//   - GET /                               -> MCP developer landing page (no DB/tenant/path metadata)
 //   - GET /assets/openfm-logo-dark.svg    -> Official dark vectorized logo
 //   - GET /assets/openfm-mark.svg         -> Official logo mark / favicon
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -36,25 +36,7 @@ const LANDING_CSP =
 
 const ASSET_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) =>
-    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;',
-  );
-}
-
-function formatUptime(uptimeSeconds: number): string {
-  const total = Math.max(0, Math.floor(uptimeSeconds));
-  const days = Math.floor(total / 86400);
-  const hours = Math.floor((total % 86400) / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
-}
-
-function renderLandingHtml(version: string, uptimeSeconds: number): string {
+function renderLandingHtml(): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -76,14 +58,14 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--ink); color: var(--paper); font: 17px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
     main { overflow: clip; }
-    header, section, footer { width: min(1160px, 90%); margin: auto; }
-    header, footer, nav, .brand, .actions, .bar, .row, .price { display: flex; align-items: center; gap: 24px; }
-    header, footer, .bar, .row { justify-content: space-between; }
+    header, section { width: min(1160px, 90%); margin: auto; }
+    header, nav, .brand, .actions, .bar, .row, .price { display: flex; align-items: center; gap: 24px; }
+    header, .bar, .row { justify-content: space-between; }
     header { padding: 21px 0; position: relative; z-index: 1; }
-    header, footer, .actions { font-size: 15px; }
+    header, .actions { font-size: 15px; }
     .brand { gap: 9px; font-size: 24px; font-weight: 650; letter-spacing: -.055em; color: var(--paper); }
     a { color: inherit; text-underline-offset: 4px; }
-    nav a, .brand, .button, footer a { text-decoration: none; }
+    nav a, .brand, .button { text-decoration: none; }
     a:hover { color: var(--mint); }
     :focus-visible, input:focus-visible + label { outline: 3px solid #b4a6ff; outline-offset: 4px; }
     .button { display: inline-flex; justify-content: center; align-items: center; gap: 18px; border: 1px solid #455362; border-radius: 9px; padding: 13px 21px; color: white; font-size: 16px; font-weight: 600; text-decoration: none; }
@@ -97,7 +79,7 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     em { font-family: Georgia, 'Times New Roman', serif; font-weight: 400; color: var(--mint); letter-spacing: -.045em; }
     h2 { font-size: clamp(37px, 4vw, 56px); margin: 19px 0 30px; }
     h3 { font-size: 26px; letter-spacing: -.035em; }
-    p, footer, nav { color: var(--soft); }
+    p, nav { color: var(--soft); }
     .tag { font: 600 12px/1.5 var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--mint); }
     .hero, .inside, .plans { display: grid; grid-template-columns: 1fr 1fr; gap: 6%; }
     .hero { align-items: center; padding: clamp(78px, 9vw, 132px) 0; }
@@ -126,7 +108,7 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     .row strong { color: var(--ink); background: var(--mint); padding: 6px 12px; font-size: 13px; border-radius: 6px; }
     .row .change, .caption::before { color: var(--mint); }
     .caption::before { content: '↳ '; }
-    .inside, .start, footer { border-top: 1px solid var(--line); padding: 88px 0; }
+    .inside, .start { border-top: 1px solid var(--line); padding: 88px 0; }
     .inside p, .plan p { max-width: 47ch; }
     .detail { padding-left: 46px; position: relative; }
     .detail .tag { position: absolute; left: 0; top: 5px; }
@@ -139,9 +121,6 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
     .price b { font-size: 42px; line-height: 1; color: white; letter-spacing: -.05em; }
     .plan p { flex: 1; margin-bottom: 26px; }
     .terms { margin-top: 24px; font-size: 14px; }
-    footer { flex-wrap: wrap; padding: 30px 0; font: 13px/1.6 var(--mono); }
-    footer nav { flex-wrap: wrap; gap: 12px 20px; }
-    .status::before { content: '● '; color: var(--mint); }
     @media (max-width: 900px) {
       .hero, .inside { grid-template-columns: 1fr; gap: 54px; }
       section { max-width: 620px; }
@@ -287,10 +266,6 @@ function renderLandingHtml(version: string, uptimeSeconds: number): string {
       <p class="terms">Local MCP is free for paid client work under FSL-1.1-MIT. You can’t repackage openFM as a competing commercial product or service.</p>
     </section>
   </main>
-  <footer>
-    <nav aria-label="Resources"><a href="/portal/">Portal</a><a href="/app/">App</a><a href="https://github.com/Nuosis/openFM">GitHub</a><a href="/health" class="status">Health</a></nav>
-    <span>openFM v${escapeHtml(version)} · Up ${escapeHtml(formatUptime(uptimeSeconds))}</span>
-  </footer>
 </body>
 </html>
 `;
@@ -352,7 +327,7 @@ export async function serveLanding(
   req: IncomingMessage,
   res: ServerResponse,
   logs: Logs,
-  startedAtMs: number,
+  _startedAtMs: number,
 ): Promise<void> {
   const requestId = randomUUID();
   const started = performance.now();
@@ -368,8 +343,7 @@ export async function serveLanding(
       'X-Request-Id': requestId,
     }).end();
   } else {
-    const uptimeS = (Date.now() - startedAtMs) / 1000;
-    const body = Buffer.from(renderLandingHtml(SERVER_VERSION, uptimeS), 'utf8');
+    const body = Buffer.from(renderLandingHtml(), 'utf8');
     bytes = req.method === 'HEAD' ? 0 : body.length;
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
