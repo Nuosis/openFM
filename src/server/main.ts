@@ -116,6 +116,7 @@ const portal = new PortalRouter({
   host,
   hostingRoot: config.hostingRoot,
   hostedExtension,
+  fmsConfig: config.fmsHttp,
 });
 const hostedApps = new HostedAppRouter({
   host,

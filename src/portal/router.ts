@@ -7,6 +7,7 @@ import type { Logs, LogStream } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
 import { enforceQuotaAfterDowngrade, handleHostedFilesRequest } from './hosted-files.ts';
 import { handleDevBranchesRequest } from './dev-branches.ts';
+import type { FmsHttpConfig } from '../fms-http/types.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { canonicalizeHostAddress, isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
@@ -40,6 +41,7 @@ export interface PortalRouterOptions {
   host?: Host;
   hostingRoot?: string;
   hostedExtension?: HostedExtension;
+  fmsConfig?: FmsHttpConfig;
 }
 
 function getCookie(req: IncomingMessage, name: string): string | undefined {
@@ -99,6 +101,7 @@ export class PortalRouter {
   private readonly host?: Host;
   private readonly hostingRoot?: string;
   private readonly hostedExtension?: HostedExtension;
+  private readonly fmsConfig?: FmsHttpConfig;
 
   constructor(opts: PortalRouterOptions) {
     this.store = opts.store;
@@ -109,6 +112,7 @@ export class PortalRouter {
     this.host = opts.host;
     this.hostingRoot = opts.hostingRoot;
     this.hostedExtension = opts.hostedExtension;
+    this.fmsConfig = opts.fmsConfig;
   }
 
   /** Resolve authenticated portal user from browser session cookie (returns undefined if unauthenticated). */
@@ -482,7 +486,7 @@ export class PortalRouter {
         res,
         url,
         user,
-        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs },
+        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs, fmsConfig: this.fmsConfig },
         sendJson,
       );
       if (handled) return;

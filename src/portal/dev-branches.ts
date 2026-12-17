@@ -3,6 +3,8 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { ClientError, invalid, notFound } from '../client-api/errors.ts';
+import { callCompanionPromote } from '../fms-http/companion.ts';
+import { FmsHttpError } from '../fms-http/errors.ts';
 import { parseFmsTarget } from '../fms-http/policy.ts';
 import {
   captureSchemaDigest,
@@ -10,6 +12,7 @@ import {
   sha256File,
   type PrePromotionGateResult,
 } from '../fms-http/promote.ts';
+import { DEFAULT_FMS_HTTP_LIMITS, type FmsHttpConfig } from '../fms-http/types.ts';
 import type { Host } from '../native/host.ts';
 import type { Logs } from '../server/logs.ts';
 import type { DevBranchRecord, PortalStore, PortalUser } from './store.ts';
@@ -19,6 +22,7 @@ export interface DevBranchContext {
   hostingRoot: string;
   store: PortalStore;
   logs: Logs;
+  fmsConfig?: FmsHttpConfig;
 }
 
 type SendJson = (status: number, body: Record<string, unknown>, extraHeaders?: Record<string, string | string[]>) => void;
@@ -216,6 +220,91 @@ export async function handleDevBranchesRequest(
     stream.on('error', () => { if (!res.writableEnded) res.end(); });
     stream.pipe(res);
     return true;
+  }
+
+  // POST /api/portal/v1/dev-branches/:id/promote (Remote Companion Atomic Promote)
+  if (segs.length === 2 && segs[1] === 'promote' && method === 'POST') {
+    const branch = ctx.store.getDevBranch(user.id, segs[0]);
+    if (!branch) throw notFound('Dev branch not found');
+    const body = await readJsonBody(req);
+    const companionHostRaw = typeof body.companionHost === 'string' && body.companionHost.trim()
+      ? body.companionHost.trim()
+      : branch.sourceHost;
+    const companionToken = typeof body.companionToken === 'string' ? body.companionToken.trim() : '';
+    const adminUser = typeof body.adminUser === 'string' ? body.adminUser.trim() : '';
+    const adminPassword = typeof body.adminPassword === 'string' ? body.adminPassword : '';
+    const srcAccount = typeof body.srcAccount === 'string' ? body.srcAccount.trim() : '';
+    const srcPassword = typeof body.srcPassword === 'string' ? body.srcPassword : '';
+    if (!companionToken || !adminUser || !srcAccount) {
+      throw invalid('companionToken, adminUser, and srcAccount are required');
+    }
+
+    const ev = evaluateBranch(ctx, user, branch);
+    if (!ev.gate || !ev.gate.ready) {
+      throw new ClientError(
+        409,
+        'promotion-blocked',
+        ev.gate ? ev.gate.blockers.join('; ') : (ev.statusReason ?? 'Dev branch is not ready for promotion'),
+      );
+    }
+
+    const hf = ctx.store.getHostedFile(user.id, branch.hostedFileId)!;
+    const filePath = join(ctx.hostingRoot, hf.relPath);
+    const fmsConfig: FmsHttpConfig = ctx.fmsConfig ?? {
+      allowedHosts: [],
+      allowPublicHosts: true,
+      limits: DEFAULT_FMS_HTTP_LIMITS,
+    };
+
+    try {
+      const result = await callCompanionPromote(
+        {
+          host: companionHostRaw,
+          fmsConfig,
+          bearerToken: companionToken,
+          acceptUntrustedTls: body.acceptUntrustedTls === true,
+        },
+        {
+          candidateFilePath: filePath,
+          meta: {
+            databaseName: branch.sourceDatabase,
+            expectedCandidateSha256: ev.gate.sha256,
+            adminUser,
+            adminPassword,
+            srcAccount,
+            srcPassword,
+            ...(typeof body.cloneAccount === 'string' && body.cloneAccount ? { cloneAccount: body.cloneAccount } : {}),
+            ...(typeof body.clonePassword === 'string' ? { clonePassword: body.clonePassword } : {}),
+            ...(typeof body.srcEarKey === 'string' && body.srcEarKey ? { srcEarKey: body.srcEarKey } : {}),
+            ...(typeof body.cloneEarKey === 'string' && body.cloneEarKey ? { cloneEarKey: body.cloneEarKey } : {}),
+            ...(typeof body.graceTimeSeconds === 'number' ? { graceTimeSeconds: body.graceTimeSeconds } : {}),
+          },
+        },
+      );
+      ctx.logs.event('portal.dev-branch-promote', {
+        userId: user.id,
+        branchId: branch.id,
+        sourceHost: branch.sourceHost,
+        sourceDatabase: branch.sourceDatabase,
+        ok: result.ok,
+        rolledBack: result.rolledBack,
+        ...(result.failedStep ? { failedStep: result.failedStep } : {}),
+      });
+      sendJson(result.ok ? 200 : 422, { result, diff: ev.gate.diff });
+      return true;
+    } catch (err) {
+      if (err instanceof FmsHttpError) {
+        const status = err.code === 'invalid-target' ? 400
+          : err.code === 'sign-in-failed' || err.code === 'account-disabled' || err.code === 'password-expired' ? 401
+          : err.code === 'host-not-allowed' || err.code === 'permission-denied' ? 403
+          : err.code === 'file-not-found' ? 404
+          : err.code === 'resource-limit' ? 413
+          : err.code === 'timeout' ? 504
+          : 502;
+        throw new ClientError(status, err.code, err.message);
+      }
+      throw err;
+    }
   }
 
   // DELETE /api/portal/v1/dev-branches/:id

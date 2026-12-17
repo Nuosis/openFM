@@ -555,7 +555,9 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
   let insecureAllowed = false;
   let targetHost = opts.host;
   let targetPort = 443;
-  if (!opts.baseUrlOverride) {
+  if (opts.baseUrlOverride) {
+    insecureAllowed = opts.acceptUntrustedTls === true;
+  } else {
     const parsed = parseFmsTarget(opts.host);
     const dest = await resolveAndValidateTarget(parsed, opts.fmsConfig);
     insecureAllowed = opts.acceptUntrustedTls === true && dest.entry.allowInsecureTlsOptIn === true;
