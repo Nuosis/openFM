@@ -360,6 +360,15 @@ export function renderPortalHtml(extUi?: HostedExtensionPortalUi): string {
     }
     .secret-reveal code { font-family: var(--mono); font-size: 13px; color: #86efac; word-break: break-all; }
 ${extUi?.css ?? ''}
+    .promote-modal-backdrop { position: fixed; inset: 0; background: rgba(6, 10, 18, 0.72); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 1200; }
+    .promote-modal-backdrop.hidden { display: none; }
+    .promote-modal { width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45); }
+    .promote-summary { padding: 10px 12px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+    .promote-receipt { padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.45; border: 1px solid var(--border); background: var(--surface-2); }
+    .promote-receipt.ok { border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 185, 129, 0.12); color: #a7f3d0; }
+    .promote-receipt.err { border-color: rgba(248, 113, 113, 0.45); background: rgba(239, 68, 68, 0.12); color: #fecaca; }
+    .promote-advanced summary { cursor: pointer; font-size: 13px; color: var(--muted); user-select: none; }
+    .promote-advanced[open] summary { margin-bottom: 10px; color: var(--ink); }
   </style>
 </head>
 <body>
@@ -556,6 +565,80 @@ ${extTabButtonsHtml}
         </form>
 
         <div id="dev-branches-list" class="list"></div>
+      </div>
+
+      <div id="promote-modal-backdrop" class="promote-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="promote-modal-title">
+        <div class="promote-modal">
+          <div class="card-head">
+            <h3 id="promote-modal-title" style="margin:0;">Promote to FileMaker Server</h3>
+            <button id="promote-modal-close" type="button" class="btn btn-outline btn-sm" aria-label="Close">×</button>
+          </div>
+          <div id="promote-modal-summary" class="promote-summary"></div>
+          <form id="promote-modal-form" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="grid-2">
+              <div class="field">
+                <label for="promote-companion-host">FMS Companion Host</label>
+                <input id="promote-companion-host" type="text" placeholder="fms.example.com:8443" required autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="promote-companion-token">Companion Token</label>
+                <input id="promote-companion-token" type="password" placeholder="Shared bearer token" required autocomplete="off">
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="promote-admin-user">FMS Admin User</label>
+                <input id="promote-admin-user" type="text" placeholder="admin" required autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="promote-admin-pass">FMS Admin Password</label>
+                <input id="promote-admin-pass" type="password" required autocomplete="off">
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="promote-src-account">Full Access Account</label>
+                <input id="promote-src-account" type="text" value="Admin" required autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="promote-src-pass">Full Access Password</label>
+                <input id="promote-src-pass" type="password" placeholder="Blank if none" autocomplete="off">
+              </div>
+            </div>
+            <details class="promote-advanced">
+              <summary>Encrypted at Rest (EAR) &amp; Migration Options</summary>
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="promote-src-ear">Source EAR Key (optional)</label>
+                    <input id="promote-src-ear" type="password" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label for="promote-clone-ear">Clone EAR Key (optional)</label>
+                    <input id="promote-clone-ear" type="password" autocomplete="off">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="promote-grace-sec">Close Grace Time (seconds)</label>
+                    <input id="promote-grace-sec" type="number" min="0" max="3600" value="5">
+                  </div>
+                  <div class="field" style="justify-content:flex-end;">
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:20px;">
+                      <input id="promote-untrusted-tls" type="checkbox" style="width:auto;">
+                      <span>Allow self-signed companion TLS</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </details>
+            <div id="promote-modal-receipt" class="promote-receipt hidden" role="status" aria-live="polite"></div>
+            <div class="row-actions">
+              <button id="promote-modal-submit" type="submit" class="btn btn-primary btn-sm">Run Atomic Promote</button>
+              <button id="promote-modal-cancel" type="button" class="btn btn-outline btn-sm">Cancel</button>
+            </div>
+          </form>
+        </div>
       </div>
 
       <!-- Server Sub-tab 3: Logs -->
@@ -812,9 +895,10 @@ ${extTabPanesHtml}
         let data = {};
         try { data = await res.json(); } catch {}
         if (!res.ok) {
-          const msg = (data && (data.detail || (data.error && data.error.message))) || ('HTTP ' + res.status);
-          const err = new Error(msg);
+          const msg = (data && (data.detail || (data.result && data.result.error) || (data.error && (data.error.message || data.error)))) || ('HTTP ' + res.status);
+          const err = new Error(typeof msg === 'string' ? msg : ('HTTP ' + res.status));
           err.status = res.status;
+          err.data = data;
           throw err;
         }
         return data;
@@ -1368,19 +1452,28 @@ ${extTabPanesHtml}
             const metaRow = document.createElement('div');
             metaRow.className = 'muted';
             metaRow.style.fontSize = '12.5px';
+            let summaryText = '';
             if (b.diff) {
               const d = b.diff;
               const parts = [];
               if (d.tablesAdded.length || d.tablesRemoved.length) parts.push('Tables +' + d.tablesAdded.length + '/-' + d.tablesRemoved.length);
-              if (d.fieldsAdded.length || d.fieldsRemoved.length) parts.push('Fields +' + d.fieldsAdded.length + '/-' + d.fieldsRemoved.length);
-              if (d.scriptsAdded.length || d.scriptsRemoved.length) parts.push('Scripts +' + d.scriptsAdded.length + '/-' + d.scriptsRemoved.length);
-              if (d.layoutsAdded.length || d.layoutsRemoved.length) parts.push('Layouts +' + d.layoutsAdded.length + '/-' + d.layoutsRemoved.length);
-              if (d.relationshipsDelta) parts.push('Relationships ' + (d.relationshipsDelta > 0 ? '+' : '') + d.relationshipsDelta);
+              const fMod = (d.fieldsModified && d.fieldsModified.length) || 0;
+              if (d.fieldsAdded.length || d.fieldsRemoved.length || fMod) parts.push('Fields +' + d.fieldsAdded.length + '/-' + d.fieldsRemoved.length + (fMod ? '/~' + fMod : ''));
+              const sMod = (d.scriptsModified && d.scriptsModified.length) || 0;
+              if (d.scriptsAdded.length || d.scriptsRemoved.length || sMod) parts.push('Scripts +' + d.scriptsAdded.length + '/-' + d.scriptsRemoved.length + (sMod ? '/~' + sMod : ''));
+              const lMod = (d.layoutsModified && d.layoutsModified.length) || 0;
+              if (d.layoutsAdded.length || d.layoutsRemoved.length || lMod) parts.push('Layouts +' + d.layoutsAdded.length + '/-' + d.layoutsRemoved.length + (lMod ? '/~' + lMod : ''));
+              const rMod = (d.relationshipsModified && d.relationshipsModified.length) || 0;
+              if (d.relationshipsDelta || rMod) parts.push('Relationships ' + (d.relationshipsDelta > 0 ? '+' : '') + d.relationshipsDelta + (rMod ? ' (~' + rMod + ')' : ''));
+              const oMod = (d.otherModified && d.otherModified.length) || 0;
+              if (oMod) parts.push('Other ~' + oMod);
               const diffSummary = parts.length ? parts.join(' \u00b7 ') : 'No schema or design changes since branch baseline';
               const consNote = b.consistencyChecked ? (' \u00b7 ' + (b.badBlocks === 0 ? '0 bad blocks' : String(b.badBlocks) + ' bad blocks')) : '';
-              metaRow.textContent = diffSummary + consNote;
+              summaryText = diffSummary + consNote;
+              metaRow.textContent = summaryText;
             } else {
-              metaRow.textContent = (b.blockers && b.blockers[0]) || 'Start serving the hosted file to verify promotion readiness.';
+              summaryText = (b.blockers && b.blockers[0]) || 'Start serving the hosted file to verify promotion readiness.';
+              metaRow.textContent = summaryText;
             }
             left.appendChild(metaRow);
 
@@ -1393,9 +1486,22 @@ ${extTabPanesHtml}
 
             const actions = document.createElement('div');
             actions.className = 'row-actions';
+            const promoteBtn = document.createElement('button');
+            promoteBtn.type = 'button';
+            promoteBtn.className = 'btn btn-primary btn-sm';
+            promoteBtn.textContent = 'Promote to FMS';
+            promoteBtn.disabled = !b.ready;
+            promoteBtn.onclick = () => openPromoteModal(b, summaryText);
+            actions.appendChild(promoteBtn);
+
             const dl = document.createElement('a');
-            dl.className = 'btn btn-primary btn-sm';
-            dl.href = '/api/portal/v1/dev-branches/' + encodeURIComponent(b.id) + '/download';
+            dl.className = 'btn btn-outline btn-sm';
+            if (b.ready) {
+              dl.href = '/api/portal/v1/dev-branches/' + encodeURIComponent(b.id) + '/download';
+            } else {
+              dl.setAttribute('aria-disabled', 'true');
+              dl.style.cssText = 'opacity:0.45;pointer-events:none;';
+            }
             dl.textContent = 'Download Clone';
             actions.appendChild(dl);
 
@@ -1421,6 +1527,127 @@ ${extTabPanesHtml}
           list.appendChild(e);
         }
       }
+
+      let activePromoteBranch = null;
+      let promoteInFlight = false;
+
+      function clearPromoteSecrets() {
+        for (const id of ['promote-companion-token', 'promote-admin-pass', 'promote-src-pass', 'promote-src-ear', 'promote-clone-ear']) {
+          const el = $(id);
+          if (el) el.value = '';
+        }
+      }
+
+      function closePromoteModal() {
+        if (promoteInFlight) return;
+        clearPromoteSecrets();
+        activePromoteBranch = null;
+        $('promote-modal-backdrop')?.classList.add('hidden');
+      }
+
+      function openPromoteModal(branch, summaryText) {
+        activePromoteBranch = branch;
+        clearPromoteSecrets();
+        const sumEl = $('promote-modal-summary');
+        if (sumEl) {
+          sumEl.textContent = '';
+          const t = document.createElement('strong');
+          t.textContent = (branch.branchName || branch.hostedFileName) + ' \u2192 ' + branch.sourceHost + ' / ' + branch.sourceDatabase;
+          const m = document.createElement('div');
+          m.className = 'muted';
+          m.textContent = summaryText || 'Ready for promotion';
+          sumEl.appendChild(t);
+          sumEl.appendChild(m);
+        }
+        const hostInput = $('promote-companion-host');
+        if (hostInput) {
+          const base = String(branch.sourceHost || '');
+          hostInput.value = base.includes(':') ? base : (base ? base + ':8443' : '');
+        }
+        const receiptEl = $('promote-modal-receipt');
+        if (receiptEl) {
+          receiptEl.textContent = '';
+          receiptEl.className = 'promote-receipt hidden';
+        }
+        $('promote-modal-backdrop')?.classList.remove('hidden');
+        $('promote-companion-token')?.focus();
+      }
+
+      $('promote-modal-close')?.addEventListener('click', closePromoteModal);
+      $('promote-modal-cancel')?.addEventListener('click', closePromoteModal);
+      $('promote-modal-backdrop')?.addEventListener('click', (ev) => {
+        if (ev.target === $('promote-modal-backdrop')) closePromoteModal();
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && !$('promote-modal-backdrop')?.classList.contains('hidden')) closePromoteModal();
+      });
+
+      $('promote-modal-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!activePromoteBranch || promoteInFlight) return;
+        const companionHost = $('promote-companion-host')?.value.trim() || '';
+        const companionToken = $('promote-companion-token')?.value.trim() || '';
+        const adminUser = $('promote-admin-user')?.value.trim() || '';
+        const adminPassword = $('promote-admin-pass')?.value || '';
+        const srcAccount = $('promote-src-account')?.value.trim() || '';
+        const srcPassword = $('promote-src-pass')?.value || '';
+        const srcEarKey = $('promote-src-ear')?.value || '';
+        const cloneEarKey = $('promote-clone-ear')?.value || '';
+        const graceRaw = $('promote-grace-sec')?.value;
+        const graceTimeSeconds = graceRaw !== '' && graceRaw !== undefined ? Number(graceRaw) : 5;
+        const acceptUntrustedTls = !!$('promote-untrusted-tls')?.checked;
+
+        const submitBtn = $('promote-modal-submit');
+        const receiptEl = $('promote-modal-receipt');
+        promoteInFlight = true;
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Promoting\u2026';
+        }
+        if (receiptEl) {
+          receiptEl.className = 'promote-receipt';
+          receiptEl.textContent = 'Running pre-promotion check and atomic FMDataMigration\u2026';
+        }
+        try {
+          const data = await api('POST', '/api/portal/v1/dev-branches/' + encodeURIComponent(activePromoteBranch.id) + '/promote', {
+            companionHost,
+            companionToken,
+            adminUser,
+            adminPassword,
+            srcAccount,
+            srcPassword,
+            ...(srcEarKey ? { srcEarKey } : {}),
+            ...(cloneEarKey ? { cloneEarKey } : {}),
+            ...(Number.isInteger(graceTimeSeconds) ? { graceTimeSeconds } : {}),
+            ...(acceptUntrustedTls ? { acceptUntrustedTls: true } : {}),
+          });
+          clearPromoteSecrets();
+          const r = data.result || {};
+          if (receiptEl) {
+            receiptEl.className = 'promote-receipt ok';
+            const shaShort = r.targetSha256 ? (' \u00b7 SHA-256 ' + String(r.targetSha256).slice(0, 12)) : '';
+            const stepSummary = Array.isArray(r.steps) && r.steps.length ? ('\\nSteps: ' + r.steps.join(' \u2192 ')) : '';
+            receiptEl.style.whiteSpace = 'pre-line';
+            receiptEl.textContent = 'Promoted cleanly to ' + activePromoteBranch.sourceHost + ' / ' + activePromoteBranch.sourceDatabase + shaShort + stepSummary;
+          }
+          refreshDevBranches();
+        } catch (err) {
+          const r = err && err.data && err.data.result ? err.data.result : null;
+          if (receiptEl) {
+            receiptEl.className = 'promote-receipt err';
+            receiptEl.style.whiteSpace = 'pre-line';
+            const rollbackNote = r && r.rolledBack ? ' (Production automatically rolled back and reopened NORMAL)' : '';
+            const stepNote = r && r.failedStep ? (' [' + r.failedStep + ']') : '';
+            receiptEl.textContent = (err.message || 'Promotion failed') + stepNote + rollbackNote;
+          }
+        } finally {
+          promoteInFlight = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Run Atomic Promote';
+          }
+        }
+      });
 
       if ($('toggle-link-branch-btn')) {
         $('toggle-link-branch-btn').addEventListener('click', () => {
