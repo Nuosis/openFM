@@ -171,6 +171,7 @@ try {
       { op: 'update_field_options', tableId: 130, fieldId: companyFieldId, required: true, comment: 'Updated company field' },
       { op: 'upsert_script', scriptId: nightlyScriptId, name: 'NightlySync', steps: [{ type: 'comment', text: 'CLI promoted script v2 - modified body' }] },
       { op: 'upsert_layout', layoutId: custLayoutId, width: 1280 },
+      { op: 'upsert_layout_object', layoutId: custLayoutId, kind: 'text', text: 'Updated Header Banner', bounds: { left: 20, top: 20, right: 240, bottom: 48 } },
     ], { transactionId: 'cli-dev-edit-inplace' });
     assert.ok(inPlaceEdit.ok, JSON.stringify(inPlaceEdit));
 

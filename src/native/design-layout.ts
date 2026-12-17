@@ -653,6 +653,11 @@ export function emitLayoutBlobEdits(
     if (!pbParse(newBlob)) {
       ctx.fail('validation-error', 'layout-blob7-corrupt', 'patched layout blob 7 failed protobuf verification');
     }
+    if (state.mode === 'inline' && state.inlineKind === 'none') {
+      // Remove any pre-existing bare/data slot-7 marker (00 07) so writing segment 7
+      // or promoting to chunked blob 7 never leaves a duplicate slot key 7 in the node.
+      ctx.edits.push({ op: 'delete', path: layPath, key: { kind: 'data', matchData: P(7) } });
+    }
     let promoted = false;
     if (state.mode === 'inline' && newBlob.length > 3800) {
       if (ctx.source.length === 0) {
