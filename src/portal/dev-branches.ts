@@ -144,7 +144,7 @@ export async function handleDevBranchesRequest(
     }
     let baseDigest;
     try {
-      baseDigest = captureSchemaDigest(lease.snapshot.designSchema());
+      baseDigest = captureSchemaDigest(lease.snapshot.designSchema(), lease.snapshot.rootNode?.());
     } finally {
       lease.release();
     }

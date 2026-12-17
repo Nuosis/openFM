@@ -11,7 +11,7 @@ import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { Schema } from '../../vendor/fmp12-reader/src/index.ts';
+import { readLayoutDesignsFromTree, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import { verifyDesignState, type DesignVerifyReport } from '../native/design-verify.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { syncDirectory } from '../native/recover.ts';
@@ -29,6 +29,11 @@ export interface SchemaDigest {
   readonly relationshipsCount: number;
   readonly scripts: readonly string[];
   readonly layouts: readonly string[];
+  readonly fieldDigests?: Readonly<Record<string, string>>;
+  readonly scriptDigests?: Readonly<Record<string, string>>;
+  readonly layoutDigests?: Readonly<Record<string, string>>;
+  readonly relationshipDigests?: Readonly<Record<string, string>>;
+  readonly otherDigests?: Readonly<Record<string, string>>;
 }
 
 export interface PromotionDiffSummary {
@@ -36,11 +41,16 @@ export interface PromotionDiffSummary {
   readonly tablesRemoved: readonly string[];
   readonly fieldsAdded: readonly string[];
   readonly fieldsRemoved: readonly string[];
+  readonly fieldsModified: readonly string[];
   readonly scriptsAdded: readonly string[];
   readonly scriptsRemoved: readonly string[];
+  readonly scriptsModified: readonly string[];
   readonly layoutsAdded: readonly string[];
   readonly layoutsRemoved: readonly string[];
+  readonly layoutsModified: readonly string[];
   readonly relationshipsDelta: number;
+  readonly relationshipsModified: readonly string[];
+  readonly otherModified: readonly string[];
   readonly totalChanges: number;
 }
 
@@ -63,7 +73,103 @@ export function sha256File(filePath: string): { sha256: string; sizeBytes: numbe
   };
 }
 
-export function captureSchemaDigest(schema: Schema): SchemaDigest {
+function canonicalize(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+    return { __hex: Buffer.from(value).toString('hex') };
+  }
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value instanceof Map) {
+    return [...value.entries()]
+      .sort(([a], [b]) => String(a).localeCompare(String(b)))
+      .map(([k, v]) => [k, canonicalize(v)]);
+  }
+  if (value instanceof Set) {
+    return [...value].map(canonicalize);
+  }
+  const obj = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(obj).sort()) {
+    const v = obj[k];
+    if (v !== undefined) out[k] = canonicalize(v);
+  }
+  return out;
+}
+
+function digestValue(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(canonicalize(value))).digest('hex').slice(0, 16);
+}
+
+export function captureSchemaDigest(schema: Schema, rootNode?: Node): SchemaDigest {
+  const fieldDigests: Record<string, string> = {};
+  for (const t of schema.tables) {
+    for (const f of t.fields) {
+      fieldDigests[`${t.name}.${f.name}`] = digestValue(f);
+    }
+  }
+
+  const scriptDigests: Record<string, string> = {};
+  for (const s of schema.scripts) {
+    scriptDigests[s.name] = digestValue({
+      id: s.id,
+      fullAccess: s.fullAccess ?? false,
+      steps: s.steps,
+    });
+  }
+
+  const layoutDesignsById = new Map(
+    (rootNode ? readLayoutDesignsFromTree(rootNode, schema).layouts : []).map((d) => [d.id, d]),
+  );
+  const layoutDigests: Record<string, string> = {};
+  for (const l of schema.layouts) {
+    const design = layoutDesignsById.get(l.id);
+    layoutDigests[l.name] = digestValue({
+      id: l.id,
+      tableOccurrenceId: l.tableOccurrenceId,
+      labels: l.labels,
+      ...(design ? { design } : {}),
+    });
+  }
+
+  const relationshipDigests: Record<string, string> = {};
+  for (const r of schema.relationships) {
+    const label = `${r.id}:${r.leftTableOccurrence ?? r.leftTableOccurrenceId}->${r.rightTableOccurrence ?? r.rightTableOccurrenceId}`;
+    relationshipDigests[label] = digestValue({
+      leftTableOccurrenceId: r.leftTableOccurrenceId,
+      rightTableOccurrenceId: r.rightTableOccurrenceId,
+      predicates: r.predicates,
+      sorted: r.sorted,
+      leftCreate: r.leftCreate ?? false,
+      rightCreate: r.rightCreate ?? false,
+      leftDelete: r.leftDelete ?? false,
+      rightDelete: r.rightDelete ?? false,
+    });
+  }
+
+  const otherDigests: Record<string, string> = {};
+  for (const to of schema.tableOccurrences) {
+    otherDigests[`to:${to.name}`] = digestValue({
+      baseTableId: to.baseTableId,
+      dataSourceId: to.dataSourceId,
+      color: to.color,
+      graph: to.graph,
+    });
+  }
+  for (const vl of schema.valueLists) {
+    otherDigests[`vl:${vl.name}`] = digestValue({
+      values: vl.values,
+      field: vl.field,
+      external: vl.external,
+    });
+  }
+  for (const cf of schema.customFunctions) {
+    otherDigests[`cf:${cf.name}`] = digestValue({
+      parameters: cf.parameters,
+      formula: cf.formula,
+      language: cf.language,
+    });
+  }
+
   return {
     tables: schema.tables.map((t) => ({
       name: t.name,
@@ -72,7 +178,28 @@ export function captureSchemaDigest(schema: Schema): SchemaDigest {
     relationshipsCount: schema.relationships.length,
     scripts: schema.scripts.map((s) => s.name).sort(),
     layouts: schema.layouts.map((l) => l.name).sort(),
+    fieldDigests,
+    scriptDigests,
+    layoutDigests,
+    relationshipDigests,
+    otherDigests,
   };
+}
+
+function diffDigestMap(
+  baseMap: Readonly<Record<string, string>> | undefined,
+  currMap: Readonly<Record<string, string>> | undefined,
+  keysToCheck?: Iterable<string>,
+): string[] {
+  if (!baseMap || !currMap) return [];
+  const modified: string[] = [];
+  const keys = keysToCheck ? [...keysToCheck] : Object.keys(currMap);
+  for (const k of keys) {
+    if (k in baseMap && k in currMap && baseMap[k] !== currMap[k]) {
+      modified.push(k);
+    }
+  }
+  return modified.sort();
 }
 
 export function diffSchemaDigests(base: SchemaDigest, current: SchemaDigest): PromotionDiffSummary {
@@ -83,6 +210,7 @@ export function diffSchemaDigests(base: SchemaDigest, current: SchemaDigest): Pr
   const tablesRemoved: string[] = [];
   const fieldsAdded: string[] = [];
   const fieldsRemoved: string[] = [];
+  const commonFields: string[] = [];
 
   for (const [tname, currFields] of currTables) {
     const prevFields = baseTables.get(tname);
@@ -92,6 +220,7 @@ export function diffSchemaDigests(base: SchemaDigest, current: SchemaDigest): Pr
     } else {
       for (const f of currFields) {
         if (!prevFields.has(f)) fieldsAdded.push(`${tname}.${f}`);
+        else commonFields.push(`${tname}.${f}`);
       }
       for (const f of prevFields) {
         if (!currFields.has(f)) fieldsRemoved.push(`${tname}.${f}`);
@@ -101,39 +230,83 @@ export function diffSchemaDigests(base: SchemaDigest, current: SchemaDigest): Pr
   for (const tname of baseTables.keys()) {
     if (!currTables.has(tname)) tablesRemoved.push(tname);
   }
+  const fieldsModified = diffDigestMap(base.fieldDigests, current.fieldDigests, commonFields);
 
   const baseScripts = new Set(base.scripts);
   const currScripts = new Set(current.scripts);
   const scriptsAdded = [...currScripts].filter((s) => !baseScripts.has(s)).sort();
   const scriptsRemoved = [...baseScripts].filter((s) => !currScripts.has(s)).sort();
+  const commonScripts = [...currScripts].filter((s) => baseScripts.has(s));
+  const scriptsModified = diffDigestMap(base.scriptDigests, current.scriptDigests, commonScripts);
 
   const baseLayouts = new Set(base.layouts);
   const currLayouts = new Set(current.layouts);
   const layoutsAdded = [...currLayouts].filter((l) => !baseLayouts.has(l)).sort();
   const layoutsRemoved = [...baseLayouts].filter((l) => !currLayouts.has(l)).sort();
+  const commonLayouts = [...currLayouts].filter((l) => baseLayouts.has(l));
+  const layoutsModified = diffDigestMap(base.layoutDigests, current.layoutDigests, commonLayouts);
 
   const relationshipsDelta = current.relationshipsCount - base.relationshipsCount;
+  let relationshipsChangeCount = Math.abs(relationshipsDelta);
+  const relationshipsModified: string[] = [];
+  if (base.relationshipDigests && current.relationshipDigests) {
+    const baseRels = base.relationshipDigests;
+    const currRels = current.relationshipDigests;
+    let addedOrRemoved = 0;
+    for (const k of Object.keys(currRels)) {
+      if (!(k in baseRels)) addedOrRemoved++;
+      else if (baseRels[k] !== currRels[k]) relationshipsModified.push(k);
+    }
+    for (const k of Object.keys(baseRels)) {
+      if (!(k in currRels)) addedOrRemoved++;
+    }
+    relationshipsModified.sort();
+    relationshipsChangeCount = addedOrRemoved + relationshipsModified.length;
+  }
+
+  const otherModified: string[] = [];
+  if (base.otherDigests && current.otherDigests) {
+    const baseOther = base.otherDigests;
+    const currOther = current.otherDigests;
+    for (const k of Object.keys(currOther)) {
+      if (!(k in baseOther) || baseOther[k] !== currOther[k]) otherModified.push(k);
+    }
+    for (const k of Object.keys(baseOther)) {
+      if (!(k in currOther)) otherModified.push(k);
+    }
+    otherModified.sort();
+  }
+
   const totalChanges =
     tablesAdded.length +
     tablesRemoved.length +
     fieldsAdded.length +
     fieldsRemoved.length +
+    fieldsModified.length +
     scriptsAdded.length +
     scriptsRemoved.length +
+    scriptsModified.length +
     layoutsAdded.length +
     layoutsRemoved.length +
-    Math.abs(relationshipsDelta);
+    layoutsModified.length +
+    relationshipsChangeCount +
+    otherModified.length;
 
   return {
     tablesAdded: tablesAdded.sort(),
     tablesRemoved: tablesRemoved.sort(),
     fieldsAdded: fieldsAdded.sort(),
     fieldsRemoved: fieldsRemoved.sort(),
+    fieldsModified,
     scriptsAdded,
     scriptsRemoved,
+    scriptsModified,
     layoutsAdded,
     layoutsRemoved,
+    layoutsModified,
     relationshipsDelta,
+    relationshipsModified,
+    otherModified,
     totalChanges,
   };
 }
@@ -158,8 +331,12 @@ export function checkFmp12Consistency(
     const ok = badBlocks === 0;
     return { checked: true, ok, badBlocks, ...(ok ? {} : { detail: out.trim().slice(0, 400) }) };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { checked: true, ok: false, badBlocks: null, detail: msg.slice(0, 400) };
+    const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
+    const out = [e.stdout, e.stderr].map((x) => (x ? String(x).trim() : '')).filter(Boolean).join('\n');
+    const m = out.match(/(\d+)\s+bad\s+blocks/i);
+    const badBlocks = m ? Number(m[1]) : null;
+    const detail = (out || e.message || String(err)).slice(0, 400);
+    return { checked: true, ok: false, badBlocks, detail };
   } finally {
     try { if (existsSync(tmpCopy)) unlinkSync(tmpCopy); } catch { /* ignore */ }
   }
@@ -173,7 +350,8 @@ export function runPrePromotionGate(params: {
 }): PrePromotionGateResult {
   const blockers: string[] = [];
   const schema = params.snapshot.designSchema();
-  const currentDigest = captureSchemaDigest(schema);
+  const root = params.snapshot.rootNode?.();
+  const currentDigest = captureSchemaDigest(schema, root);
   const diff = diffSchemaDigests(params.baseDigest, currentDigest);
   const { sha256, sizeBytes } = sha256File(params.filePath);
 
@@ -182,7 +360,6 @@ export function runPrePromotionGate(params: {
     issueCount: 0,
     summary: {},
   };
-  const root = params.snapshot.rootNode?.();
   if (root) {
     const rep = verifyDesignState(root, schema);
     designVerify = { ok: rep.ok, issueCount: rep.issueCount, summary: rep.summary };
@@ -199,7 +376,8 @@ export function runPrePromotionGate(params: {
     consistencyChecked = c.checked;
     badBlocks = c.badBlocks;
     if (c.checked && !c.ok) {
-      blockers.push(`FMDeveloperTool consistency check failed (${c.badBlocks ?? 'unknown'} bad blocks)`);
+      const suffix = c.badBlocks === null && c.detail ? `: ${c.detail}` : '';
+      blockers.push(`FMDeveloperTool consistency check failed (${c.badBlocks ?? 'unknown'} bad blocks)${suffix}`);
     }
   }
 

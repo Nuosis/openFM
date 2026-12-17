@@ -292,6 +292,31 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return subprocess.run(cmd, cwd=repo).returncode
 
 
+def _cmd_branch(args: argparse.Namespace) -> int:
+    raw_args = list(args.branch_args or [])
+    explicit_repo: str | None = args.repo
+    forwarded: list[str] = []
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok == "--repo" and i + 1 < len(raw_args):
+            explicit_repo = raw_args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--repo="):
+            explicit_repo = tok.split("=", 1)[1]
+            i += 1
+            continue
+        forwarded.append(tok)
+        i += 1
+    repo = _resolve_repo(explicit_repo)
+    script = repo / "src" / "server" / "branch-cli.ts"
+    if not script.exists():
+        raise SystemExit(f"Could not find openFM branch tool at {script}. Pass --repo <path-to-openFM>.")
+    cmd = ["node", "--no-warnings", str(script), *forwarded]
+    return subprocess.run(cmd).returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="openfm",
@@ -336,6 +361,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("dir", nargs="?", default=".", help="Project directory to initialize (default: current directory)")
     sp_init.add_argument("--force", "-f", action="store_true", help="Overwrite existing .openfm files")
     sp_init.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
+
+    # branch (Dev on openFM, Promote to FMS)
+    sp_branch = sub.add_parser(
+        "branch",
+        add_help=False,
+        help="Manage openFM dev branches targeting FileMaker Server (link, list, unlink, diff, verify, export, promote)",
+    )
+    sp_branch.add_argument("--repo", default=None, help="Path to openFM repository checkout (auto-detected if omitted)")
+    sp_branch.add_argument("branch_args", nargs=argparse.REMAINDER)
 
     # capabilities / schema / layouts / scripts
     sub.add_parser("capabilities", help="Inspect server and principal capabilities")
@@ -498,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_new(args)
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "branch":
+        return _cmd_branch(args)
     if args.command == "admin":
         return _cmd_admin(args)
 

@@ -130,6 +130,29 @@ openfm design add-script --name MarkApproved --steps '[
 openfm design apply @design-batch.json --expected-generation 1 --tx-id release-v1
 ```
 
+### Dev on openFM, Promote to FMS (`openfm branch`)
+
+```bash
+# Link a local openFM .fmp12 dev file to a production FileMaker Server target
+openfm branch link ./CRMDev.fmp12 --host fms.example.com --database ProductionCRM
+
+# Inspect schema/script/layout diff and run the pre-promotion gate (0 bad blocks)
+openfm branch diff CRMDev
+openfm branch verify CRMDev
+
+# Export a verified clone with SHA-256 receipt (for OttoFMS or manual FMDataMigration)
+openfm branch export CRMDev --out ./release/ProductionCRM.fmp12
+
+# Or execute the 7-step atomic FMDataMigration + official Admin API v2 promotion
+FMS_ADMIN_PASSWORD=... FMS_SRC_PASSWORD=... \
+  openfm branch promote CRMDev \
+    --prod-file "/Library/FileMaker Server/Data/Databases/ProductionCRM.fmp12" \
+    --admin-user admin --src-account Admin
+
+# Unlink when done (preserves the .fmp12 file on disk)
+openfm branch unlink CRMDev
+```
+
 ### Direct OData v4 & MCP calls
 
 ```bash
