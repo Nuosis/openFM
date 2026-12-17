@@ -24,11 +24,11 @@ export interface Binding {
    * new scope, so views of a previous account/generation can never be reached through the replacement.
    */
   scope: string;
-  /** Source kind: local hosted .fmp12 (default) or remote FileMaker Server native wire ('fms-wire'). */
-  sourceKind?: 'local' | 'fms-wire';
-  /** Human-readable remote host label when sourceKind === 'fms-wire'. */
+  /** Source kind: local hosted .fmp12 (default) or remote FileMaker Server official HTTPS ('fms-http'). */
+  sourceKind?: 'local' | 'fms-http';
+  /** Human-readable remote host label when sourceKind === 'fms-http'. */
   sourceLabel?: string;
-  /** True when the binding is strictly read-only (Phase 1 remote FMS wire bindings). */
+  /** True when the binding is strictly read-only. */
   readOnly?: boolean;
   /** SHA-256 digest of the account's auth-type + verifier + privilege-set id at sign-in (never a secret; used to reject refresh if credentials changed). */
   accountCredentialDigest?: string;

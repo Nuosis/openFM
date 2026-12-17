@@ -144,7 +144,7 @@ You can connect an agent harness to your local server in either of two ways:
 
 #### Option A: Direct Streamable HTTP MCP (`POST /mcp`)
 
-Mint a per-file Bearer token against a native FileMaker account using `POST /api/client/v1/agent-token` (for a locally hosted `.fmp12` file, or pass `"kind":"fms-wire"` with `"host"` and `"file"` to bind a live remote FileMaker Server file over port 5003):
+Mint a per-file Bearer token against a native FileMaker account using `POST /api/client/v1/agent-token` (for a locally hosted `.fmp12` file, or pass `"kind":"fms-http"` with `"host"` and `"file"` to bind a live remote FileMaker Server file over official HTTPS Data API / OData v4):
 
 ```bash
 # Local hosted .fmp12 file
@@ -152,10 +152,10 @@ curl --cacert runtime/tls/ca.pem -X POST https://127.0.0.1:7443/api/client/v1/ag
   -H "Content-Type: application/json" \
   -d '{"database":"MyApp","account":"Admin","password":"<your-fm-password>"}'
 
-# Or bind a live remote FileMaker Server file over port 5003 (fms-wire)
+# Or bind a live remote FileMaker Server file over official HTTPS (fms-http)
 curl --cacert runtime/tls/ca.pem -X POST https://127.0.0.1:7443/api/client/v1/agent-token \
   -H "Content-Type: application/json" \
-  -d '{"kind":"fms-wire","host":"fms.example.com","file":"MyApp","account":"Admin","password":"<your-fm-password>"}'
+  -d '{"kind":"fms-http","host":"fms.example.com","file":"MyApp","account":"Admin","password":"<your-fm-password>"}'
 ```
 
 The response (`201 Created`) returns `data.accessToken` and `data.expiresAt`, binding that token to that single database and native FileMaker principal. Revoke a token early anytime with `DELETE /api/client/v1/agent-token` using the same `Authorization: Bearer <accessToken>` header.
@@ -204,8 +204,8 @@ The agent can then work on that file directly using `openfm schema`, `openfm que
 ### Alpha notes
 
 - **Token lifetime:** Agent tokens are short-lived and stored in memory only (60-minute default lifetime, 30-minute idle timeout; server restarts invalidate active tokens; revoke early via `DELETE /api/client/v1/agent-token`; no OAuth or refresh flow yet).
-- **One token per database:** Each token is scoped to a single local `.fmp12` database or live remote FileMaker Server file (`fms-wire`) and one native FileMaker account.
-- **Generation pinning & hot-reload:** Local writes performed through the same MCP session advance its generation automatically (external writes to local files return `410` stale — re-mint to reconnect). On remote `fms-wire` connections, MCP design writes mark sibling browser bindings dirty so open layouts hot-reload without closing and reopening the file.
+- **One token per database:** Each token is scoped to a single local `.fmp12` database or live remote FileMaker Server file (`fms-http`) and one native FileMaker account.
+- **Generation pinning & hot-reload:** Local writes performed through the same MCP session advance its generation automatically (external writes to local files return `410` stale — re-mint to reconnect). On remote `fms-http` connections, OData v4 schema DDL writes refresh the metadata snapshot and mark sibling browser bindings dirty.
 
 ---
 

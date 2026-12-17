@@ -1,5 +1,5 @@
 // Shared read-only snapshot interface implemented by both local Snapshot (src/native/snapshot.ts)
-// and remote FmsWireSnapshot (src/fms-wire/snapshot.ts). Disk writer paths stay on local Snapshot/Host only.
+// and remote FmsHttpSnapshot (src/fms-http/metadata.ts). Disk writer paths stay on local Snapshot/Host only.
 import type { Node, Schema } from '../../vendor/fmp12-reader/src/index.ts';
 import type { SavedGlobals } from './globals.ts';
 import type { Presentation } from './layouts.ts';
@@ -11,6 +11,8 @@ export interface ReadSnapshot {
   readonly database: string;
   readonly generation: Generation;
   readonly isRetired: boolean;
+  /** True when synthesized from remote FileMaker Server official HTTPS APIs (Data API / OData v4). */
+  readonly isRemoteHttp?: true;
 
   catalog(): Catalog;
   presentation(cancel?: Cancellation): Presentation;

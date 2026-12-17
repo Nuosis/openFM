@@ -20,7 +20,7 @@ import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseConfig, HostConfig } from '../native/host.ts';
 import { syncDirectory } from '../native/recover.ts';
-import { DEFAULT_FMS_WIRE_LIMITS, type FmsAllowedHostConfig, type FmsWireConfig } from '../fms-wire/types.ts';
+import { DEFAULT_FMS_HTTP_LIMITS, type FmsAllowedHostConfig, type FmsHttpConfig } from '../fms-http/types.ts';
 import type { PortalMailConfig } from '../portal/mail.ts';
 import type { PortalGitHubConfig } from '../portal/github.ts';
 import type { PortalStripeConfig } from '../portal/stripe.ts';
@@ -64,8 +64,8 @@ export interface ServerConfig extends HostConfig {
   client: { sessionIdleMinutes: number; sessionAbsoluteMinutes: number; agentTokenMinutes: number; maxSessions: number; maxBodyBytes: number; maxResponseBytes: number; sessionIdleSeconds?: number; sessionAbsoluteSeconds?: number; agentTokenSeconds?: number };
   /** Server Admin API (/fmi/admin/api/v2) configuration. */
   admin: AdminConfig;
-  /** Outbound native FileMaker Server wire client (port 5003 / GIOP 1.2) policy & limits. */
-  fmsWire: FmsWireConfig;
+  /** Outbound official FileMaker Server HTTPS client (Data API + OData v4) policy & limits. */
+  fmsHttp: FmsHttpConfig;
   /** Optional developer portal, magic-link mailer, and GitHub feedback integration config. */
   portal?: PortalConfig;
 }
@@ -154,49 +154,54 @@ export function loadConfig(path: string): ServerConfig {
   if (!admin.credentialsFile) {
     admin.credentialsFile = resolve(dirname(resolve(path)), 'admin.json');
   }
-  const rawFmsWire = raw.fmsWire ?? {};
-  if (typeof rawFmsWire !== 'object' || Array.isArray(rawFmsWire)) fail(path, 'fmsWire must be an object');
-  const rawAllowed = rawFmsWire.allowedHosts ?? [];
-  if (!Array.isArray(rawAllowed)) fail(path, 'fmsWire.allowedHosts must be an array');
+  const rawFmsHttp = raw.fmsHttp ?? raw.fmsWire ?? {};
+  if (typeof rawFmsHttp !== 'object' || Array.isArray(rawFmsHttp)) fail(path, 'fmsHttp must be an object');
+  const rawAllowed = rawFmsHttp.allowedHosts ?? [];
+  if (!Array.isArray(rawAllowed)) fail(path, 'fmsHttp.allowedHosts must be an array');
   const allowedHosts: FmsAllowedHostConfig[] = [];
   for (const h of rawAllowed) {
     if (!h || typeof h !== 'object' || typeof h.host !== 'string' || !h.host.trim()) {
-      fail(path, 'each fmsWire.allowedHosts entry requires a non-empty host string');
+      fail(path, 'each fmsHttp.allowedHosts entry requires a non-empty host string');
     }
     if ('port' in h && (!Number.isInteger(h.port) || h.port < 1 || h.port > 65535)) {
-      fail(path, `fmsWire.allowedHosts[${h.host}].port must be 1-65535`);
+      fail(path, `fmsHttp.allowedHosts[${h.host}].port must be 1-65535`);
     }
     if ('allowedCidrs' in h && (!Array.isArray(h.allowedCidrs) || !h.allowedCidrs.every((c: unknown) => typeof c === 'string' && c.trim()))) {
-      fail(path, `fmsWire.allowedHosts[${h.host}].allowedCidrs must be an array of CIDR strings`);
+      fail(path, `fmsHttp.allowedHosts[${h.host}].allowedCidrs must be an array of CIDR strings`);
     }
     if ('caFile' in h && (typeof h.caFile !== 'string' || !h.caFile.trim())) {
-      fail(path, `fmsWire.allowedHosts[${h.host}].caFile must be a non-empty string path`);
+      fail(path, `fmsHttp.allowedHosts[${h.host}].caFile must be a non-empty string path`);
     }
     if ('allowInsecureTlsOptIn' in h && typeof h.allowInsecureTlsOptIn !== 'boolean') {
-      fail(path, `fmsWire.allowedHosts[${h.host}].allowInsecureTlsOptIn must be boolean`);
+      fail(path, `fmsHttp.allowedHosts[${h.host}].allowInsecureTlsOptIn must be boolean`);
     }
     if ('label' in h && typeof h.label !== 'string') {
-      fail(path, `fmsWire.allowedHosts[${h.host}].label must be a string`);
+      fail(path, `fmsHttp.allowedHosts[${h.host}].label must be a string`);
     }
     allowedHosts.push({
       host: h.host.trim().toLowerCase(),
-      port: h.port ?? 5003,
+      port: h.port ?? 443,
       ...(h.allowedCidrs ? { allowedCidrs: h.allowedCidrs } : {}),
       ...(h.caFile ? { caFile: h.caFile } : {}),
       ...(h.allowInsecureTlsOptIn !== undefined ? { allowInsecureTlsOptIn: h.allowInsecureTlsOptIn } : {}),
       ...(h.label ? { label: h.label } : {}),
     });
   }
-  if ('allowPublicHosts' in rawFmsWire && typeof rawFmsWire.allowPublicHosts !== 'boolean') {
-    fail(path, 'fmsWire.allowPublicHosts must be boolean');
+  if ('allowPublicHosts' in rawFmsHttp && typeof rawFmsHttp.allowPublicHosts !== 'boolean') {
+    fail(path, 'fmsHttp.allowPublicHosts must be boolean');
   }
-  const fmsLimits = { ...DEFAULT_FMS_WIRE_LIMITS, ...(rawFmsWire.limits ?? {}) };
+  const fmsLimits = {
+    connectTimeoutMs: rawFmsHttp.limits?.connectTimeoutMs ?? DEFAULT_FMS_HTTP_LIMITS.connectTimeoutMs,
+    operationTimeoutMs: rawFmsHttp.limits?.operationTimeoutMs ?? DEFAULT_FMS_HTTP_LIMITS.operationTimeoutMs,
+    maxResponseBytes: rawFmsHttp.limits?.maxResponseBytes ?? DEFAULT_FMS_HTTP_LIMITS.maxResponseBytes,
+    maxConnections: rawFmsHttp.limits?.maxConnections ?? DEFAULT_FMS_HTTP_LIMITS.maxConnections,
+  };
   for (const [k, v] of Object.entries(fmsLimits)) {
-    if (!Number.isInteger(v) || (v as number) < 1) fail(path, `fmsWire.limits.${k} must be a positive integer`);
+    if (!Number.isInteger(v) || (v as number) < 1) fail(path, `fmsHttp.limits.${k} must be a positive integer`);
   }
-  const fmsWire: FmsWireConfig = {
+  const fmsHttp: FmsHttpConfig = {
     allowedHosts,
-    allowPublicHosts: rawFmsWire.allowPublicHosts !== false,
+    allowPublicHosts: rawFmsHttp.allowPublicHosts !== false,
     limits: fmsLimits,
   };
   const rawPortal = (raw as { portal?: PortalConfig }).portal;
@@ -208,7 +213,7 @@ export function loadConfig(path: string): ServerConfig {
     github: rawPortal?.github,
     stripe: rawPortal?.stripe,
   };
-  return { ...(raw as ServerConfig), limits, client, admin, fmsWire, portal };
+  return { ...(raw as ServerConfig), limits, client, admin, fmsHttp, portal };
 }
 
 /** Atomically persist the databases array into config.json, preserving all other configuration fields. */

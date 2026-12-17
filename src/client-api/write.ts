@@ -11,7 +11,7 @@ import { newScope, type Binding } from '../auth/sessions.ts';
 import { transactContainer } from '../native/host.ts';
 import { buildDuplicateRecordValues, parseRepetitionKey } from '../native/record-duplicate.ts';
 import { remoteClearContainer, remoteUploadContainer } from '../native/container-write.ts';
-import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-wire/remote-read.ts';
+import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-http/remote-read.ts';
 import { lookupCommittedReceipt, transact, type CommitReceipt, type TransactFailure } from '../native/transaction.ts';
 import { TX_ID_RE } from '../native/recover.ts';
 import type { CatalogField, CatalogTable, Cancellation, NativeRecord } from '../native/types.ts';
@@ -26,7 +26,7 @@ import {
   remoteDeleteRecord,
   remoteUpdateRecord,
   type FmsRemoteRuntimeConfig,
-} from '../fms-wire/remote-runtime.ts';
+} from '../fms-http/remote-runtime.ts';
 import { ClientError, denied, invalid, notFound, readOnly, stale, unsupported } from './errors.ts';
 import type { Shared } from './router.ts';
 import { isRemoteBinding } from './source.ts';
@@ -485,7 +485,7 @@ export async function executeClientWrite(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Remote FileMaker Server bindings (sourceKind 'fms-wire')
+// Remote FileMaker Server bindings (sourceKind 'fms-http')
 // ---------------------------------------------------------------------------------------------
 // Records are written through FMS's own Data API (layout-scoped) with an OData v4 (table-occurrence-scoped) fallback,
 // so FileMaker Server applies the account's privileges, validation, auto-enter and triggers itself. openFM still
@@ -649,7 +649,7 @@ async function executeRemoteClientWrite(
   pathRecordId?: number,
 ): Promise<ClientWriteResult> {
   if (s.config.readOnly === true) throw readOnly();
-  if (!s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
+  if (!s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FileMaker Server access is not configured');
   const tableId = parseIntParam(body.tableId, 'tableId', 1);
   const recordId = op === 'create' ? undefined : parseIntParam(pathRecordId ?? body.recordId, 'recordId', 1);
   const expectedModId =
@@ -660,13 +660,13 @@ async function executeRemoteClientWrite(
   ctx.account = s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
   const tableLogId = s.logs.id('db', binding.database.toLowerCase(), 'table', tableId).replace(/^db_/, 'tbl_');
 
-  const rtCfg: FmsRemoteRuntimeConfig | undefined = s.fmsWire.getRuntimeConfig(binding);
-  const handle = s.fmsWire.getBindingHandle(binding);
-  const lease = s.fmsWire.acquire(binding);
-  if (!rtCfg || !handle || !lease) {
+  const rtCfg: FmsRemoteRuntimeConfig | undefined = s.fmsHttp.getRuntimeConfig(binding);
+  const lease = s.fmsHttp.acquire(binding);
+  if (!rtCfg || !lease) {
     lease?.release();
     throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired; sign in again');
   }
+  const snapRef = lease.snapshot;
 
   let table: CatalogTable;
   let fields: RemoteFieldPayloads | undefined;
@@ -722,9 +722,9 @@ async function executeRemoteClientWrite(
   const freshModCheck = async (prefetched?: NativeRecord) => {
     if (expectedModId === undefined) return;
     let rec = prefetched;
-    if (!rec) {
-      await handle.snapshot.prepareTable(tableId, true);
-      rec = handle.snapshot.record(tableId, recordId!, cancel);
+    if (!rec && target.layout && recordId !== undefined) {
+      const rRec = await remoteFetchRecord(rtCfg, { layoutName: target.layout, recordId });
+      if (rRec) rec = convertRemoteRecordsToNative(table, [rRec], 'MDY').records[0];
     }
     if (!rec) throw notFound(`Record ${recordId} not found`);
     const cur = rec.modId ?? 0;
@@ -752,13 +752,13 @@ async function executeRemoteClientWrite(
       // and deletes work seamlessly when an account has fmodata without fmrest.
       let key = odataKeyOf(body);
       let freshRec: NativeRecord | undefined;
-      if (key === undefined) {
-        await handle.snapshot.prepareTable(tableId, true);
-        freshRec = handle.snapshot.record(tableId, recordId!, cancel);
+      if (key === undefined && target.layout && recordId !== undefined) {
+        const rRec = await remoteFetchRecord(rtCfg, { layoutName: target.layout, recordId });
+        if (rRec) freshRec = convertRemoteRecordsToNative(table, [rRec], 'MDY').records[0];
         if (freshRec) {
           if (binding.principal.profile.kind === 'custom') {
             const accessOp = op === 'delete' ? 'delete' : 'edit';
-            if (!evaluateRecordAccess(handle.snapshot, binding.principal, tableId, accessOp, freshRec, cancel).allowed) {
+            if (!evaluateRecordAccess(snapRef, binding.principal, tableId, accessOp, freshRec, cancel).allowed) {
               throw denied('This account does not have permission to modify this record');
             }
           }
@@ -821,22 +821,12 @@ async function executeRemoteClientWrite(
   // refresh only drops the readback.
   let values: Record<string, string | number | null> | undefined;
   try {
-    await handle.snapshot.prepareTable(tableId, true);
-    if (committedId === null && op === 'create') {
-      // OData create without ROWID: FileMaker record ids are monotonic, so the newest row is the created one.
-      let max = 0;
-      for (const r of handle.snapshot.scan(tableId, cancel)) if (r.id > max) max = r.id;
-      committedId = max > 0 ? max : null;
-    }
-    if (op !== 'delete' && committedId !== null) {
-      let rec = handle.snapshot.record(tableId, committedId, cancel);
-      if (rec && binding.principal.profile.kind === 'custom') {
-        if (!evaluateRecordAccess(handle.snapshot, binding.principal, tableId, 'view', rec, cancel).allowed) rec = undefined;
-      }
+    if (op !== 'delete' && committedId !== null && target.layout) {
+      const rRec = await remoteFetchRecord(rtCfg, { layoutName: target.layout, recordId: committedId });
+      const rec = rRec ? convertRemoteRecordsToNative(table, [rRec], 'MDY').records[0] : undefined;
       if (rec) {
         committedMod = rec.modId ?? committedMod;
-        const t = handle.snapshot.catalog().tables.find((x) => x.id === tableId);
-        if (t) values = readCommittedValues(t, rec, binding.principal);
+        values = readCommittedValues(table, rec, binding.principal);
       }
     }
   } catch {
@@ -878,7 +868,7 @@ export async function executeDuplicateRecord(
   let oversized = false;
 
   if (isRemoteBinding(binding)) {
-    const lease = s.fmsWire?.acquire(binding);
+    const lease = s.fmsHttp?.acquire(binding);
     if (!lease) throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session expired; sign in again');
     try {
       const snap = lease.snapshot;
@@ -894,7 +884,7 @@ export async function executeDuplicateRecord(
       lease.release();
     }
     if (oversized && !sourceRec) {
-      const rtCfg = s.fmsWire?.getRuntimeConfig(binding);
+      const rtCfg = s.fmsHttp?.getRuntimeConfig(binding);
       if (!rtCfg || !targetLayout) throw unsupported('duplicate-oversized', 'Cannot read source record on oversized remote table');
       const rRec = await remoteFetchRecord(rtCfg, { layoutName: targetLayout, recordId });
       if (rRec && table) sourceRec = convertRemoteRecordsToNative(table, [rRec], 'MDY').records[0];
@@ -966,11 +956,10 @@ export async function executeContainerWrite(
     throw readOnly();
   }
   if (isRemoteBinding(binding)) {
-    if (!s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
-    const rtCfg = s.fmsWire.getRuntimeConfig(binding);
-    const handle = s.fmsWire.getBindingHandle(binding);
-    const lease = s.fmsWire.acquire(binding);
-    if (!rtCfg || !handle || !lease) { lease?.release(); throw stale('Remote session expired; sign in again'); }
+    if (!s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FileMaker Server access is not configured');
+    const rtCfg = s.fmsHttp.getRuntimeConfig(binding);
+    const lease = s.fmsHttp.acquire(binding);
+    if (!rtCfg || !lease) { lease?.release(); throw stale('Remote session expired; sign in again'); }
     let fieldName: string;
     let layoutName: string;
     try {
@@ -1014,7 +1003,6 @@ export async function executeContainerWrite(
         repetition: params.repetition,
       });
     }
-    try { await handle.snapshot.prepareTable(params.tableId, true); } catch { /* best-effort refresh */ }
     s.ops.discardScope(binding.scope);
     return {
       tableId: params.tableId,

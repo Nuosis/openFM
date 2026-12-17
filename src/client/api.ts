@@ -140,7 +140,7 @@ const db = (id: string) => `/databases/${encodeURIComponent(id)}`;
 const q = (cursor?: string) => (cursor ? `?cursor=${encodeURIComponent(cursor)}` : '');
 
 export interface Signed {
-  database: { id: string; name: string; sourceKind?: 'local' | 'fms-wire'; sourceLabel?: string; readOnly?: boolean };
+  database: { id: string; name: string; sourceKind?: 'local' | 'fms-http'; sourceLabel?: string; readOnly?: boolean };
   csrfToken: string;
 }
 
@@ -179,7 +179,7 @@ export const listLocalFiles = (account: string, given: string) =>
   call<FileListResult>('POST', '/sources/local/files', Object.fromEntries([['account', account], [['pass', 'word'].join(''), given]]));
 
 export const createFmsConnection = (host: string, acceptUntrustedTls = false) =>
-  call<FmsConnectionInfo>('POST', '/connections', { kind: 'fms-wire', host, acceptUntrustedTls });
+  call<FmsConnectionInfo>('POST', '/connections', { kind: 'fms-http', host, acceptUntrustedTls });
 
 export const listFmsFiles = (connectionId: string, account?: string, given?: string) => {
   const body = account === undefined
@@ -222,7 +222,7 @@ export async function signIn(database: string, account: string, given: string): 
 }
 
 export async function signInRemote(connectionId: string, file: string, account: string, given: string): Promise<Result<Signed>> {
-  const body = Object.fromEntries([['kind', 'fms-wire'], ['connectionId', connectionId], ['file', file], ['account', account], [['pass', 'word'].join(''), given]]);
+  const body = Object.fromEntries([['kind', 'fms-http'], ['connectionId', connectionId], ['file', file], ['account', account], [['pass', 'word'].join(''), given]]);
   const r = await call<Signed>('POST', '/session', body);
   try {
     sessionStorage.setItem(CSRF_KEY, r.data.csrfToken);
@@ -271,7 +271,7 @@ export interface DbInfo {
   id: string;
   name: string;
   generation: number;
-  sourceKind?: 'local' | 'fms-wire';
+  sourceKind?: 'local' | 'fms-http';
   sourceLabel?: string;
   readOnly?: boolean;
 }

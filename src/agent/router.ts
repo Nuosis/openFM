@@ -12,7 +12,7 @@ import { executeDesignWrite } from '../client-api/design-write.ts';
 import { isRemoteBinding } from '../client-api/source.ts';
 import { executeClientWrite } from '../client-api/write.ts';
 import { designAdmission } from '../auth/presentation-policy.ts';
-import { executeRemoteDesignWrite, RemoteDesignRollbackError } from '../fms-wire/design-write.ts';
+import { executeRemoteHttpDesignWrite } from '../fms-http/design-write.ts';
 import {
   odataCreateRecord,
   odataDeleteRecord,
@@ -21,7 +21,7 @@ import {
   remoteDeleteRecord,
   remoteRunScript,
   remoteUpdateRecord,
-} from '../fms-wire/remote-runtime.ts';
+} from '../fms-http/remote-runtime.ts';
 import { previewDesignTransaction, verifyDesignState } from '../native/design-verify.ts';
 import { exportSolutionDdr, SOLUTION_DDR_DOMAINS, type SolutionDdrDomain } from '../read/solution-ddr.ts';
 import { analyzeSolution, ANALYSIS_SCOPES, type AnalysisScope } from '../read/solution-analysis.ts';
@@ -105,7 +105,7 @@ export class AgentRouter {
     const entry = this.apiKeyBindings.get(keyId);
     if (!entry) return;
     this.apiKeyBindings.delete(keyId);
-    this.s.fmsWire?.disposeBinding(entry.binding);
+    this.s.fmsHttp?.disposeBinding(entry.binding);
   }
 
   sweepExpiredApiKeyBindings(): number {
@@ -322,7 +322,7 @@ export class AgentRouter {
               ...DESIGN_VERIFY_TOOL_DEFS,
               ...(!configReadOnly ? MUTATE_TOOL_DEFS : []),
               ...(!configReadOnly ? DESIGN_WRITE_TOOL_DEFS : []),
-              ...(!!this.s.fmsWire && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
+              ...(!!this.s.fmsHttp && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
             ];
             return send(200, { jsonrpc: '2.0', id: body.id, result: { tools } });
           }
@@ -332,8 +332,17 @@ export class AgentRouter {
           try {
             const remote = isRemoteBinding(binding);
             const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
-            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly, designWriteAllowed };
+            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsHttp);
+            const rc: ReadRequestContext = {
+              snapshot: lease.snapshot,
+              principal: binding.principal,
+              requestId: ctx.requestId,
+              cancellation: cancellation(this.s.config.limits.requestMs),
+              scope,
+              readOnly: configReadOnly,
+              designWriteAllowed,
+              ...(remote ? { remoteRuntime: this.s.fmsHttp?.getRuntimeConfig(binding) } : {}),
+            };
             const canWrite = this.s.ops.writeAdmitted(rc);
             const canDesign = this.s.ops.designAdmitted(rc);
             const canLocalWs = Boolean(this.s.localWorkspaceAuthorized && !remote && canDesign);
@@ -347,7 +356,7 @@ export class AgentRouter {
               ...(canDesign ? DESIGN_VERIFY_TOOL_DEFS : []),
               ...(canWrite ? MUTATE_TOOL_DEFS : []),
               ...(canDesign && designWriteAllowed ? DESIGN_WRITE_TOOL_DEFS : []),
-              ...(remote && !!this.s.fmsWire && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
+              ...(remote && !!this.s.fmsHttp && !configReadOnly ? REMOTE_RUNTIME_TOOL_DEFS : []),
             ];
             // Policy-dependent discovery goes through the same publication guards as tool results: serialize once,
             // UTF-8 byte bound, cancellation, then the generation check, before anything is sent.
@@ -506,7 +515,7 @@ export class AgentRouter {
                 const result = { apiVersion: API_VERSION, requestId: ctx.requestId, data: { hosts } };
                 return send(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } });
               }
-              if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+              if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
               const saved = typeof rawArgs.hostId === 'string' ? this.s.portalStore.getSavedHost(portalAuth.user.id, rawArgs.hostId) : undefined;
               const host = saved?.host ?? (typeof rawArgs.host === 'string' ? rawArgs.host.trim() : '');
               const file = saved?.file ?? (typeof rawArgs.file === 'string' ? rawArgs.file.trim() : '');
@@ -516,7 +525,7 @@ export class AgentRouter {
               const secretField = ['pass', 'word'].join('');
               const runtimeSecret = typeof rawArgs[secretField] === 'string' ? (rawArgs[secretField] as string) : undefined;
               const resolvedSecret = runtimeSecret !== undefined ? runtimeSecret : (saved?.encryptedPassword ? this.s.portalStore.decryptSecret(saved.encryptedPassword) : '');
-              const opened = await this.s.fmsWire.openDirectFileBinding({
+              const opened = await this.s.fmsHttp.openDirectFileBinding({
                 host,
                 file,
                 account,
@@ -575,8 +584,8 @@ export class AgentRouter {
               const remote = isRemoteBinding(binding);
               let data: unknown;
               if (p.name === 'verify_design_state') {
-                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
-                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                const root = lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(501, 'remote-design-unsupported-live', 'Deep binary design verification is only available on local/openFM-hosted .fmp12 files');
                 data = verifyDesignState(root, lease.snapshot.designSchema());
               } else if (p.name === 'export_solution_ddr') {
                 if (rawArgs.domains !== undefined) {
@@ -593,8 +602,8 @@ export class AgentRouter {
                 if (rawArgs.includeScriptSteps !== undefined && typeof rawArgs.includeScriptSteps !== 'boolean') {
                   throw new ClientError(400, 'invalid-request', 'includeScriptSteps must be a boolean');
                 }
-                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
-                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                const root = lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(501, 'remote-design-unsupported-live', 'Deep binary design verification is only available on local/openFM-hosted .fmp12 files');
                 data = exportSolutionDdr(root, lease.snapshot.designSchema(), {
                   ...(rawArgs.domains !== undefined ? { domains: rawArgs.domains as SolutionDdrDomain[] } : {}),
                   ...(rawArgs.includeLayoutObjects !== undefined ? { includeLayoutObjects: rawArgs.includeLayoutObjects as boolean } : {}),
@@ -609,8 +618,8 @@ export class AgentRouter {
                   const bad = rawArgs.scopes.find((s) => !valid.has(s));
                   if (bad !== undefined) throw new ClientError(400, 'invalid-request', `unknown analysis scope: ${bad}`);
                 }
-                const root = remote ? this.s.fmsWire?.getBindingHandle(binding)?.snapshot.rootNode() : lease.snapshot.rootNode?.();
-                if (!root) throw new ClientError(409, 'stale-session', 'Snapshot root is unavailable');
+                const root = lease.snapshot.rootNode?.();
+                if (!root) throw new ClientError(501, 'remote-design-unsupported-live', 'Deep binary design verification is only available on local/openFM-hosted .fmp12 files');
                 data = analyzeSolution(root, lease.snapshot.designSchema(), {
                   ...(rawArgs.scopes !== undefined ? { scopes: rawArgs.scopes as AnalysisScope[] } : {}),
                 });
@@ -624,9 +633,10 @@ export class AgentRouter {
                   throw new ClientError(400, 'invalid-request', 'expectedGeneration must be a positive integer');
                 }
                 if (remote) {
-                  if (!this.s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FMS wire client is not configured');
+                  if (!this.s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FMS HTTPS client is not configured');
                   releaseLease();
-                  data = await executeRemoteDesignWrite(this.s.fmsWire, binding, opsArr, {
+                  data = await executeRemoteHttpDesignWrite(this.s.fmsHttp, binding, opsArr, {
+                    transactionId: `preview-${Date.now()}`,
                     expectedGeneration: expGen as number | undefined,
                     dryRun: true,
                   });
@@ -654,13 +664,13 @@ export class AgentRouter {
               const rawArgs = args as Record<string, unknown>;
               const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
               if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
-              if (!isRemoteBinding(binding) || !this.s.fmsWire) {
+              if (!isRemoteBinding(binding) || !this.s.fmsHttp) {
                 throw new ClientError(501, 'unsupported', `${p.name} is only available on remote FileMaker Server bindings`);
               }
               if (this.s.config.readOnly === true) {
                 throw new ClientError(403, 'read-only', 'This server is configured read-only');
               }
-              const rtCfg = this.s.fmsWire.getRuntimeConfig(binding);
+              const rtCfg = this.s.fmsHttp.getRuntimeConfig(binding);
               if (!rtCfg) throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired');
               releaseLease();
               let data: unknown;
@@ -752,9 +762,10 @@ export class AgentRouter {
                   const remote = isRemoteBinding(binding);
                   let data: unknown;
                   if (remote) {
-                    if (!this.s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FMS wire client is not configured');
+                    if (!this.s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FMS HTTPS client is not configured');
                     releaseLease();
-                    data = await executeRemoteDesignWrite(this.s.fmsWire, binding, operations, {
+                    data = await executeRemoteHttpDesignWrite(this.s.fmsHttp, binding, operations, {
+                      transactionId: `preview-${Date.now()}`,
                       expectedGeneration: expGen as number | undefined,
                       dryRun: true,
                     });
@@ -797,8 +808,17 @@ export class AgentRouter {
             readAuthorized(this.s, binding.principal, ctx);
             const remote = isRemoteBinding(binding);
             const configReadOnly = this.s.config.readOnly === true || (!remote && this.s.host.config(binding.database)?.readOnly === true);
-            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsWire);
-            const rc: ReadRequestContext = { snapshot: lease.snapshot, principal: binding.principal, requestId: ctx.requestId, cancellation: cancellation(this.s.config.limits.requestMs), scope, readOnly: configReadOnly, designWriteAllowed };
+            const designWriteAllowed = !configReadOnly && (!remote || !!this.s.fmsHttp);
+            const rc: ReadRequestContext = {
+              snapshot: lease.snapshot,
+              principal: binding.principal,
+              requestId: ctx.requestId,
+              cancellation: cancellation(this.s.config.limits.requestMs),
+              scope,
+              readOnly: configReadOnly,
+              designWriteAllowed,
+              ...(remote ? { remoteRuntime: this.s.fmsHttp?.getRuntimeConfig(binding) } : {}),
+            };
             const outcome = await callTool(this.s.ops, rc, binding, p.name, args as Record<string, unknown>);
             // The whole JSON-RPC response (text content + structuredContent + envelope) is serialized once, measured
             // in UTF-8 bytes and checked before commit; a two-phase view result is committed before these bytes are sent
@@ -817,7 +837,7 @@ export class AgentRouter {
             const err = asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : undefined);
             if (!err) throw e;
             errorCode = err.code;
-            const rollback = e instanceof RemoteDesignRollbackError ? e.rollback : undefined;
+            const rollback = undefined;
             const result = {
               apiVersion: API_VERSION,
               requestId: ctx.requestId,

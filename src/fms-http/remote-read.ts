@@ -514,7 +514,7 @@ async function odataPage(
 const REP_KEY = /^(.*)\((\d+)\)$/;
 
 /**
- * Convert remote rows into the NativeRecord + raw text map shape that FmsWireSnapshot `scan` / `scanText` produce.
+ * Convert remote rows into the NativeRecord + raw text map shape that ReadSnapshot `scan` / `scanText` produce.
  * Only local stored, non-global, non-container fields of `table` are mapped (the same set a port-5003 record scan
  * yields); names match case-insensitively; repetitions arrive as `name(n)` keys.
  */

@@ -19,8 +19,8 @@ import { containerResponseHeaders, MAX_CONTAINER_UPLOAD_BYTES, mediaResponseHead
 import { parseMultipartSingleFile } from '../native/container-write.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { cancellation, NativeError } from '../native/types.ts';
-import { FmsWireError } from '../fms-wire/errors.ts';
-import type { FmsWireSource } from '../fms-wire/read-source.ts';
+import { FmsHttpError } from '../fms-http/errors.ts';
+import type { FmsHttpSource } from '../fms-http/http-source.ts';
 import type { PortalStore } from '../portal/store.ts';
 import type { HostedExtension } from '../extensions/hosted-plugin.ts';
 import { PORTAL_COOKIE } from '../portal/router.ts';
@@ -64,7 +64,7 @@ export class FailureLimiter {
 
 export interface Shared {
   host: Host;
-  fmsWire?: FmsWireSource;
+  fmsHttp?: FmsHttpSource;
   uiBridge?: UiNavigationBridge;
   config: ServerConfig;
   logs: Logs;
@@ -260,7 +260,7 @@ export function useBinding(s: Shared, binding: Binding, ctx: Ctx, drop: () => vo
   ctx.account = s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
   let lease: { snapshot: ReadSnapshot; release: () => void } | undefined;
   try {
-    lease = acquireBindingSnapshot(s.host, s.fmsWire, binding);
+    lease = acquireBindingSnapshot(s.host, s.fmsHttp, binding);
   } catch (e) {
     drop();
     if (e instanceof NativeError) throw stale(`The file is unavailable (${e.code}); sign in again when it is back`);
@@ -371,7 +371,7 @@ const intId = (s: string | undefined, what: string) => {
   return Number(s);
 };
 
-function mapFmsWireError(e: FmsWireError): ClientError {
+function mapFmsHttpError(e: FmsHttpError): ClientError {
   switch (e.code) {
     case 'invalid-target':
       return new ClientError(400, 'invalid-request', e.message);
@@ -385,12 +385,11 @@ function mapFmsWireError(e: FmsWireError): ClientError {
       return new ClientError(504, 'fms-timeout', e.message);
     case 'protocol-unsupported':
     case 'protocol-malformed':
-    case 'corba-exception':
       return new ClientError(502, 'protocol-unsupported', e.message);
     case 'sign-in-failed':
     case 'account-disabled':
     case 'password-expired':
-      return new ClientError(401, e.code, 'FileMaker Server rejected the account or password [PII:PASSWORD:37]');
+      return new ClientError(401, e.code, 'FileMaker Server rejected the account or credentials');
     case 'permission-denied':
       return new ClientError(403, 'permission-denied', e.message);
     case 'file-not-found':
@@ -399,7 +398,6 @@ function mapFmsWireError(e: FmsWireError): ClientError {
       return new ClientError(429, 'resource-limit', e.message);
     case 'disconnected':
       return new ClientError(410, 'stale-generation', e.message);
-    case 'probe-required':
     default:
       return new ClientError(502, 'protocol-unsupported', e.message);
   }
@@ -441,7 +439,7 @@ export class ClientRouter {
       await this.route(req, res, url, segs, ctx, send);
       if (res.headersSent && status === 500) status = res.statusCode || 200;
     } catch (e) {
-      const fmsErr = e instanceof FmsWireError ? mapFmsWireError(e) : undefined;
+      const fmsErr = e instanceof FmsHttpError ? mapFmsHttpError(e) : undefined;
       const err = fmsErr ?? asClientError(e) ?? (e instanceof NativeError && e.code === 'cancelled' ? new ClientError(503, 'cancelled', `request stopped: ${e.message}`) : new ClientError(500, 'internal', 'internal error'));
       errorCode = err.code;
       if (err.status === 500) this.s.logs.event('request.fault', { requestId: ctx.requestId, error: e instanceof Error ? e.name : 'unknown' });
@@ -485,7 +483,7 @@ export class ClientRouter {
       const site = req.headers['sec-fetch-site'];
       if ((req.headers.origin !== undefined && req.headers.origin !== this.s.origin) || (site !== undefined && site !== 'same-origin' && site !== 'none')) throw denied('Sources readback is same-origin only');
       const local = this.s.host.status().filter((d) => !d.refused).map((d) => ({ name: d.name }));
-      const remoteHosts = this.s.fmsWire?.allowedHostsSummary() ?? [];
+      const remoteHosts = this.s.fmsHttp?.allowedHostsSummary() ?? [];
       return send(200, envelope(ctx.requestId, { local, remoteHosts }));
     }
 
@@ -569,18 +567,18 @@ export class ClientRouter {
           allowUntrustedTls: saved.allowUntrustedTls,
         }));
       }
-      if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+      if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
       const remote = req.socket.remoteAddress ?? 'unknown';
       const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
       if (wait) throw tooMany(wait);
-      const conn = await this.s.fmsWire.createConnection(saved.host, allowUntrusted);
-      this.s.logs.event('fms-wire.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
+      const conn = await this.s.fmsHttp.createConnection(saved.host, allowUntrusted);
+      this.s.logs.event('fms-http.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
       try {
-        const listed = await this.s.fmsWire.listFiles(conn.connectionId, { account: saved.account, given: saved.secret });
+        const listed = await this.s.fmsHttp.listFiles(conn.connectionId, { account: saved.account, given: saved.secret });
         if (listed.files.length === 0) {
-          this.s.fmsWire.deleteConnection(conn.connectionId);
+          this.s.fmsHttp.deleteConnection(conn.connectionId);
           this.s.ipLimiter.fail(`client-ip:${remote}`);
-          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-wire-discover:no-match [client/saved-host]' });
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-http-discover:no-match [client/saved-host]' });
           return send(200, envelope(ctx.requestId, {
             hostId: saved.id,
             host: saved.host,
@@ -596,7 +594,7 @@ export class ClientRouter {
             filteredByCredentials: listed.filteredByCredentials,
           }));
         }
-        this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-wire-discover:${listed.files.length}/${listed.totalHosted} [client/saved-host]` });
+        this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-http-discover:${listed.files.length}/${listed.totalHosted} [client/saved-host]` });
         return send(200, envelope(ctx.requestId, {
           hostId: saved.id,
           host: saved.host,
@@ -613,31 +611,31 @@ export class ClientRouter {
           filteredByCredentials: listed.filteredByCredentials,
         }));
       } catch (e) {
-        this.s.fmsWire.deleteConnection(conn.connectionId);
+        this.s.fmsHttp.deleteConnection(conn.connectionId);
         if (
-          e instanceof FmsWireError &&
+          e instanceof FmsHttpError &&
           (e.code === 'sign-in-failed' ||
             e.code === 'account-disabled' ||
             e.code === 'password-expired' ||
             e.code === 'permission-denied')
         ) {
           this.s.ipLimiter.fail(`client-ip:${remote}`);
-          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire-discover:${e.code} [client/saved-host]` });
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-http-discover:${e.code} [client/saved-host]` });
         }
         throw e;
       }
     }
 
     if (segs[0] === 'connections') {
-      if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+      if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
       if (segs.length === 1 && method === 'POST') {
         this.checkOrigin(req);
         const body = await readJson(req, this.s.config.client.maxBodyBytes);
-        if (body.kind !== 'fms-wire') throw invalid('kind must be "fms-wire"');
+        if (body.kind !== 'fms-http') throw invalid('kind must be "fms-http"');
         if (typeof body.host !== 'string' || !body.host.trim() || body.host.length > 255) throw invalid('host is required');
         const acceptUntrustedTls = body.acceptUntrustedTls === true;
-        const conn = await this.s.fmsWire.createConnection(body.host, acceptUntrustedTls);
-        this.s.logs.event('fms-wire.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
+        const conn = await this.s.fmsHttp.createConnection(body.host, acceptUntrustedTls);
+        this.s.logs.event('fms-http.connected', { host: conn.host, port: conn.port, serverVersion: conn.serverVersion, tlsAuthorized: conn.tlsAuthorized });
         return send(201, envelope(ctx.requestId, conn));
       }
       if (segs.length === 3 && segs[2] === 'files' && method === 'POST') {
@@ -652,36 +650,36 @@ export class ClientRouter {
           const remote = req.socket.remoteAddress ?? 'unknown';
           const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
           if (wait) throw tooMany(wait);
-          let res: Awaited<ReturnType<FmsWireSource['listFiles']>>;
+          let res: Awaited<ReturnType<FmsHttpSource['listFiles']>>;
           try {
-            res = await this.s.fmsWire.listFiles(segs[1], { account, given });
+            res = await this.s.fmsHttp.listFiles(segs[1], { account, given });
           } catch (e) {
             if (
-              e instanceof FmsWireError &&
+              e instanceof FmsHttpError &&
               (e.code === 'sign-in-failed' ||
                 e.code === 'account-disabled' ||
                 e.code === 'password-expired' ||
                 e.code === 'permission-denied')
             ) {
               this.s.ipLimiter.fail(`client-ip:${remote}`);
-              this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire-discover:${e.code} [client/browser]` });
+              this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-http-discover:${e.code} [client/browser]` });
             }
             throw e;
           }
           if (res.files.length === 0) {
             this.s.ipLimiter.fail(`client-ip:${remote}`);
-            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-wire-discover:no-match [client/browser]' });
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: 'fms-http-discover:no-match [client/browser]' });
           } else {
-            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-wire-discover:${res.files.length}/${res.totalHosted} [client/browser]` });
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'allow', reason: `fms-http-discover:${res.files.length}/${res.totalHosted} [client/browser]` });
           }
           return send(200, envelope(ctx.requestId, res));
         }
-        const res = await this.s.fmsWire.listFiles(segs[1]);
+        const res = await this.s.fmsHttp.listFiles(segs[1]);
         return send(200, envelope(ctx.requestId, res));
       }
       if (segs.length === 2 && method === 'DELETE') {
         this.checkOrigin(req);
-        this.s.fmsWire.deleteConnection(segs[1]);
+        this.s.fmsHttp.deleteConnection(segs[1]);
         return send(204, undefined);
       }
       throw new ClientError(405, 'method', 'Unsupported connections route or method');
@@ -694,8 +692,8 @@ export class ClientRouter {
         if (existing && !this.s.sessions.checkCsrf(existing, req.headers[CSRF_HEADER] as string | undefined)) throw denied('Missing or invalid CSRF token');
         const body = await readJson(req, this.s.config.client.maxBodyBytes);
         let binding: Binding;
-        if (body.kind === 'fms-wire') {
-          if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+        if (body.kind === 'fms-http') {
+          if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
           const connectionId = body.connectionId;
           const file = body.file;
           const account = body.account;
@@ -708,11 +706,11 @@ export class ClientRouter {
           const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
           if (wait) throw tooMany(wait);
           try {
-            const opened = await this.s.fmsWire.openFileBinding({ connectionId, file, account, secret });
+            const opened = await this.s.fmsHttp.openFileBinding({ connectionId, file, account, secret });
             binding = opened.binding;
             ctx.db = binding.dbId;
             ctx.generation = binding.generation;
-            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/browser]`, generation: binding.generation });
+            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-http:${opened.hostLabel} [client/browser]`, generation: binding.generation });
             const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
             if (portalUser) {
               try {
@@ -721,11 +719,11 @@ export class ClientRouter {
             }
           } catch (e) {
             this.s.ipLimiter.fail(`client-ip:${remote}`);
-            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/browser]` });
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-http:${e instanceof FmsHttpError ? e.code : 'error'} [client/browser]` });
             throw e;
           }
         } else if (body.kind === 'saved-host') {
-          if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+          if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
           const portalUser = this.s.portalStore?.getSessionUser(cookieValue(req, PORTAL_COOKIE));
           if (!portalUser) throw unauthenticated('Sign in to your openFM portal account to use saved hosts');
           const connectionId = body.connectionId;
@@ -741,17 +739,17 @@ export class ClientRouter {
           const wait = this.s.ipLimiter.blocked(`client-ip:${remote}`);
           if (wait) throw tooMany(wait);
           try {
-            const opened = await this.s.fmsWire.openFileBinding({ connectionId, expectedHost: saved.host, file, account: saved.account, secret: saved.secret });
+            const opened = await this.s.fmsHttp.openFileBinding({ connectionId, expectedHost: saved.host, file, account: saved.account, secret: saved.secret });
             binding = opened.binding;
             ctx.db = binding.dbId;
             ctx.generation = binding.generation;
-            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/saved-host]`, generation: binding.generation });
+            this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-http:${opened.hostLabel} [client/saved-host]`, generation: binding.generation });
             try {
               this.s.portalStore?.touchSavedHostConnected(portalUser.id, saved.id);
             } catch { /* non-fatal timestamp update */ }
           } catch (e) {
             this.s.ipLimiter.fail(`client-ip:${remote}`);
-            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/saved-host]` });
+            this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-http:${e instanceof FmsHttpError ? e.code : 'error'} [client/saved-host]` });
             throw e;
           }
         } else {
@@ -824,12 +822,12 @@ export class ClientRouter {
       }
       if (method !== 'POST') throw new ClientError(405, 'method', 'Use POST to issue an agent token or DELETE to revoke it', { Allow: 'POST, DELETE' });
       const body = await readJson(req, this.s.config.client.maxBodyBytes);
-      if (body.kind !== undefined && body.kind !== 'local' && body.kind !== 'fms-wire') {
-        throw invalid('kind must be "local" or "fms-wire"');
+      if (body.kind !== undefined && body.kind !== 'local' && body.kind !== 'fms-http') {
+        throw invalid('kind must be "local" or "fms-http"');
       }
       let binding: Binding;
-      if (body.kind === 'fms-wire') {
-        if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+      if (body.kind === 'fms-http') {
+        if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
         const hasHost = body.host !== undefined;
         const hasConn = body.connectionId !== undefined;
         if (hasHost === hasConn) throw invalid('provide either host or connectionId');
@@ -856,14 +854,14 @@ export class ClientRouter {
         if (wait) throw tooMany(wait);
         try {
           const opened = hasHost
-            ? await this.s.fmsWire.openDirectFileBinding({
+            ? await this.s.fmsHttp.openDirectFileBinding({
                 host: body.host as string,
                 acceptUntrustedTls: body.acceptUntrustedTls === true,
                 file,
                 account,
                 secret,
               })
-            : await this.s.fmsWire.openFileBinding({
+            : await this.s.fmsHttp.openFileBinding({
                 connectionId: body.connectionId as string,
                 file,
                 account,
@@ -872,10 +870,10 @@ export class ClientRouter {
           binding = opened.binding;
           ctx.db = binding.dbId;
           ctx.generation = binding.generation;
-          this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-wire:${opened.hostLabel} [client/agent]`, generation: binding.generation });
+          this.s.logs.audit({ requestId: ctx.requestId, db: binding.dbId, stage: 'authenticate', decision: 'allow', reason: `fms-http:${opened.hostLabel} [client/agent]`, generation: binding.generation });
         } catch (e) {
           this.s.ipLimiter.fail(`client-ip:${remote}`);
-          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-wire:${e instanceof FmsWireError ? e.code : 'error'} [client/agent]` });
+          this.s.logs.audit({ requestId: ctx.requestId, stage: 'authenticate', decision: 'deny', reason: `fms-http:${e instanceof FmsHttpError ? e.code : 'error'} [client/agent]` });
           throw e;
         }
       } else {
@@ -886,7 +884,7 @@ export class ClientRouter {
       try {
         issued = this.s.sessions.issueAgent(binding);
       } catch (e) {
-        if (binding.sourceKind === 'fms-wire') this.s.fmsWire?.disposeBinding(binding);
+        if (binding.sourceKind === 'fms-http') this.s.fmsHttp?.disposeBinding(binding);
         throw e;
       }
       return send(201, envelope(ctx.requestId, {
@@ -896,9 +894,9 @@ export class ClientRouter {
         database: {
           id: binding.dbId,
           name: binding.database,
-          ...(binding.sourceKind === 'fms-wire'
+          ...(binding.sourceKind === 'fms-http'
             ? {
-                sourceKind: 'fms-wire' as const,
+                sourceKind: 'fms-http' as const,
                 ...(binding.sourceLabel ? { sourceLabel: binding.sourceLabel } : {}),
                 readOnly: binding.readOnly === true,
               }
@@ -939,35 +937,12 @@ export class ClientRouter {
       ctx.db = binding.dbId;
       ctx.account = this.s.logs.id('account', binding.database.toLowerCase(), binding.principal.accountId);
       if (isRemoteBinding(binding)) {
-        if (!this.s.fmsWire) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
-        const handle = this.s.fmsWire.getBindingHandle(binding);
-        if (!handle) { drop(); throw stale('The remote FileMaker Server session is no longer active; sign in again'); }
-        const beforeSnap = handle.snapshot;
-        const releaseBefore = beforeSnap.lease();
-        let fresh: ReadSnapshot;
-        try {
-          const beforeDigest = principalSecurityDigest(beforeSnap, binding.principal.accountId, binding.principal.privilegeSetId);
-          fresh = await this.s.fmsWire.refreshBindingSnapshot(binding);
-          const reconciled = reconcilePrincipalAfterSecurityChange(beforeSnap, fresh, binding.principal, { remote: true });
-          const afterDigest = reconciled.ok
-            ? principalSecurityDigest(fresh, reconciled.principal.accountId, reconciled.principal.privilegeSetId)
-            : undefined;
-          if (
-            !reconciled.ok
-            || !samePrincipalBaseline(binding.principal, reconciled.principal)
-            || (beforeDigest !== undefined && beforeDigest !== afterDigest)
-          ) {
-            drop();
-            throw stale('Account or security settings changed; sign in again');
-          }
-          binding.principal = reconciled.principal;
-          binding.generation = fresh.generation.seq;
-          this.s.ops.discardScope(binding.scope);
-          ctx.generation = binding.generation;
-          return { generation: binding.generation, refreshed: true };
-        } finally {
-          releaseBefore();
-        }
+        if (!this.s.fmsHttp) throw new ClientError(501, 'capability-unsupported', 'Remote FileMaker Server connections are not enabled');
+        const fresh = await this.s.fmsHttp.refreshBindingSnapshot(binding);
+        binding.generation = fresh.generation.seq;
+        this.s.ops.discardScope(binding.scope);
+        ctx.generation = binding.generation;
+        return { generation: binding.generation, refreshed: true };
       }
       let latestLease: ReturnType<Host['acquire']>;
       try {
@@ -1014,9 +989,9 @@ export class ClientRouter {
     }
 
     // On remote FMS bindings whose sibling session committed a non-security layout/design change,
-    // transparently clear the cached FmsWireSnapshot before serving layout/theme/catalog metadata.
+    // transparently clear the cached FmsHttpSnapshot before serving layout/theme/catalog metadata.
     const refreshableMeta = segs[2] === 'layouts' || segs[2] === 'themes' || segs[2] === 'catalog' || segs[2] === 'graph' || segs[2] === 'scripts-workspace' || segs[2] === 'database';
-    if (method === 'GET' && refreshableMeta && isRemoteBinding(binding) && this.s.fmsWire?.isBindingDesignDirty(binding)) {
+    if (method === 'GET' && refreshableMeta && isRemoteBinding(binding) && this.s.fmsHttp?.isBindingDesignDirty(binding)) {
       await refreshBinding();
     }
 
@@ -1039,7 +1014,7 @@ export class ClientRouter {
         scope,
         readOnly: isReadOnly,
         designWriteAllowed: !isConfigReadOnly,
-        ...(isRemoteBinding(binding) ? { remoteRuntime: this.s.fmsWire?.getRuntimeConfig(binding) } : {}),
+        ...(isRemoteBinding(binding) ? { remoteRuntime: this.s.fmsHttp?.getRuntimeConfig(binding) } : {}),
       };
       const out = (result: unknown, code = 200) => publishTwoPhase(result, (data) => {
         // Budget, size and generation are checked on the final serialized response before anything is published;

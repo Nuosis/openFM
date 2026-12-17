@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { reconcilePrincipalAfterSecurityChange } from '../auth/read-access.ts';
 import { newScope, type Binding } from '../auth/sessions.ts';
-import { executeRemoteDesignWrite } from '../fms-wire/design-write.ts';
+import { executeRemoteHttpDesignWrite } from '../fms-http/design-write.ts';
 import type { DesignOperation, DesignOperationResult } from '../native/design-write.ts';
 import { TX_ID_RE } from '../native/recover.ts';
 import { transactDesign } from '../native/transaction.ts';
@@ -73,22 +73,18 @@ export async function executeDesignWrite(
       o.op === 'delete_extended_privilege',
   );
 
-  // Remote FileMaker Server (port 5003 wire) design write path
+  // Remote FileMaker Server official HTTPS (OData v4 Schema DDL) design write path
   if (isRemoteBinding(binding)) {
-    if (!shared.fmsWire) {
-      throw unsupported('fms-wire-disabled', 'Remote FileMaker Server wire client is not configured');
+    if (!shared.fmsHttp) {
+      throw unsupported('fms-http-disabled', 'Remote FileMaker Server HTTPS client is not configured');
     }
-    const remoteRes = await executeRemoteDesignWrite(shared.fmsWire, binding, operations, {
+    const remoteRes = await executeRemoteHttpDesignWrite(shared.fmsHttp, binding, operations, {
       transactionId,
       expectedGeneration,
     });
     shared.ops.discardScope(binding.scope);
-    if (touchesSecurity && !shared.fmsWire.getBindingHandle(binding)) {
-      drop();
-    } else if (!touchesSecurity) {
-      shared.fmsWire.markSiblingDesignDirty(binding);
-      uiBridgeOf(shared).notifyDesignChanged(binding, { generation: remoteRes.generation, ops: operations.map((o) => o.op) });
-    }
+    shared.fmsHttp.markSiblingDesignDirty(binding);
+    uiBridgeOf(shared).notifyDesignChanged(binding, { generation: remoteRes.generation, ops: operations.map((o) => o.op) });
     ctx.generation = remoteRes.generation;
     shared.logs.audit({
       requestId: ctx.requestId,
@@ -96,7 +92,7 @@ export async function executeDesignWrite(
       account: ctx.account,
       stage: 'authorize',
       decision: 'allow',
-      reason: `fms-wire:design-write:${operations.map((o) => o.op).join('+')}`,
+      reason: `fms-http:design-write:${operations.map((o) => o.op).join('+')}`,
       generation: remoteRes.generation,
     });
     return remoteRes;

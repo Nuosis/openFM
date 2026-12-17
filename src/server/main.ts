@@ -11,7 +11,7 @@ import { loadAdminCredentialsFile } from '../admin/auth.ts';
 import { ReadOperations } from '../client-api/read-adapter.ts';
 import { sessionGlobals } from '../read/session-globals.ts';
 import { UiNavigationBridge } from '../agent/ui-bridge.ts';
-import { FmsWireSource } from '../fms-wire/read-source.ts';
+import { FmsHttpSource } from '../fms-http/http-source.ts';
 import { PortalStore } from '../portal/store.ts';
 import { PortalRouter } from '../portal/router.ts';
 import { HostedAppRouter } from '../portal/hosted-app.ts';
@@ -82,10 +82,10 @@ const sessions = new SessionStore({ idleMs: (config.client.sessionIdleSeconds ??
   ops.discardScope(binding.scope);
   sessionGlobals.clearScope(binding.scope);
   uiBridge.disposeScope(binding.scope);
-  fmsWire.disposeBinding(binding);
+  fmsHttp.disposeBinding(binding);
   logs.event('client.binding-disposed', { db: binding.dbId, reason: why });
 });
-const fmsWire = new FmsWireSource(config.fmsWire, () => sessions.sweepExpired());
+const fmsHttp = new FmsHttpSource(config.fmsHttp, () => sessions.sweepExpired());
 const sessionSweepTimer = setInterval(() => {
   sessions.sweepExpired();
   agent.sweepExpiredApiKeyBindings();
@@ -125,7 +125,7 @@ const hostedApps = new HostedAppRouter({
   logs,
 });
 const shared: Shared = {
-  host, fmsWire, uiBridge, config, logs, ops, origin,
+  host, fmsHttp, uiBridge, config, logs, ops, origin,
   sessions,
   accountLimiter: new FailureLimiter(config.limits.failuresPerMinute),
   ipLimiter: new FailureLimiter(config.limits.failuresPerMinute * 10),
@@ -178,7 +178,7 @@ const stop = (signal: string) => {
   logs.event('server.stopping', { signal });
   clearInterval(sessionSweepTimer);
   uiBridge.closeAll();
-  fmsWire.closeAll();
+  fmsHttp.closeAll();
   server.close(() => {
     void host.closeAndDrain().finally(() => {
       logs.event('server.stopped', {});

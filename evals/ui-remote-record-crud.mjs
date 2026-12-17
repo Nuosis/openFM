@@ -48,14 +48,14 @@ async function expectErr(fn) {
 await section('capabilities', async () => {
   const principal = { privilegeSetId: 1 };
   const local = { sourceKind: 'local', principal };
-  const remote = { sourceKind: 'fms-wire', sourceLabel: 'fms:5003', principal, readOnly: true };
+  const remote = { sourceKind: 'fms-http', sourceLabel: 'fms:443', principal, readOnly: true };
   const lw = bindingCapabilities(local, false);
   const lr = bindingCapabilities(local, true);
   const rw = bindingCapabilities(remote, false);
   const rr = bindingCapabilities(remote, true);
   check('cap-local-writable', lw.sourceKind === 'local' && lw.writes === true && lw.scripts === true && lw.designWrites === true && lw.readOnly === false, JSON.stringify(lw));
   check('cap-local-readonly', lr.writes === false && lr.designWrites === false && lr.readOnly === true, JSON.stringify(lr));
-  check('cap-remote-writable', rw.sourceKind === 'fms-wire' && rw.sourceLabel === 'fms:5003' && rw.writes === true && rw.scripts === true && rw.readOnly === false && rw.designWrites === true, JSON.stringify(rw));
+  check('cap-remote-writable', rw.sourceKind === 'fms-http' && rw.sourceLabel === 'fms:443' && rw.writes === true && rw.scripts === true && rw.readOnly === false && rw.designWrites === true, JSON.stringify(rw));
   check('cap-remote-readonly', rr.writes === false && rr.scripts === false && rr.readOnly === true, JSON.stringify(rr));
   const nonAdmin = bindingCapabilities({ ...remote, principal: { privilegeSetId: 7 } }, false);
   check('cap-remote-design-full-access-only', nonAdmin.designWrites === false && nonAdmin.writes === true, JSON.stringify(nonAdmin));
@@ -183,23 +183,22 @@ await section('remote-crud', async () => {
     wireSnap.record = () => undefined;
     wireSnap.scan = function* () {};
     let password = SECRET;
-    const fmsWire = {
+    const fmsHttp = {
       enabled: true,
       getRuntimeConfig: () =>
-        fmsWire.enabled
+        fmsHttp.enabled
           ? { host: '127.0.0.1', resolvedIp: '127.0.0.1', baseUrlOverride: `http://127.0.0.1:${mock.port}`, database, account: 'Admin', password, acceptUntrustedTls: false }
           : undefined,
-      getBindingHandle: () => (fmsWire.enabled ? { client: {}, snapshot: wireSnap, fileName: database, hostLabel: 'mock' } : undefined),
-      acquire: () => ({ snapshot: snap, release: () => {} }),
+      acquire: () => (fmsHttp.enabled ? { snapshot: snap, release: () => {} } : undefined),
     };
     const shared = {
       config: { readOnly: false },
       host: { config: () => undefined, acquire: () => { throw new Error('local host must not be used for remote writes'); } },
-      fmsWire,
+      fmsHttp,
       logs: { id: (...parts) => parts.join('_'), audit: (e) => audits.push(e) },
     };
     let drops = 0;
-    const binding = { dbId: 'db_remote', database: snap.database, principal, generation: snap.generation.seq, createdAt: Date.now(), scope: 'a2', sourceKind: 'fms-wire', sourceLabel: 'mock', readOnly: true };
+    const binding = { dbId: 'db_remote', database: snap.database, principal, generation: snap.generation.seq, createdAt: Date.now(), scope: 'a2', sourceKind: 'fms-http', sourceLabel: 'mock', readOnly: true };
     const cancel = { deadline: Date.now() + 60_000, check() {} };
     const write = (op, body, recId) => executeClientWrite(shared, binding, op, body, { requestId: `r-${op}` }, cancel, () => drops++, recId);
     const reqCount = () => mock.state.requests.length;
@@ -265,15 +264,15 @@ await section('remote-crud', async () => {
     check('readonly-refused', ro?.status === 405 && ro?.code === 'read-only' && reqCount() === ro0, `${ro?.status}/${ro?.code}`);
     shared.config.readOnly = false;
 
-    // Missing runtime (disconnected binding) and disabled fms-wire.
-    fmsWire.enabled = false;
+    // Missing runtime (disconnected binding) and disabled fms-http.
+    fmsHttp.enabled = false;
     const gone = await expectErr(() => write('create', { tableId: table.id, values: { [text.name]: 'x' } }));
     check('missing-runtime-409', gone?.status === 409 && gone?.code === 'stale-session', `${gone?.status}/${gone?.code}`);
-    fmsWire.enabled = true;
-    shared.fmsWire = undefined;
+    fmsHttp.enabled = true;
+    shared.fmsHttp = undefined;
     const off = await expectErr(() => write('create', { tableId: table.id, values: { [text.name]: 'x' } }));
-    check('fms-wire-disabled-501', off?.status === 501 && off?.code === 'fms-wire-disabled', `${off?.status}/${off?.code}`);
-    shared.fmsWire = fmsWire;
+    check('fms-http-disabled-501', off?.status === 501 && off?.code === 'fms-http-disabled', `${off?.status}/${off?.code}`);
+    shared.fmsHttp = fmsHttp;
 
     // Stale generation drops the binding.
     const staleBinding = { ...binding, generation: binding.generation + 5 };

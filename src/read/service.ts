@@ -36,8 +36,8 @@ import {
   parseFind, parseSort, sortRecords, validateCriterion, ViewStore, VIEW_LIMITS,
   type FindGroup, type SortKey, type View,
 } from './views.ts';
-import type { FmsRemoteRuntimeConfig } from '../fms-wire/remote-runtime.ts';
-import { buildDataApiFindQuery, convertRemoteRecordsToNative, remoteFetchPage } from '../fms-wire/remote-read.ts';
+import type { FmsRemoteRuntimeConfig } from '../fms-http/remote-runtime.ts';
+import { buildDataApiFindQuery, convertRemoteRecordsToNative, remoteFetchPage } from '../fms-http/remote-read.ts';
 
 /** Matches src/client-api/read-adapter.ts ReadRequestContext. */
 export interface ReadRequestContext {

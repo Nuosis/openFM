@@ -1,7 +1,6 @@
 // Pure design-integrity audit and dry-run design transaction preview.
 //
-// Both entry points work on local `.fmp12` sources (FmpDatabase / raw Buffer) and on remote FMS
-// `FmsWireSnapshot` trees (`snapshot.rootNode()` + `snapshot.designSchema()`). Neither touches disk,
+// Operates on local `.fmp12` sources (FmpDatabase / raw Buffer / Node tree). Never touches disk,
 // sockets, or the source bytes: previews mutate an in-memory copy only.
 import {
   FmpDatabase,
@@ -17,8 +16,6 @@ import {
   type Schema,
   type ScriptTrigger,
 } from '../../vendor/fmp12-reader/src/index.ts';
-import { MAX_LOCKED_UPLOAD_KEY_BYTES } from '../fms-wire/transactions.ts';
-import { compileSafeWirePlan } from '../fms-wire/hbam.ts';
 import { mutateCatalog, type CatalogEdit } from './catalog-chunks.ts';
 import {
   planDesignEdits,
@@ -582,21 +579,19 @@ export type DesignPreviewResult =
       readonly message: string;
     };
 
-export function summarizeWirePlan(edits: readonly CatalogEdit[], existingRoot: Node): DesignWirePlanSummary {
-  try {
-    const plan = compileSafeWirePlan(edits, existingRoot);
-    let maxKeyBytes = 0;
-    for (const l of plan.leafPuts) maxKeyBytes = Math.max(maxKeyBytes, l.targetKey.length);
-    for (const d of plan.deletes) maxKeyBytes = Math.max(maxKeyBytes, d.targetKey.length);
-    return {
-      leafPutCount: plan.leafPuts.length,
-      deleteCount: plan.deletes.length,
-      maxKeyBytes,
-      usesUnLockedHostUpload: maxKeyBytes > MAX_LOCKED_UPLOAD_KEY_BYTES,
-    };
-  } catch (err) {
-    return { leafPutCount: 0, deleteCount: 0, maxKeyBytes: 0, usesUnLockedHostUpload: false, error: err instanceof Error ? err.message : String(err) };
+export function summarizeWirePlan(edits: readonly CatalogEdit[], _existingRoot: Node): DesignWirePlanSummary {
+  let leafPutCount = 0;
+  let deleteCount = 0;
+  for (const e of edits) {
+    if (e.op === 'delete') deleteCount++;
+    else leafPutCount++;
   }
+  return {
+    leafPutCount,
+    deleteCount,
+    maxKeyBytes: 0,
+    usesUnLockedHostUpload: false,
+  };
 }
 
 /**

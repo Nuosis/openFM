@@ -1,11 +1,12 @@
 // FileMaker Server OData v4 Schema DDL client (/fmi/odata/v4/{db}/FileMaker_Tables & FileMaker_Indexes).
 // Uses Node 26 built-in `node:https` only (zero external deps) and enforces the same FMS host/TLS policy.
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
-import { FmsWireError } from './errors.ts';
+import { FmsHttpError } from './errors.ts';
 import { resolveAndValidateTarget } from './policy.ts';
-import type { FmsWireConfig } from './types.ts';
+import type { FmsHttpConfig } from './types.ts';
 
 export type ODataFieldType = 'varchar' | 'numeric' | 'date' | 'time' | 'timestamp' | 'varbinary';
 
@@ -21,7 +22,7 @@ export interface ODataFieldDef {
 }
 
 export interface ODataDdlTarget {
-  /** FMS hostname or IP (must match allowedHosts in FmsWireConfig). */
+  /** FMS hostname or IP (must match allowedHosts in FmsHttpConfig). */
   host: string;
   /** HTTPS port on FMS (default 443). */
   httpsPort?: number;
@@ -35,6 +36,8 @@ export interface ODataDdlTarget {
   password: string;
   /** Explicit untrusted TLS opt-in (honored only if allowedHosts entry enables allowInsecureTlsOptIn). */
   acceptUntrustedTls?: boolean;
+  /** Optional base URL override for loopback eval/mock servers. */
+  baseUrlOverride?: string;
 }
 
 export interface ODataDdlResponse {
@@ -43,9 +46,9 @@ export interface ODataDdlResponse {
 }
 
 export class FmsODataDdlClient {
-  private readonly config: FmsWireConfig;
+  private readonly config: FmsHttpConfig;
 
-  constructor(config: FmsWireConfig) {
+  constructor(config: FmsHttpConfig) {
     this.config = config;
   }
 
@@ -55,20 +58,80 @@ export class FmsODataDdlClient {
     odataPath: string,
     payload?: unknown,
   ): Promise<ODataDdlResponse> {
-    const dest = await resolveAndValidateTarget(
-      { host: target.host, port: target.wirePort ?? 5003 },
-      this.config,
-    );
-    const insecureAllowed = target.acceptUntrustedTls === true && dest.entry.allowInsecureTlsOptIn === true;
-    if (target.acceptUntrustedTls && !dest.entry.allowInsecureTlsOptIn) {
-      throw new FmsWireError('tls-untrusted', `Operator policy does not allow untrusted TLS opt-in for ${dest.host}`);
-    }
-    const ca = dest.entry.caFile ? readFileSync(dest.entry.caFile) : undefined;
-    const servername = isIP(dest.host) === 0 ? dest.host : undefined;
     const dbName = target.database.replace(/\.fmp12$/i, '');
     const fullPath = `/fmi/odata/v4/${encodeURIComponent(dbName)}${odataPath}`;
     const auth = Buffer.from(`${target.account}:${target.password}`, 'utf8').toString('base64');
     const bodyBuf = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), 'utf8');
+
+    if (target.baseUrlOverride) {
+      const base = new URL(target.baseUrlOverride);
+      const isHttps = base.protocol === 'https:';
+      const mod = isHttps ? https : http;
+      return new Promise<ODataDdlResponse>((resolve, reject) => {
+        const headers: Record<string, string> = {
+          Authorization: ['Basic', auth].join(' '),
+          Accept: 'application/json',
+          Host: base.host,
+        };
+        if (bodyBuf) {
+          headers['Content-Type'] = 'application/json';
+          headers['Content-Length'] = String(bodyBuf.length);
+        }
+        const req = mod.request(
+          {
+            hostname: base.hostname,
+            port: base.port ? Number(base.port) : (isHttps ? 443 : 80),
+            method,
+            path: `${base.pathname.replace(/\/$/, '')}${fullPath}`,
+            headers,
+            ...(isHttps ? { rejectUnauthorized: !target.acceptUntrustedTls } : {}),
+            timeout: this.config.limits.operationTimeoutMs,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            let total = 0;
+            res.on('data', (c: Buffer) => {
+              total += c.length;
+              if (total > this.config.limits.maxResponseBytes) {
+                req.destroy(new FmsHttpError('resource-limit', 'OData response exceeded maximum limit'));
+                return;
+              }
+              chunks.push(c);
+            });
+            res.on('end', () => {
+              const raw = Buffer.concat(chunks).toString('utf8');
+              let parsed: unknown = undefined;
+              try { parsed = raw ? JSON.parse(raw) : undefined; } catch { parsed = raw; }
+              const status = res.statusCode ?? 0;
+              if (status === 401 || status === 403) {
+                reject(new FmsHttpError('sign-in-failed', `FMS OData denied (${status}): ${raw.slice(0, 200)}`));
+                return;
+              }
+              if (status < 200 || status >= 300) {
+                reject(new FmsHttpError('protocol-unsupported', `FMS OData ${method} ${odataPath} failed (${status}): ${raw.slice(0, 300)}`));
+                return;
+              }
+              resolve({ status, body: parsed });
+            });
+          },
+        );
+        req.on('timeout', () => req.destroy(new FmsHttpError('timeout', `FMS OData ${method} ${odataPath} timed out`)));
+        req.on('error', (err) => reject(err instanceof FmsHttpError ? err : new FmsHttpError('fms-unreachable', err.message)));
+        if (bodyBuf) req.write(bodyBuf);
+        req.end();
+      });
+    }
+
+    const dest = await resolveAndValidateTarget(
+      { host: target.host, port: target.httpsPort ?? 443 },
+      this.config,
+    );
+    const insecureAllowed = target.acceptUntrustedTls === true && dest.entry.allowInsecureTlsOptIn === true;
+    if (target.acceptUntrustedTls && !dest.entry.allowInsecureTlsOptIn) {
+      throw new FmsHttpError('tls-untrusted', `Operator policy does not allow untrusted TLS opt-in for ${dest.host}`);
+    }
+    const ca = dest.entry.caFile ? readFileSync(dest.entry.caFile) : undefined;
+    const servername = isIP(dest.host) === 0 ? dest.host : undefined;
 
     return new Promise<ODataDdlResponse>((resolve, reject) => {
       const headers: Record<string, string> = {
@@ -92,7 +155,6 @@ export class FmsODataDdlClient {
           headers,
           ca,
           minVersion: 'TLSv1.2',
-          maxVersion: 'TLSv1.2',
           rejectUnauthorized: !insecureAllowed,
           timeout: this.config.limits.operationTimeoutMs,
         },
@@ -101,8 +163,8 @@ export class FmsODataDdlClient {
           let total = 0;
           res.on('data', (c: Buffer) => {
             total += c.length;
-            if (total > this.config.limits.maxGiopFrameBytes) {
-              req.destroy(new FmsWireError('resource-limit', 'OData response exceeded maximum frame limit'));
+            if (total > this.config.limits.maxResponseBytes) {
+              req.destroy(new FmsHttpError('resource-limit', 'OData response exceeded maximum limit'));
               return;
             }
             chunks.push(c);
@@ -117,11 +179,11 @@ export class FmsODataDdlClient {
             }
             const status = res.statusCode ?? 0;
             if (status === 401 || status === 403) {
-              reject(new FmsWireError('sign-in-failed', `FMS OData denied (${status}): ${raw.slice(0, 200)}`));
+              reject(new FmsHttpError('sign-in-failed', `FMS OData denied (${status}): ${raw.slice(0, 200)}`));
               return;
             }
             if (status < 200 || status >= 300) {
-              reject(new FmsWireError('protocol-unsupported', `FMS OData ${method} ${odataPath} failed (${status}): ${raw.slice(0, 300)}`));
+              reject(new FmsHttpError('protocol-unsupported', `FMS OData ${method} ${odataPath} failed (${status}): ${raw.slice(0, 300)}`));
               return;
             }
             resolve({ status, body: parsed });
@@ -130,19 +192,19 @@ export class FmsODataDdlClient {
       );
 
       req.on('timeout', () => {
-        req.destroy(new FmsWireError('timeout', `FMS OData ${method} ${odataPath} timed out`));
+        req.destroy(new FmsHttpError('timeout', `FMS OData ${method} ${odataPath} timed out`));
       });
       req.on('error', (err) => {
-        if (err instanceof FmsWireError) {
+        if (err instanceof FmsHttpError) {
           reject(err);
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (/cert|tls|ssl|self[- ]signed|unable to verify/i.test(msg)) {
-          reject(new FmsWireError('tls-untrusted', `FMS OData TLS verification failed: ${msg}`));
+          reject(new FmsHttpError('tls-untrusted', `FMS OData TLS verification failed: ${msg}`));
           return;
         }
-        reject(new FmsWireError('fms-unreachable', `FMS OData request failed: ${msg}`));
+        reject(new FmsHttpError('fms-unreachable', `FMS OData request failed: ${msg}`));
       });
 
       if (bodyBuf) req.write(bodyBuf);

@@ -27,6 +27,8 @@ export interface Principal {
   devOverride: boolean;
   /** Opened via loopback local-file mode (unhosted .fmp12): network extended privileges are not required. */
   localFileAccess?: boolean;
+  /** Authenticated against a remote FileMaker Server over official HTTPS Data API / OData v4. */
+  remoteHttp?: true;
   /** Channel the principal was admitted for; a principal is never reused across channels. */
   channel: Channel;
   /**

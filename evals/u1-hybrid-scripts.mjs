@@ -478,7 +478,7 @@ await section('remote', async () => {
     wireSnap.prepareTable = async () => { refreshes++; return false; };
     wireSnap.record = () => undefined;
     wireSnap.scan = function* () {};
-    const fmsWire = {
+    const fmsHttp = {
       getRuntimeConfig: () => ({ host: '127.0.0.1', resolvedIp: '127.0.0.1', baseUrlOverride: `http://127.0.0.1:${mock.port}`, database, account: 'Admin', password: SECRET, acceptUntrustedTls: false }),
       getBindingHandle: () => ({ client: {}, snapshot: wireSnap, fileName: database, hostLabel: 'mock' }),
       acquire: () => ({ snapshot: ctx.snap, release() {} }),
@@ -486,10 +486,10 @@ await section('remote', async () => {
     const shared = {
       config: { readOnly: false },
       host: { config: () => undefined, acquire: () => { throw new Error('local host must not be used for remote bindings'); } },
-      fmsWire,
+      fmsHttp,
       logs: { id: (...p) => p.join('_'), audit: (e) => audits.push(e) },
     };
-    const binding = { ...localBinding, scope: 'u1-remote', sourceKind: 'fms-wire', sourceLabel: 'mock', readOnly: false };
+    const binding = { ...localBinding, scope: 'u1-remote', sourceKind: 'fms-http', sourceLabel: 'mock', readOnly: false };
     const reqs = () => mock.state.requests.length;
 
     const r0 = reqs();
@@ -544,8 +544,8 @@ await section('remote', async () => {
     oversizedSnap.prepareForLayout = async () => false;
     const oversizedShared = {
       ...shared,
-      fmsWire: {
-        ...fmsWire,
+      fmsHttp: {
+        ...fmsHttp,
         getRuntimeConfig: () => undefined,
         acquire: () => ({ snapshot: oversizedSnap, release() {} }),
       },

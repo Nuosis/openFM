@@ -111,7 +111,7 @@ ui.themeBtn.addEventListener('click', () => {
 // ---------- sign-in ----------
 
 interface PendingSignIn {
-  mode: 'local' | 'fms-wire' | 'saved-host';
+  mode: 'local' | 'fms-http' | 'saved-host';
   serverLabel: string;
   serverDetail: string;
   connectionId?: string;
@@ -542,7 +542,7 @@ async function openSelectedFile(): Promise<void> {
     if (p.mode === 'saved-host') {
       if (!p.connectionId || !p.hostId) throw new ApiError(400, 'invalid', 'Server connection expired; reconnect and try again');
       r = await api.signInSavedHost(p.connectionId, p.hostId, p.selectedFile);
-    } else if (p.mode === 'fms-wire') {
+    } else if (p.mode === 'fms-http') {
       if (!p.connectionId) throw new ApiError(400, 'invalid', 'Server connection expired; reconnect and try again');
       r = await api.signInRemote(p.connectionId, p.selectedFile, p.account, p.given);
     } else {
@@ -558,7 +558,7 @@ async function openSelectedFile(): Promise<void> {
       }
     }
     const d = r.data.database;
-    const displayName = d.sourceKind === 'fms-wire' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
+    const displayName = d.sourceKind === 'fms-http' && d.sourceLabel ? `${d.name} (${d.sourceLabel})` : d.name;
     await addFile({ id: d.id, name: displayName, generation: r.generation ?? 0, sourceKind: d.sourceKind, sourceLabel: d.sourceLabel, readOnly: d.readOnly });
     await selectFile(d.id);
   } catch (err) {
@@ -794,7 +794,7 @@ ui.signinForm.addEventListener('submit', async (e) => {
       const connId = createdConnId;
       createdConnId = undefined;
       showFilePicker({
-        mode: 'fms-wire',
+        mode: 'fms-http',
         serverLabel: conn.data.serverHost || `${conn.data.host}:${conn.data.port}`,
         serverDetail: detail,
         connectionId: connId,

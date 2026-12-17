@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import type { Host } from '../native/host.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import type { Cancellation } from '../native/types.ts';
-import type { FmsRemoteRuntimeConfig } from '../fms-wire/remote-runtime.ts';
+import type { FmsRemoteRuntimeConfig } from '../fms-http/remote-runtime.ts';
 import type { Principal } from '../auth/accounts.ts';
 import { authorize, authorizeWritePolicy } from '../auth/authorize.ts';
 import { isFieldReadable, tablePolicyOf } from '../auth/record-policy.ts';

@@ -314,13 +314,14 @@ export class UiNavigationBridge {
       return false;
     }
     if (isRemoteBinding(win.binding)) {
-      const handle = s.fmsWire?.getBindingHandle(win.binding);
-      if (!handle || handle.snapshot.generation.seq !== win.binding.generation) {
+      const lease = s.fmsHttp?.acquire(win.binding);
+      const currentGen = lease?.snapshot.generation.seq;
+      lease?.release();
+      if (!lease || currentGen !== win.binding.generation) {
         this.detachBrowserWindow(win.windowId, 'stale-generation');
         return false;
       }
-      if (s.fmsWire?.isBindingDesignDirty(win.binding)) {
-        // Stale cached remote layout/catalog — do not serve stale snapshot state until refreshed.
+      if (s.fmsHttp?.isBindingDesignDirty(win.binding)) {
         return false;
       }
       return true;
@@ -661,7 +662,7 @@ export async function dispatchUiNavigationTool(
   const makeRc = (lease: ReturnType<typeof useBinding>): ReadRequestContext => {
     const remote = isRemoteBinding(binding);
     const readOnly = s.config.readOnly === true || (!remote && s.host.config(binding.database)?.readOnly === true);
-    const rtCfg = remote ? s.fmsWire?.getRuntimeConfig(binding) : undefined;
+    const rtCfg = remote ? s.fmsHttp?.getRuntimeConfig(binding) : undefined;
     return {
       snapshot: lease.snapshot,
       principal: binding.principal,

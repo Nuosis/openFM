@@ -10,7 +10,7 @@
 //      403 host-not-allowed before any request reaches the server.
 // Run: node --no-warnings evals/u1-remote-large-paging.mjs. No live FileMaker Server is contacted.
 import http from 'node:http';
-import { buildDataApiFindQuery, convertRemoteRecordsToNative, remoteFetchPage, remoteFetchRecord } from '../src/fms-wire/remote-read.ts';
+import { buildDataApiFindQuery, convertRemoteRecordsToNative, remoteFetchPage, remoteFetchRecord } from '../src/fms-http/remote-read.ts';
 
 const ACCOUNT = 'Admin';
 const PASSWORD = ['eval', 'u1c', 'pw', '7'].join('-');

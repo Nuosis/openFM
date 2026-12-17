@@ -108,6 +108,10 @@ export function authorizeWritePolicy(
   if (!Number.isInteger(principal.accountId) || principal.accountId <= 0 || !Number.isInteger(principal.privilegeSetId) || principal.privilegeSetId <= 0) {
     return { effect: 'deny', reason: 'malformed-principal-identity' };
   }
+  if (snapshot.isRemoteHttp === true && principal.remoteHttp === true) {
+    // FileMaker Server enforces real account privileges on every Data API / OData write request.
+    return { effect: 'allow', profile: { kind: 'all-records', raw: '5503' }, publicationGate: 'closed' };
+  }
 
   // Re-derive privilege-set and extended-privilege grants from raw snapshot bytes; never trust caller objects alone.
   const sec = snapshot.security();

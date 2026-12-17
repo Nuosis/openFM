@@ -28,8 +28,8 @@ import { ClientError, denied, invalid, notFound, readOnly, stale, unsupported } 
 import type { Shared } from '../client-api/router.ts';
 import { acquireBindingSnapshot, isRemoteBinding } from '../client-api/source.ts';
 import { executeClientWrite, type ClientWriteContext } from '../client-api/write.ts';
-import { remoteRunScript } from '../fms-wire/remote-runtime.ts';
-import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-wire/remote-read.ts';
+import { remoteRunScript } from '../fms-http/remote-runtime.ts';
+import { convertRemoteRecordsToNative, remoteFetchRecord } from '../fms-http/remote-read.ts';
 import { resolverFor } from '../read/relationships.ts';
 import { sessionGlobals } from '../read/session-globals.ts';
 import type { LayoutDesign, RenderObject } from './presentation-types.ts';
@@ -414,9 +414,9 @@ interface RunInput {
 
 /** Snapshot lease for local and remote bindings; a vanished remote binding is a stale session. */
 function acquire(s: Shared, binding: Binding): { snapshot: ReadSnapshot; release: () => void } {
-  const lease = acquireBindingSnapshot(s.host, s.fmsWire, binding);
+  const lease = acquireBindingSnapshot(s.host, s.fmsHttp, binding);
   if (!lease) {
-    if (isRemoteBinding(binding) && !s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
+    if (isRemoteBinding(binding) && !s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FileMaker Server access is not configured');
     throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired; sign in again');
   }
   return lease;
@@ -1342,8 +1342,8 @@ async function runTier2(
   why: ClientError,
 ): Promise<RunButtonScriptResult> {
   if (bindingReadOnly(s, binding)) throw readOnly();
-  if (!s.fmsWire) throw new ClientError(501, 'fms-wire-disabled', 'Remote FileMaker Server access is not configured');
-  const runtimeCfg = s.fmsWire.getRuntimeConfig(binding);
+  if (!s.fmsHttp) throw new ClientError(501, 'fms-http-disabled', 'Remote FileMaker Server access is not configured');
+  const runtimeCfg = s.fmsHttp.getRuntimeConfig(binding);
   if (!runtimeCfg) throw new ClientError(409, 'stale-session', 'Remote FileMaker Server session is disconnected or expired; sign in again');
   let result;
   try {
@@ -1363,12 +1363,7 @@ async function runTier2(
     }
     throw err;
   }
-  // The script may have changed records: refresh the layout's table from FileMaker Server.
-  try {
-    await s.fmsWire.getBindingHandle(binding)?.snapshot.prepareTable(resolved.tableId, true);
-  } catch {
-    /* a failed refresh leaves the cached table; the script outcome stands */
-  }
+  // Remote records are read live via Data API / OData on demand; no local table cache to invalidate.
   s.logs.audit({
     requestId: ctx.requestId,
     db: ctx.db,
@@ -1428,7 +1423,7 @@ async function runResolved(
       pre.release();
     }
     if (oversizeInfo) {
-      const runtimeCfg = s.fmsWire?.getRuntimeConfig(binding);
+      const runtimeCfg = s.fmsHttp?.getRuntimeConfig(binding);
       if (runtimeCfg) {
         try {
           const remoteRec = await remoteFetchRecord(runtimeCfg, { layoutName: oversizeInfo.layoutName, recordId: input.recordId });

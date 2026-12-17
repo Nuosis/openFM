@@ -16,7 +16,7 @@ import https from 'node:https';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIP, type LookupFunction } from 'node:net';
 import { ClientError, unsupported } from '../client-api/errors.ts';
-import { remoteUpdateRecord, type FmsRemoteRuntimeConfig } from '../fms-wire/remote-runtime.ts';
+import { remoteUpdateRecord, type FmsRemoteRuntimeConfig } from '../fms-http/remote-runtime.ts';
 import { containerRefId, decodeTextExact, type Node } from '../../vendor/fmp12-reader/src/index.ts';
 import { NativeWriteError } from './blocks.ts';
 import type { CatalogEdit } from './catalog-chunks.ts';
