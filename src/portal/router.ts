@@ -6,6 +6,7 @@ import { readJson } from '../client-api/router.ts';
 import type { Logs, LogStream } from '../server/logs.ts';
 import { buildDeveloperSkill, buildFreeLocalAgentPrompt, buildSetupFile } from './downloads.ts';
 import { enforceQuotaAfterDowngrade, handleHostedFilesRequest } from './hosted-files.ts';
+import { handleDevBranchesRequest } from './dev-branches.ts';
 import type { Host } from '../native/host.ts';
 import { sendMagicLinkEmail, type PortalMailConfig } from './mail.ts';
 import { canonicalizeHostAddress, isValidEmail, isValidOrgSlug, maskEmail, PortalStore, sanitizeOrgSlug, toPublicHost, type PortalUser } from './store.ts';
@@ -466,6 +467,22 @@ export class PortalRouter {
         url,
         user,
         { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs, hostedExtension: this.hostedExtension },
+        sendJson,
+      );
+      if (handled) return;
+      throw notFound();
+    }
+
+    if (segs[0] === 'dev-branches') {
+      if (!this.host || !this.hostingRoot) {
+        throw new ClientError(503, 'hosting-unavailable', 'File hosting is not configured on this server');
+      }
+      const handled = await handleDevBranchesRequest(
+        req,
+        res,
+        url,
+        user,
+        { host: this.host, hostingRoot: this.hostingRoot, store: this.store, logs: this.logs },
         sendJson,
       );
       if (handled) return;

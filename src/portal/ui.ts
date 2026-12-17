@@ -6,7 +6,7 @@ import type { HostedExtensionPortalUi } from '../extensions/hosted-plugin.ts';
 
 export function renderPortalHtml(extUi?: HostedExtensionPortalUi): string {
   const extTabs = extUi?.serverTabs ?? [];
-  const allServerTabsJson = JSON.stringify(['files', 'logs', ...extTabs.map((t) => t.id)]);
+  const allServerTabsJson = JSON.stringify(['files', 'promote', 'logs', ...extTabs.map((t) => t.id)]);
   const extTabButtonsHtml = extTabs
     .map((t) => `        <button id="server-tab-${t.id}" type="button" class="sub-tab" role="tab" aria-selected="false" data-server-tab="${t.id}">${t.label}</button>`)
     .join('\n');
@@ -471,6 +471,7 @@ ${extUi?.css ?? ''}
     <section id="section-server" class="card hidden" role="tabpanel" aria-labelledby="nav-server">
       <nav class="sub-nav" role="tablist" aria-label="Server sections">
         <button id="server-tab-files" type="button" class="sub-tab active" role="tab" aria-selected="true" data-server-tab="files">Files</button>
+        <button id="server-tab-promote" type="button" class="sub-tab" role="tab" aria-selected="false" data-server-tab="promote">Promote to FMS</button>
         <button id="server-tab-logs" type="button" class="sub-tab" role="tab" aria-selected="false" data-server-tab="logs">Logs</button>
 ${extTabButtonsHtml}
       </nav>
@@ -514,7 +515,50 @@ ${extTabButtonsHtml}
         <div id="hosted-files-list" class="list"></div>
       </div>
 
-      <!-- Server Sub-tab 2: Logs -->
+      <!-- Server Sub-tab 2: Promote to FMS -->
+      <div id="server-pane-promote" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <h2 style="margin:0;">Dev Branches &amp; FMS Promotion</h2>
+            <span id="dev-branches-count" class="badge">0 branches</span>
+          </div>
+          <div class="row-actions">
+            <button id="refresh-branches-btn" type="button" class="btn btn-outline btn-sm">Refresh</button>
+            <button id="toggle-link-branch-btn" type="button" class="btn btn-primary btn-sm">Link Dev Branch</button>
+          </div>
+        </div>
+
+        <form id="link-branch-form" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+          <div class="grid-2">
+            <div class="field">
+              <label for="branch-hosted-select">openFM Dev File</label>
+              <select id="branch-hosted-select" class="portal-select" required></select>
+            </div>
+            <div class="field">
+              <label for="branch-source-host">Target FMS Host</label>
+              <input id="branch-source-host" type="text" placeholder="fms.example.com" required>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="branch-source-db">Target FMS Database</label>
+              <input id="branch-source-db" type="text" placeholder="ProductionApp" required>
+            </div>
+            <div class="field">
+              <label for="branch-name-input">Branch Label (optional)</label>
+              <input id="branch-name-input" type="text" placeholder="Defaults to hosted file name">
+            </div>
+          </div>
+          <div class="row-actions">
+            <button id="link-branch-submit" type="submit" class="btn btn-primary btn-sm">Create Dev Branch</button>
+            <button id="cancel-link-branch-btn" type="button" class="btn btn-outline btn-sm">Cancel</button>
+          </div>
+        </form>
+
+        <div id="dev-branches-list" class="list"></div>
+      </div>
+
+      <!-- Server Sub-tab 3: Logs -->
       <div id="server-pane-logs" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
         <div class="card-head">
           <h2>Server Logs</h2>
@@ -843,6 +887,7 @@ ${extTabPanesHtml}
         }
         updateHash();
         if (tab === 'logs') refreshServerLogs().catch(() => {});
+        if (tab === 'promote') refreshDevBranches().catch(() => {});
         ${extUi?.onServerTabChangeJs ?? ''}
       }
 
@@ -1264,6 +1309,150 @@ ${extTabPanesHtml}
 
       $('add-file-slot-btn').addEventListener('click', () => startExtraFileSlotCheckout($('add-file-slot-btn')));
       $('billing-add-slot-btn').addEventListener('click', () => startExtraFileSlotCheckout($('billing-add-slot-btn')));
+
+      async function refreshDevBranches() {
+        const list = $('dev-branches-list');
+        const countEl = $('dev-branches-count');
+        const sel = $('branch-hosted-select');
+        if (!list) return;
+        try {
+          const [brRes, hfRes] = await Promise.all([
+            api('GET', '/api/portal/v1/dev-branches'),
+            api('GET', '/api/portal/v1/hosted-files'),
+          ]);
+          const files = (hfRes.files || []).filter((f) => f.status === 'serving');
+          if (sel) {
+            sel.textContent = '';
+            if (!files.length) {
+              const opt = document.createElement('option');
+              opt.value = '';
+              opt.textContent = 'No serving hosted .fmp12 files';
+              sel.appendChild(opt);
+            } else {
+              for (const f of files) {
+                const opt = document.createElement('option');
+                opt.value = f.id;
+                opt.textContent = f.displayName || f.dbName;
+                sel.appendChild(opt);
+              }
+            }
+          }
+          const branches = brRes.branches || [];
+          if (countEl) countEl.textContent = branches.length + (branches.length === 1 ? ' branch' : ' branches');
+          list.textContent = '';
+          if (!branches.length) {
+            const empty = document.createElement('div');
+            empty.className = 'empty';
+            empty.textContent = 'No dev branches linked yet. Link a serving openFM .fmp12 file to track design changes and export verified clones for FileMaker Server promotion.';
+            list.appendChild(empty);
+            return;
+          }
+          for (const b of branches) {
+            const item = document.createElement('div');
+            item.className = 'item';
+            const left = document.createElement('div');
+            left.style.cssText = 'display:flex;flex-direction:column;gap:6px;min-width:0;';
+
+            const titleRow = document.createElement('div');
+            titleRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+            const nameEl = document.createElement('strong');
+            nameEl.textContent = (b.branchName || b.hostedFileName) + ' \u2192 ' + b.sourceHost + ' / ' + b.sourceDatabase;
+            titleRow.appendChild(nameEl);
+
+            const statusBadge = document.createElement('span');
+            statusBadge.className = b.ready ? 'badge badge-ok' : 'badge badge-danger';
+            statusBadge.textContent = b.ready ? 'Ready' : 'Blocked';
+            titleRow.appendChild(statusBadge);
+            left.appendChild(titleRow);
+
+            const metaRow = document.createElement('div');
+            metaRow.className = 'muted';
+            metaRow.style.fontSize = '12.5px';
+            if (b.diff) {
+              const d = b.diff;
+              const parts = [];
+              if (d.tablesAdded.length || d.tablesRemoved.length) parts.push('Tables +' + d.tablesAdded.length + '/-' + d.tablesRemoved.length);
+              if (d.fieldsAdded.length || d.fieldsRemoved.length) parts.push('Fields +' + d.fieldsAdded.length + '/-' + d.fieldsRemoved.length);
+              if (d.scriptsAdded.length || d.scriptsRemoved.length) parts.push('Scripts +' + d.scriptsAdded.length + '/-' + d.scriptsRemoved.length);
+              if (d.layoutsAdded.length || d.layoutsRemoved.length) parts.push('Layouts +' + d.layoutsAdded.length + '/-' + d.layoutsRemoved.length);
+              if (d.relationshipsDelta) parts.push('Relationships ' + (d.relationshipsDelta > 0 ? '+' : '') + d.relationshipsDelta);
+              const diffSummary = parts.length ? parts.join(' \u00b7 ') : 'No schema or design changes since branch baseline';
+              const consNote = b.consistencyChecked ? (' \u00b7 ' + (b.badBlocks === 0 ? '0 bad blocks' : String(b.badBlocks) + ' bad blocks')) : '';
+              metaRow.textContent = diffSummary + consNote;
+            } else {
+              metaRow.textContent = (b.blockers && b.blockers[0]) || 'Start serving the hosted file to verify promotion readiness.';
+            }
+            left.appendChild(metaRow);
+
+            if (!b.ready && b.blockers && b.blockers.length) {
+              const blk = document.createElement('div');
+              blk.style.cssText = 'color:#f87171;font-size:12px;';
+              blk.textContent = b.blockers.join(' \u00b7 ');
+              left.appendChild(blk);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'row-actions';
+            const dl = document.createElement('a');
+            dl.className = 'btn btn-primary btn-sm';
+            dl.href = '/api/portal/v1/dev-branches/' + encodeURIComponent(b.id) + '/download';
+            dl.textContent = 'Download Clone';
+            actions.appendChild(dl);
+
+            const unlink = document.createElement('button');
+            unlink.type = 'button';
+            unlink.className = 'btn btn-outline btn-sm';
+            unlink.textContent = 'Unlink';
+            unlink.onclick = async () => {
+              await api('DELETE', '/api/portal/v1/dev-branches/' + encodeURIComponent(b.id));
+              refreshDevBranches();
+            };
+            actions.appendChild(unlink);
+
+            item.appendChild(left);
+            item.appendChild(actions);
+            list.appendChild(item);
+          }
+        } catch (err) {
+          list.textContent = '';
+          const e = document.createElement('div');
+          e.className = 'empty';
+          e.textContent = err.message || 'Could not load dev branches';
+          list.appendChild(e);
+        }
+      }
+
+      if ($('toggle-link-branch-btn')) {
+        $('toggle-link-branch-btn').addEventListener('click', () => {
+          $('link-branch-form')?.classList.toggle('hidden');
+        });
+      }
+      if ($('cancel-link-branch-btn')) {
+        $('cancel-link-branch-btn').addEventListener('click', () => {
+          $('link-branch-form')?.classList.add('hidden');
+        });
+      }
+      if ($('refresh-branches-btn')) {
+        $('refresh-branches-btn').addEventListener('click', () => refreshDevBranches());
+      }
+      if ($('link-branch-form')) {
+        $('link-branch-form').addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const hostedFileId = $('branch-hosted-select')?.value || '';
+          const sourceHost = $('branch-source-host')?.value.trim() || '';
+          const sourceDatabase = $('branch-source-db')?.value.trim() || '';
+          const branchName = $('branch-name-input')?.value.trim() || '';
+          if (!hostedFileId || !sourceHost || !sourceDatabase) return;
+          try {
+            await api('POST', '/api/portal/v1/dev-branches', { hostedFileId, sourceHost, sourceDatabase, ...(branchName ? { branchName } : {}) });
+            $('link-branch-form').reset();
+            $('link-branch-form').classList.add('hidden');
+            refreshDevBranches();
+          } catch (err) {
+            alert(err.message || 'Failed to link dev branch');
+          }
+        });
+      }
 
       async function refreshHostedFiles() {
         const res = await api('GET', '/api/portal/v1/hosted-files');

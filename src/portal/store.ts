@@ -177,6 +177,22 @@ export interface PublicHostedFile {
   updatedAt: string;
 }
 
+import type { SchemaDigest } from '../fms-http/promote.ts';
+
+export interface DevBranchRecord {
+  id: string;
+  userId: string;
+  hostedFileId: string;
+  branchName: string;
+  sourceHost: string;
+  sourceDatabase: string;
+  baseSha256: string;
+  baseDigest: SchemaDigest;
+  lastPromotedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkspaceProfileRecord extends WorkspaceProfileData {
   userId: string;
   /** '__global__' for user-level defaults, or a hostedFileId / database targetId for project scope. */
@@ -194,6 +210,7 @@ interface PortalDbData {
   fulfilledCheckouts?: FulfilledCheckoutRecord[];
   fulfilledAddons?: FulfilledAddonRecord[];
   hostedFiles?: HostedFileRecord[];
+  devBranches?: DevBranchRecord[];
   workspaceProfiles?: WorkspaceProfileRecord[];
   /** Preserve any legacy/extension top-level fields in portal.json across saves. */
   [legacyKey: string]: unknown;
@@ -1159,6 +1176,9 @@ export class PortalStore {
     this.data.workspaceProfiles = (this.data.workspaceProfiles ?? []).filter(
       (p) => !(p.userId === userId && p.targetId === fileId),
     );
+    this.data.devBranches = (this.data.devBranches ?? []).filter(
+      (b) => !(b.userId === userId && b.hostedFileId === fileId),
+    );
     this.save();
     for (const fn of this.hostedFileDeletedListeners) {
       try {
@@ -1168,6 +1188,55 @@ export class PortalStore {
       }
     }
     return removed;
+  }
+
+  // ---- Dev Branches (Dev on openFM -> Promote to FMS) ----
+
+  listDevBranches(userId: string): DevBranchRecord[] {
+    return (this.data.devBranches ?? [])
+      .filter((b) => b.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  getDevBranch(userId: string, branchId: string): DevBranchRecord | undefined {
+    return (this.data.devBranches ?? []).find((b) => b.id === branchId && b.userId === userId);
+  }
+
+  createDevBranch(input: {
+    userId: string;
+    hostedFileId: string;
+    branchName: string;
+    sourceHost: string;
+    sourceDatabase: string;
+    baseSha256: string;
+    baseDigest: SchemaDigest;
+  }): DevBranchRecord {
+    this.data.devBranches ??= [];
+    const now = new Date().toISOString();
+    const rec: DevBranchRecord = {
+      id: `br_${randomBytes(8).toString('hex')}`,
+      userId: input.userId,
+      hostedFileId: input.hostedFileId,
+      branchName: input.branchName,
+      sourceHost: input.sourceHost,
+      sourceDatabase: input.sourceDatabase,
+      baseSha256: input.baseSha256,
+      baseDigest: input.baseDigest,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.data.devBranches.push(rec);
+    this.save();
+    return rec;
+  }
+
+  deleteDevBranch(userId: string, branchId: string): boolean {
+    this.data.devBranches ??= [];
+    const idx = this.data.devBranches.findIndex((b) => b.id === branchId && b.userId === userId);
+    if (idx < 0) return false;
+    this.data.devBranches.splice(idx, 1);
+    this.save();
+    return true;
   }
 
   // ---- Hosted .openfm Workspace Preferences & Context ----
