@@ -53,7 +53,7 @@ function evaluateBranch(ctx: DevBranchContext, user: PortalUser, branch: DevBran
   if (!hf) {
     return { branch, hostedFileName: branch.branchName, gate: null, statusReason: 'Hosted .fmp12 file no longer exists' };
   }
-  const filePath = join(ctx.hostingRoot, hf.relativeFile);
+  const filePath = join(ctx.hostingRoot, hf.relPath);
   if (!existsSync(filePath)) {
     return { branch, hostedFileName: hf.displayName, gate: null, statusReason: 'Hosted .fmp12 file missing on disk' };
   }
@@ -124,11 +124,16 @@ export async function handleDevBranchesRequest(
     if (!hostedFileId || !sourceHostRaw || !sourceDatabase) {
       throw invalid('hostedFileId, sourceHost, and sourceDatabase are required');
     }
-    const parsedHost = parseFmsTarget(sourceHostRaw);
+    let parsedHost;
+    try {
+      parsedHost = parseFmsTarget(sourceHostRaw);
+    } catch (e) {
+      throw invalid(e instanceof Error ? e.message : 'Enter a bare hostname or host:port');
+    }
     const sourceHost = parsedHost.port === 443 ? parsedHost.host : `${parsedHost.host}:${parsedHost.port}`;
     const hf = ctx.store.getHostedFile(user.id, hostedFileId);
     if (!hf) throw notFound('Hosted file not found');
-    const filePath = join(ctx.hostingRoot, hf.relativeFile);
+    const filePath = join(ctx.hostingRoot, hf.relPath);
     if (!existsSync(filePath)) throw notFound('Hosted file is missing on disk');
 
     let lease: ReturnType<Host['acquire']>;
@@ -196,7 +201,7 @@ export async function handleDevBranchesRequest(
       );
     }
     const hf = ctx.store.getHostedFile(user.id, branch.hostedFileId)!;
-    const filePath = join(ctx.hostingRoot, hf.relativeFile);
+    const filePath = join(ctx.hostingRoot, hf.relPath);
     const { sha256, sizeBytes } = ev.gate;
     const safeFile = `${branch.sourceDatabase.replace(/[^A-Za-z0-9._-]+/g, '_')}.fmp12`;
     res.writeHead(200, {
