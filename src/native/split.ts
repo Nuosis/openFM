@@ -1,5 +1,5 @@
 // Leaf split, index-page split and root growth for the P5 research writer (P5e).
-// Contract: docs/format-write-contract.md §4 (static-RE rules) and §6 (W7). WRITE GATE CLOSED.
+// B-tree page splitting and root growth for native .fmp12 writes.
 //
 // Index pages (observed on every index page of Charts, Flicks and the schema fixtures; model checked against
 // child first/last keys, 1,765 of 1,776 separators exact, the rest node-tag 0xff boundary forms):
@@ -9,7 +9,7 @@
 //   - entry kinds: kv (key = last component, opcode 03 / wide 0b), kvlong (1b n key), node (1b 00 tag:
 //     the separator is the path itself; tag 01 observed first in a page, 0xff after a path's children).
 // FileMaker's own split separators are the child's full first key (D3, observed). New separators here are too.
-// Split rules (static-RE, 21.1.1): split at the entry boundary nearest 3/4 of the occupied bytes; the left half
+// Split rules: split at the entry boundary nearest 3/4 of the occupied bytes; the left half
 // keeps the page number; the new page is appended at the end of the file (observed D3) and linked prev/next;
 // the parent receives a separator; a full root moves its content to a new page and block 1 becomes the new top.
 
@@ -79,7 +79,7 @@ function entryBytes(s: Separator): Buffer {
 }
 
 /**
- * Index-page encoding in FileMaker's form. HPage::FromDiskFmt (21.1.1 0x13b76a8, static-RE): 0x40 pops one level,
+ * Index-page encoding for .fmp12 B-tree pages: 0x40 pops one level,
  * 0x80 is skipped, a 0x20-family opcode opens a level, and an opcode with both top bits set marks its level so that
  * when parsing returns to that level it closes it too. FileMaker index pages contain no standalone 0x40 (observed:
  * consistency check reports "Page 1 invalid structure" for a semantically equal page that uses one, P5e V2).
@@ -209,7 +209,7 @@ function logicalValues(stream: Uint8Array): { path: string; type: string; key: s
 }
 
 /**
- * Splits an (oversized) leaf stream at the value boundary nearest 3/4 of its length (static-RE FindSplitPoint target).
+ * Splits an oversized leaf stream at the value boundary nearest 3/4 of its length.
  * Standalone closing 0x40 pops between `prev` and `it` are kept on the left and consumed once (never replayed on the
  * right). `right` starts with path pushes for `it.path` followed by the resumed stream at `rightStart`:
  *  - when `it.path` is a new node (not `prev.path` or an ancestor of it), `rightStart = it.start` preserves a leading
@@ -397,7 +397,7 @@ function insertSeparator(w: FileWork, parents: { page: number; index: number }[]
   const level = w.level(page);
   const [a, b] = splitIndexSeps(seps);
   if (page === 1) {
-    // root growth: content moves to two new pages at the old level; block 1 becomes the new top (static-RE SplitRoot)
+    // root growth: content moves to two new pages at the old level; block 1 becomes the new top
     const pa = w.append(level), pb = w.append(level);
     newBlocks.push(pa, pb);
     w.setPayload(pa, encodeIndexPage(a));

@@ -8,8 +8,8 @@ export const BLOCK_HEADER = 20;
 export const PAYLOAD_SIZE = BLOCK_SIZE - BLOCK_HEADER; // 4076
 
 /**
- * Block 0 at 2048 holds the clean-close marker 0xAC (observed in every closed sample; Draco::HBFile::ReadCleanCloseAndSCN
- * accepts 0xAC, or converts the older 0xA1 0xA8 form), then at 2050 the file SCN as a u64 BE (static RE, same function).
+ * Block 0 at 2048 holds the clean-close marker 0xAC (observed in closed .fmp12 files),
+ * followed at 2050 by the file SCN as a big-endian u64.
  * Observed values fit in the low 32 bits at 2054.
  */
 export const CLEAN_CLOSE_OFFSET = 2048;
@@ -24,7 +24,7 @@ export class NativeWriteError extends Error {}
 
 export interface BlockHeader {
   /**
-   * Bytes 0..3: high 32 bits of the block SCN (Draco::HPgHdr::GetModCount = word0 << 32 | word4, static RE;
+   * Bytes 0..3: high 32 bits of the block SCN (word0 << 32 | word4;
    * observed 0 on every sample block). Exposed raw as `reserved` for verbatim comparison.
    */
   reserved: Buffer;

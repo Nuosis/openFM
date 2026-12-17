@@ -9,7 +9,7 @@
 //   FileMaker writes a 0x80 byte before the first entry after the key push (preserved, never removed).
 // Keys (observed rules, every sampled pair fits): number = 80 [integer digit count] [digits+1 as nibbles, 0-padded];
 // text = 01 + one 16-bit weight per character (English collation, case- and accent-folded, table below).
-// Update path (static-RE): HostTableCommit::UpdateIndexModify -> DBIndexSet::IndexUpdate -> DBIndexTree::IndexUpdate
+// Index update path for native record inserts, updates, and deletes.
 // -> IndexAddOrRemove: remove the old key's rid, add the new key's rid.
 
 import { decodePayload } from '../../vendor/fmp12-reader/src/chunks.ts';

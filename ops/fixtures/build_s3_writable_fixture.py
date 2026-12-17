@@ -20,7 +20,7 @@ TOOLS = os.path.join(ROOT, 'runtime', 'tools')
 FMDT26 = os.path.join(TOOLS, 'fm26.0.3', 'bin', 'FMDeveloperTool')
 FMUT26 = os.path.join(TOOLS, 'fm26.0.3', 'bin', 'FMUpgradeTool')
 FMDT21 = os.path.join(TOOLS, 'FMDeveloperTool-21.1.1')
-TEMPLATE = '/Applications/FileMaker Pro.app/Contents/Resources/DynamicTemplates/Contacts/en.fmp12'
+TEMPLATE = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'templates', 'blank.fmp12')
 
 sys.path.insert(0, os.path.dirname(__file__))
 import build_privilege_fixtures as bpf

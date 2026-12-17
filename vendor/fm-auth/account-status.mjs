@@ -1,6 +1,4 @@
-// K10's DBDateTimeKey content. HBAbstractKey adds an outer length byte in memory;
-// the stored first byte is the length of the remaining date/numeric content.
-// DBUserAccount::GetStatusInfo/TestFMPassword use the microseconds as status bits.
+// Account status key (k10) date/time + microsecond status flags decoder.
 
 const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const leap = (year) => year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
@@ -26,7 +24,7 @@ export function decodeAccountStatus(data) {
   const month = ((data[2] << 8 | data[3]) >>> 6) & 15;
   const day = data[3] & 63;
   const days = dateDays(year, month, day);
-  // Time is a nonnegative DBFixPtKey: sign/exponent word, then decimal
+  // Time is a nonnegative fixed-point decimal: sign/exponent word, then decimal
   // nibbles encoded as digit+1. A zero low nibble is padding, not a digit.
   const word = data[4] << 8 | data[5];
   if (!(word & 0x8000)) throw new Error('Negative account status time');

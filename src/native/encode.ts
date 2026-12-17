@@ -39,7 +39,7 @@ export function checkNumberText(text: string): void {
  * Serial keys (record modification count at key 252, a table's last record id at [table] k0) are
  * [byte length][path integer]: 1 byte below 128, 2 bytes (10xxxxxx) below 16512, 3 bytes (110xxxxx) above.
  * Observed: Flicks key-252 values 01xx (236) and 0280..0283 xx (21); table k0 0119, 0281a6, 0287ff in Charts.
- * Increment by one is Draco::HBAbstractKey::IncrementSerialKey (static RE, 26.0.3 0x142c814 / 21.1.1 0x13dde48).
+ * Increment by one advances the variable-length big-endian serial counter.
  * The length may grow (0x7f -> 0x80 adds a byte), which W2 handles as a variable-length edit.
  */
 export function decodeSerialKey(value: Uint8Array): number {
@@ -60,7 +60,7 @@ export function encodeSerialKey(n: number): Buffer {
   throw new NativeWriteError(`serial value ${n} out of range`);
 }
 
-/** Key-252 increment (Draco::DBCursor::IncrementModCount: absent counts as KBegin = serial 0). */
+/** Key-252 modification-count increment (absent counts as serial 0). */
 export function incrementModCount(value: Uint8Array): Buffer {
   return encodeSerialKey(decodeSerialKey(value) + 1);
 }

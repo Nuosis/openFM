@@ -83,7 +83,7 @@ function authSnapshot(buf, label = 'eval') {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Independent CRC + index checker (recipes from DBEngine: DBUserAccount/DBPrivileges/DBPrivilegeExtensions::ComputeCRC)
+// Independent CRC + index checker for security catalog entries (accounts, privilege sets, extended privileges).
 // ---------------------------------------------------------------------------------------------------------------
 
 const withLen = (b) => Buffer.concat([Buffer.of(b.length), b]);

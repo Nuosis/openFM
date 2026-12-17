@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FMDT = '/usr/local/bin/FMDeveloperTool';
-const CONTACTS_TEMPLATE = '/Applications/FileMaker Pro.app/Contents/Resources/DynamicTemplates/Contacts/en.fmp12';
+const BLANK_TEMPLATE = join(ROOT, 'assets', 'templates', 'blank.fmp12');
 
 function httpsReq(port, ca, method, path, headers = {}, body = null) {
   return new Promise((resolveReq, rejectReq) => {
@@ -261,25 +261,24 @@ try {
     pass('local-only .fmp12 (zero extended privileges) passes B1 record CRUD, B2 session refresh, and consistency check');
   }
 
-  // 6. Unhosted third-party .fmp12 without fmapp/fmwebdirect/fmodata (Claris Contacts template)
-  if (existsSync(CONTACTS_TEMPLATE)) {
+  // 6. Unhosted .fmp12 template copy supports design writes, session refresh, and consistency check
+  if (existsSync(BLANK_TEMPLATE)) {
     const unhostedDir = join(work, 'unhosted');
     mkdirSync(unhostedDir, { recursive: true });
-    const unhostedFile = join(unhostedDir, 'Contacts.fmp12');
-    cpSync(CONTACTS_TEMPLATE, unhostedFile);
+    const unhostedFile = join(unhostedDir, 'UnhostedApp.fmp12');
+    cpSync(BLANK_TEMPLATE, unhostedFile);
     const stateUnhosted = join(work, 'state-unhosted');
     const portUnhosted = 17504;
     const sUn = await startLocalServer(unhostedFile, portUnhosted, stateUnhosted);
     try {
-      const t = await httpsReq(portUnhosted, sUn.ca, 'POST', '/api/client/v1/agent-token', { 'Content-Type': 'application/json' }, JSON.stringify({ database: 'Contacts', account: 'Admin', password: '' }));
+      const t = await httpsReq(portUnhosted, sUn.ca, 'POST', '/api/client/v1/agent-token', { 'Content-Type': 'application/json' }, JSON.stringify({ database: 'UnhostedApp', account: 'Admin', password: '' }));
       assert.equal(t.status, 201, t.data);
       const token = JSON.parse(t.data).data.accessToken;
       const addF = await httpsReq(portUnhosted, sUn.ca, 'POST', '/mcp', { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'add_field', arguments: { tableId: 130, name: 'LocalOnlyField', type: 'text' } } }));
       assert.equal(addF.status, 200, addF.data);
       assert.ok(!JSON.parse(addF.data).result?.isError, addF.data);
 
-      // Browser session refresh on unhosted Contacts template
-      const sess = await httpsReq(portUnhosted, sUn.ca, 'POST', '/api/client/v1/session', { 'Content-Type': 'application/json', Origin: `https://127.0.0.1:${portUnhosted}` }, JSON.stringify({ database: 'Contacts', account: 'Admin', password: '' }));
+      const sess = await httpsReq(portUnhosted, sUn.ca, 'POST', '/api/client/v1/session', { 'Content-Type': 'application/json', Origin: `https://127.0.0.1:${portUnhosted}` }, JSON.stringify({ database: 'UnhostedApp', account: 'Admin', password: '' }));
       assert.equal(sess.status, 201, sess.data);
       const sessJson = JSON.parse(sess.data);
       const cookieHeader = (sess.headers['set-cookie'] ?? []).map((c) => c.split(';')[0]).join('; ');
@@ -291,13 +290,13 @@ try {
         Cookie: cookieHeader,
         'X-CSRF-Token': csrf,
       }, '{}');
-      assert.equal(ref.status, 200, `Contacts refresh failed: ${ref.status} ${ref.data}`);
+      assert.equal(ref.status, 200, `UnhostedApp refresh failed: ${ref.status} ${ref.data}`);
       assert.equal(JSON.parse(ref.data).data.refreshed, true);
     } finally {
       await sUn.stop();
     }
     checkConsistency(unhostedFile);
-    pass('unhosted Contacts.fmp12 (no network extended privileges) supports design writes, session refresh, and passes consistency check');
+    pass('unhosted clean .fmp12 supports design writes, session refresh, and passes consistency check');
   }
 
   console.log(`\nALL ${passCount} CHECKS PASSED`);

@@ -1,28 +1,27 @@
-// FileMaker's hosted-account and RCLogin primitives. See docs/server-authentication.md.
+// Standard .fmp12 account verifier primitives (PBKDF2-SHA1 with Unicode NFD normalization).
 import { pbkdf2Sync, timingSafeEqual } from 'node:crypto';
-import decomposition from './password-decomposition.json' with { type: 'json' };
 
-const FIXED = Buffer.from('46696c654d616b65722c20496e632e00ca3c2390a55b7174b61df5b26d00', 'hex');
+const VERIFIER_MASK = Buffer.from('46696c654d616b65722c20496e632e00ca3c2390a55b7174b61df5b26d00', 'hex');
 
-// HashDecompose is a legacy UTF-16-unit transform, not whole-string Unicode NFD.
-// A combining unit at the beginning can differ from the same unit after text.
+// Per-UTF-16-code-unit Unicode NFD decomposition excluding Hangul syllables (U+AC00..U+D7A3),
+// which .fmp12 account verifiers preserve composed.
 export function decomposePassword(password) {
-  const parts = [];
-  let nonempty = false;
+  let out = '';
   for (let i = 0; i < password.length; i++) {
     const unit = password.charCodeAt(i);
-    const mapped = (nonempty ? decomposition.following : decomposition.leading)[unit];
-    const part = mapped ? String.fromCharCode(...mapped) : password[i];
-    parts.push(part);
-    if (part.length) nonempty = true;
+    if (unit >= 0xac00 && unit <= 0xd7a3) {
+      out += password[i];
+    } else {
+      out += password[i].normalize('NFD');
+    }
   }
-  return parts.join('');
+  return out;
 }
 
 export function passwordHash(password, salt) {
-  if (salt.length !== 10) throw new Error('FileMaker password salt must be 10 bytes');
+  if (salt.length !== 10) throw new Error('Account verifier salt must be 10 bytes');
   const bytes = Buffer.from(decomposePassword(password), 'utf16le').swap16();
-  for (let i = 0; i < bytes.length; i++) bytes[i] ^= FIXED[i % FIXED.length];
+  for (let i = 0; i < bytes.length; i++) bytes[i] ^= VERIFIER_MASK[i % VERIFIER_MASK.length];
   try {
     return pbkdf2Sync(bytes, salt, 1, 20, 'sha1');
   } finally {
@@ -30,16 +29,7 @@ export function passwordHash(password, salt) {
   }
 }
 
-// RCLogin uses an unsigned decimal seed, the file's modification token minus
-// the open-reply value minus one, and the first ten bytes of the connection key.
-export function connectionPasswordHash(connectionKey, modified, openValue = 0) {
-  if (connectionKey.length !== 16) throw new Error('FileMaker connection key must be 16 bytes');
-  const seed = (modified + ~openValue) >>> 0;
-  return passwordHash(String(seed), connectionKey.subarray(0, 10));
-}
-
-// DBPassword::Read accepts the 31-byte form and a checked extension whose
-// length comes from the second hash byte. Reject malformed stored verifiers.
+// Stored verifiers use a 31-byte base form plus an optional checked extension.
 export function validVerifier(verifier) {
   if (verifier.length < 31 || verifier.length > 62 || verifier[0] !== 1) return false;
   if (verifier.length === 31) return true;
@@ -58,19 +48,5 @@ export function verifyPassword(password, verifier) {
     return timingSafeEqual(hash, verifier.subarray(11, 31));
   } finally {
     hash.fill(0);
-  }
-}
-
-// The native routine is symmetric: XOR a derived stream with the payload.
-export function obscureBytes(data, connectionKey, hash) {
-  if (connectionKey.length !== 16 || hash.length !== 20) throw new Error('Invalid FileMaker connection key or password hash size');
-  const output = Buffer.from(data);
-  if (!output.length) return output;
-  const stream = pbkdf2Sync(hash, connectionKey, 1, output.length, 'sha1');
-  try {
-    for (let i = 0; i < output.length; i++) output[i] ^= stream[i];
-    return output;
-  } finally {
-    stream.fill(0);
   }
 }

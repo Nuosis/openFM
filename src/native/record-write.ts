@@ -40,9 +40,9 @@ export interface ScalarUpdateReport {
   fileSeq: number;
 }
 
-/** Key 252 holds the record modification count (Draco::KModCount); see contract §5. */
+/** Key 252 holds the record modification count. */
 export const RECORD_MOD_KEY = 252;
-/** Value written when key 252 is absent: KBegin (serial key 01 00) incremented once (static RE, contract §5). */
+/** Value written when key 252 is absent: initial serial key 01 00 incremented once. */
 const FIRST_MOD_COUNT = incrementModCount(Uint8Array.of(0x01, 0x00));
 
 /** Mutates `file` (a private candidate buffer) in place. Throws NativeWriteError for any unsupported shape. */
@@ -1251,7 +1251,7 @@ export function applyDeleteCore(ownedBuf: Buffer, expected: DeleteTarget): Delet
 
 /**
  * W6 research delete: remove the record node [table].5.[rid], clear its master-list bit, remove its rid from every
- * value index; the record-id serial is left unchanged (static-RE: CommitTable delete branch removes the rid and the
+ * value index; the record-id serial is left unchanged (delete removes the rid and the
  * node only; observed: serials above the largest surviving id, e.g. Charts 130 k0 = 25 with 22 records).
  */
 export function deleteRecord(file: Buffer, tableId: number, rid: number, gate: WriteGate): DeleteReport {

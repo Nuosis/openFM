@@ -16,7 +16,7 @@
 //   [23,2,1,8,<crc16>]  CRC index (M_DBCrcIndex): data <path int id>, one node per set   (c = 2 only)
 //
 //   [23,1,5,id]  account: k2 01 = external (absent = FileMaker), k3 description, k4 CRC, k6 sign-in verifier record,
-//                k10 status (DBDateTimeKey: date and time the secret was set; microsecond bits 0x80000 disabled, 0x40000 must change),
+//                k10 status (date/time the secret was set; microsecond bits 0x80000 disabled, 0x40000 must change),
 //                k11 privilege set (serial key), k16 name, k216 uuid, k252 modCount, stamps
 //   [23,2,5,id]  privilege set: k2 record access (2 bytes), k3 comment, k4 CRC, k10 other options (u16), k16 name,
 //                child 5 per-table access (tables keyed by base table id: k2, child 5 per-field bytes, children 7/8/9
@@ -30,7 +30,7 @@
 // tables: no access) and one entry per base table under child 5. Per-field bytes: 1 none, 2 view only, 3 modifiable.
 //
 // Integrity CRCs for native .fmp12 security catalog compatibility:
-//   all are MD5; HBAbstractKey::UpdateCRC feeds the in-memory key [length][bytes] (a key n is [02 01 n]); unistrings
+//   all are MD5; key CRC feeds [length][bytes] (a key n is [02 01 n]); strings
 //   are fed as UTF-16BE code units.
 //   account   = MD5( seed, key(id), k2[0] or 00, name, k6[0..31) if present, k3 text, [len]k10, [len]k11 )
 //               seed (DBFileUser::InitSecureCRC) = [23,4,1].k16 (auth-file catalog UUID) ++ [2].k254, and only when
@@ -44,7 +44,7 @@
 //   Only privilege sets have a CRC index ([23,2,1,8]); accounts and extended privileges do not (no fixture has one).
 //
 // The k6 verifier is FileMaker's fixed 31-byte form [01][salt:10][PBKDF2-HMAC-SHA1(pepper-folded UTF-16BE
-// HashDecompose(pw), salt, 1, 20)] (DBPassword::Read accepts exactly 31 bytes; FileMaker itself appends a checked
+// NFD(pw), salt, 1, 20)] (31-byte base verifier form; optional checked extension)
 // tail, which Read also accepts). The salt comes from the CSPRNG. The hash is vendor/fm-auth's passwordHash, the
 // same primitive src/auth/password.ts verifies with.
 //
@@ -184,7 +184,7 @@ const GUEST_NAME = '[]';
 const FULL_ACCESS_SET = 1;
 const BUILTIN_SET_IDS = new Set([1, 2, 3]);
 
-/** Account status microsecond bits (DBUserAccount::GetStatusInfo). */
+/** Account status microsecond bits. */
 const STATUS_DISABLED = 0x80000;
 
 /** Record-access presets (k2 at set level, no child 5). */
@@ -525,7 +525,7 @@ interface StatusKey {
   micro: number;
 }
 
-/** Decodes a k10 account status DBDateTimeKey (same grammar as vendor/fm-auth/account-status.mjs). */
+/** Decodes a k10 account status timestamp key (same grammar as vendor/fm-auth/account-status.mjs). */
 function decodeStatus(k10: Buffer | undefined): StatusKey | undefined {
   if (!k10 || k10.length < 6 || k10[0] !== k10.length - 1) return undefined;
   const word = (k10[4] << 8) | k10[5];

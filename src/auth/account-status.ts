@@ -1,4 +1,4 @@
-// Account status (key 10): a DBDateTimeKey whose microseconds carry status bits (0x80000 disabled, 0x40000 must change).
+// Account status (key 10): timestamp key whose microseconds carry status bits (0x80000 disabled, 0x40000 must change).
 // Implementation: vendor/fm-auth/account-status.mjs (from the handoff's unreviewed patch).
 //
 // Reconciliation (R1, 2026-12-10): the reader's schema.ts substring heuristic (k10 contains "635399" => inactive) and

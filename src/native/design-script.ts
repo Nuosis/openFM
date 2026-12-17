@@ -19,7 +19,7 @@
 //                  k0 = u32 total length and 1000-byte parts), k5 child: k0 = last allocated step instance id and
 //                  one parameter subtree per instance, k16 name, k19, k216 UUID, k240/k241 as above, k252, k3187x
 //
-// The [17, 1] k8 digest is Draco::M_ScriptIndexList::RecalculateCRC: MD5 over every [17, 1, 7] member in raw
+// The [17, 1] k8 digest is an MD5 over every [17, 1, 7] member in raw
 // B-tree key order (encPathInt(id)) of uint64_be(k241 flags) followed by UTF-16BE(name). Verified: Flicks (22
 // members incl. folders), Charts, and a production file with 179 members (one without a [17, 5] node, three
 // with k241 = 1) all reproduce their stored digest.
@@ -302,7 +302,7 @@ export interface ScriptCatalogMember {
 
 /**
  * Computes the 16-byte ScriptCatalog integrity digest stored at `[17, 1] k8`.
- * Matches FileMaker's `Draco::M_ScriptIndexList::RecalculateCRC`: MD5 over every member of `[17, 1, 7]` (scripts,
+ * Computes the [17, 1] script-index MD5 digest over every member of `[17, 1, 7]` (scripts,
  * folders, folder ends, separators) in raw B-tree key order (`encPathInt(id)`), hashing
  * `uint64_be(privateMemberFlags)` (the member's k241 value, 0 when absent) followed by `UTF-16BE(name)`.
  */

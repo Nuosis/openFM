@@ -38,8 +38,7 @@ export const STYLE_STATES: Record<number, string> = {
 /**
  * Theme element type of each kind of layout object or part. Objects name
  * their element (object style field 3); these are the defaults in themes.
- * Names are the element selectors of FileMaker Pro's own theme CSS
- * (FileMaker Pro.app/Contents/Resources/Themes/<theme>/<theme>.css), where
+ * Names are standard layout theme element selectors, where
  * it has one. 66 and 68 are matched by use across the samples: 66 only on
  * fields shown as drop-down calendars (32 of 32) and 68 only on edit boxes
  * with a vertical scroll bar (44 of 44), the two field elements the theme CSS
