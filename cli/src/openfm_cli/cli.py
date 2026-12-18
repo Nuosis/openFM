@@ -523,8 +523,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # Forward `openfm branch ...` directly so leading flags like `--help` / `-h`
+    # reach src/server/branch-cli.ts instead of failing argparse.REMAINDER.
+    global_val_flags = {"-u", "--url", "-d", "--database", "-a", "--account", "-p", "--password", "--ca"}
+    global_bool_flags = {"-k", "--insecure"}
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok in global_val_flags:
+            idx += 2
+            continue
+        if any(tok.startswith(f + "=") for f in global_val_flags):
+            idx += 1
+            continue
+        if tok in global_bool_flags:
+            idx += 1
+            continue
+        if tok == "branch":
+            return _cmd_branch(argparse.Namespace(repo=None, branch_args=raw[idx + 1 :]))
+        break
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
 
     if args.command == "serve":
         return _cmd_serve(args)

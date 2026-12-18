@@ -95,6 +95,11 @@ try {
   copyFileSync(prodFile, devFile);
   let devHost = await Host.open({ hostingRoot: devDir, databases: [{ name: 'CRMDev', file: 'CRMDev.fmp12', localFileAccess: true }] }, () => {});
   try {
+    // 0. `openfm branch --help` forwards cleanly to branch-cli.ts
+    const helpRes = await runOpenfmBranch(['--help']);
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /Usage: openfm branch <subcommand>/);
+
     // 1. Negative control: invalid FMS host fails cleanly
     const badLink = await runOpenfmBranch([
       'link', './dev/CRMDev.fmp12',

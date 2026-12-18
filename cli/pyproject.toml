@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openfm"
-version = "0.2.0"
+version = "0.2.1"
 description = "CLI for openFM — query, edit, run scripts, and author native .fmp12 schema, calculations, scripts, and layouts over HTTPS"
 readme = "README.md"
 license = "FSL-1.1-MIT"
