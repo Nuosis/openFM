@@ -98,11 +98,12 @@ Minimal `runtime/config.json` example:
 Visit **`https://127.0.0.1:7443/app/`** in your browser, sign in with a native FileMaker account holding `fmwebdirect` or `fmapp` extended privileges, and use your browser's **Install App / Add to Dock** action to run `openFM` as a standalone desktop or mobile PWA.
 
 ### 3. Use the CLI
-See [`cli/README.md`](cli/README.md) for full CLI documentation, or install locally right away:
+See [`cli/README.md`](cli/README.md) for full CLI documentation, or install from PyPI right away:
 
 ```bash
-pip install ./cli
-openfm --url https://127.0.0.1:7443 --ca runtime/tls/ca.pem -d MyApp -a Admin schema
+pip install openfm
+# or run directly without installing:
+uvx openfm --url https://127.0.0.1:7443 --ca runtime/tls/ca.pem -d MyApp -a Admin schema
 ```
 
 ---
@@ -199,7 +200,7 @@ The agent can then work on that file directly using `openfm schema`, `openfm que
 - **UI Navigation & Live Browser Co-Pilot (all authorized accounts):** `ui_list_windows`, `ui_get_state`, `ui_open_layout`, `ui_find`, `ui_go_to_record`, `ui_click_button`, `ui_set_view_as`, `ui_set_global`, `ui_open_workspace`, `ui_close_window` (runs headless or steers an open `/app/` browser window when the **Agent** toggle is enabled, with live layout cache hot-reload)
 - **Design inspection, DDR & verification (`[Full Access]`):** `inspect_definition`, `inspect_calculation`, `inspect_script`, `list_scripts`, `evaluate_stored_calculation`, `verify_design_state`, `preview_design_transaction`, `export_solution_ddr`, `analyze_solution`
 - **Record writes & remote runtime (write-admitted on writable DB):** `create_record`, `update_record`, `delete_record` (local), plus `run_script`, `remote_create_record`, `remote_update_record`, `remote_delete_record` (remote FMS)
-- **Native design writes (`[Full Access]` on writable local `.fmp12` or live remote FMS):** full schema/graph/relationship/value-list CRUD, calculation/auto-enter/validation/lookup setters, full script/layout/object/part/theme authoring, custom functions, file options, external data sources, container directories, custom menus, Security (`upsert_account`, `upsert_privilege_set`, `upsert_extended_privilege`), and atomic `apply_design_transaction`
+- **Native design writes (`[Full Access]` on writable local/hosted `.fmp12`):** full schema/graph/relationship/value-list CRUD, calculation/auto-enter/validation/lookup setters, full script/layout/object/part/theme authoring, custom functions, file options, external data sources, container directories, custom menus, Security (`upsert_account`, `upsert_privilege_set`, `upsert_extended_privilege`), and atomic `apply_design_transaction` (remote `fms-http` supports official OData v4 table/field/index DDL; use **Dev on openFM, Promote to FMS** below for full script/layout/relationship releases to production FMS)
 
 ### Alpha notes
 
@@ -225,6 +226,26 @@ Accounts admitted with native built-in `[Full Access]` design privileges can aut
 | `upsert_layout_object` | Lossless protobuf blob 7 splice (`[4,5,L]` segment 7) for local/related fields & Perform Script buttons |
 
 Failed batches leave the hosted `.fmp12` file byte-identical with zero partial catalog changes.
+
+---
+
+## Working with Production FileMaker Server (EULA-Clean)
+
+openFM interacts with production FileMaker Server using **only** Claris's official, documented interfaces (zero port-5003 wire traffic, zero client spoofing, zero FileMaker binary redistribution):
+
+1. **Live Remote Access (`fms-http`, [`docs/REMOTE-FMS-HTTP-SPEC.md`](docs/REMOTE-FMS-HTTP-SPEC.md)):** Connect `/app/`, MCP, and CLI directly to hosted FMS databases over official **FileMaker Data API** (`/fmi/data/vLatest`) and **OData v4** (`/fmi/odata/v4`) for records, scripts, and table/field/index DDL.
+2. **Dev on openFM, Promote to FMS ([`docs/FMS-DEV-PROMOTE-SPEC.md`](docs/FMS-DEV-PROMOTE-SPEC.md)):** For full live authoring of scripts, layouts, relationships, calculations, and security:
+   - **Iterate live on openFM:** Work on a copy/clone hosted in openFM with instant native writes, live PWA preview, MCP, and `0 bad blocks` verification.
+   - **Verify & Export (`openfm branch` / Portal):** Track content-fingerprinted diffs (`tables`, `fields`, `scripts`, `layouts`, `relationships`) and run the pre-promotion gate (`verifyDesignState` + `FMDeveloperTool --checkConsistency`) before exporting a verified clone or promoting.
+   - **Atomic Production Promote (CLI or FMS Companion):** Run `openfm branch promote` or deploy the standalone **FMS Companion** (`npm run companion`) on your licensed FMS host to execute the 7-step atomic **FileMaker Admin API v2** (`CLOSED` → `OPENED`) + customer-licensed **`FMDataMigration`** pipeline with automatic rollback on any failure.
+
+```bash
+# Link a live openFM dev file to a production FMS target, verify, and promote:
+openfm branch link ./CRMDev.fmp12 --host fms.example.com --database ProductionCRM
+openfm branch diff CRMDev
+openfm branch verify CRMDev
+openfm branch export CRMDev --out ./release/ProductionCRM.fmp12
+```
 
 ---
 
