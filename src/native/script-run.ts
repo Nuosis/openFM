@@ -7,12 +7,12 @@
 // are committed atomically through executeClientWrite() so S2/S3 permissions, validations, optimistic concurrency
 // and durable native (or remote Data API) commits apply identically.
 //
-// Tier 1 (local .fmp12 and remote fms-wire): a native interpreter for control flow (If / Else If / Else / End If,
+// Tier 1 (local .fmp12 and remote fms-http): a native interpreter for control flow (If / Else If / Else / End If,
 // Loop / Exit Loop If / End Loop, Exit Script, Halt Script), Set Variable ($local per call frame, $$global per browser
 // session), Go to Layout, View As, Show All Records, Go to Record/Request/Page, Go to Related Record, Perform Script
 // (same file), Set Field + Commit (C3 rules), Show Custom Dialog and benign window/UI steps (no-ops), bounded by
 // MAX_EXEC_STEPS / MAX_CALL_DEPTH / MAX_LOOP_ITERS.
-// Tier 2 (remote fms-wire only): a script outside Tier 1 runs on FileMaker Server through the Data API
+// Tier 2 (remote fms-http only): a script outside Tier 1 runs on FileMaker Server through the Data API
 // (GET /layouts/{layout}/script/{script}); refused with 405 on read-only bindings. Local files refuse it with
 // `unsupported:script-step-unsupported` (the C3 contract).
 

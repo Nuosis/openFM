@@ -1,4 +1,4 @@
-// Paged remote record reads for FMS-hosted tables too large to materialize over port 5003.
+// Paged remote record reads for FMS-hosted tables via official FileMaker Data API / OData v4.
 //
 // Primary path: FileMaker Server's HTTPS Data API (`/fmi/data/vLatest/databases/{db}/layouts/{layout}/records` and
 // `/_find`) through `withDataApiSession` from remote-runtime.ts, so destination pinning, TLS options and the

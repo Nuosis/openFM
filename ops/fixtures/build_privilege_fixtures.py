@@ -3,7 +3,7 @@
 
 Produces two isolated native .fmp12 fixtures (PrivSecA and PrivSecB) from local Claris starter file copies
 using standard FileMaker CLI tools only (headless, no FileMaker Pro GUI, no live FMS access):
-  1. Copy Claris' bundled local starter template (Contacts/en.fmp12) into a run directory under fixtures/runs/
+  1. Copy openFM's clean blank template (assets/templates/blank.fmp12) into a run directory under fixtures/runs/
   2. FMDeveloperTool 26 --saveAsXML -> base FMSaveAsXML 2.3 document
   3. Author two related tables (PublicItems, RestrictedNotes), unconditional + custom restricted privilege sets
      (table-restricted, field-restricted, owner-predicate record calculation, combined), extended privileges

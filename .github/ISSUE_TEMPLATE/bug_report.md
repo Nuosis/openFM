@@ -11,7 +11,7 @@ A concise description of what went wrong.
 
 ## Environment
 - **openFM version / commit:**
-- **Channel:** (`PWA /app/` | `MCP /mcp` | `OData v4` | `CLI` | `fms-wire` remote FMS)
+- **Channel:** (`PWA /app/` | `MCP /mcp` | `OData v4` | `CLI` | `fms-http` remote FMS)
 - **Target:** (Local `.fmp12` | FileMaker Server version)
 
 ## Steps to Reproduce

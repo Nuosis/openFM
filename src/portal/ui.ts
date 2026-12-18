@@ -450,7 +450,7 @@ ${extUi?.css ?? ''}
         <input type="hidden" id="host-edit-id">
         <div class="grid-2">
           <div class="field" style="grid-column:1 / -1;">
-            <label for="host-addr">Host / IP (port 5003)</label>
+            <label for="host-addr">Host / IP (HTTPS 443)</label>
             <input id="host-addr" type="text" required placeholder="fms.example.com" autocomplete="off" spellcheck="false">
           </div>
           <div class="field">

@@ -2,7 +2,7 @@
 """Build the synthetic native fixtures NativeCore / NativeOther without any GUI.
 
 Route (all headless, all on copies under fixtures/):
-  1. copy Claris' bundled starter file (FileMaker Pro.app DynamicTemplates/Contacts/en.fmp12)
+  1. copy openFM's clean blank template (assets/templates/blank.fmp12)
   2. FMDeveloperTool 26 --saveAsXML  -> FMSaveAsXML base (Admin, blank password on the template)
   3. replace tables / occurrences / fields / relationships / privilege sets / accounts in that XML
   4. FMUpgradeTool 26 --generateDBFile (undocumented subcommand) -> native .fmp12

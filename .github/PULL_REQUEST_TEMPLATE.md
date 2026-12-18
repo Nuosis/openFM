@@ -7,4 +7,4 @@ Closes #
 ## Verification
 - [ ] Backend evals / real HTTPS smoke checks run (no mocked `.fmp12` storage)
 - [ ] No unit/integration/Playwright test suites added to the repository
-- [ ] Verified standalone `.fmp12` / `fms-wire` compatibility and privilege boundaries
+- [ ] Verified standalone `.fmp12` / `fms-http` compatibility and privilege boundaries

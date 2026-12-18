@@ -13,4 +13,4 @@ What FileMaker or developer workflow does this unlock?
 Describe the desired user flow or API/MCP behavior.
 
 ## Compatibility / Safety Notes
-Any FileMaker privilege, `.fmp12` binary, or `fms-wire` considerations.
+Any FileMaker privilege, `.fmp12` binary, or `fms-http` considerations.
