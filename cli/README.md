@@ -25,6 +25,15 @@ uvx openfm --help
 pip install ./cli
 ```
 
+### Publishing a new release to PyPI
+
+Build and publish directly from the repo root using `uv` (no GitHub Actions required):
+
+```bash
+uv build cli
+UV_PUBLISH_TOKEN="<pypi-token>" uv publish cli/dist/*
+```
+
 ---
 
 ## Configuration & Authentication
