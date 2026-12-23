@@ -9,6 +9,7 @@ import {
   type BlockSource,
 } from '../../vendor/fmp12-reader/src/index.ts';
 import { BLOCK_HEADER, NativeWriteError, PAYLOAD_SIZE, blockCountOf, payload, readHeader, stampCommit } from './blocks.ts';
+import { usedLength } from './btree.ts';
 import { FileWork, installSplitLeaf } from './split.ts';
 
 const MAGIC = Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x05, 0x00, 0x02, 0x00, 0x02, 0xc0]);
@@ -75,13 +76,16 @@ function decryptSectorBody(rawSector: Uint8Array, aesKey: Buffer): Buffer {
   return Buffer.concat([decipher.update(rawSector.subarray(0, EAR_SECTOR_BODY)), decipher.final()]);
 }
 
+const EAR_PAYLOAD_CAPACITY = EAR_SECTOR_BODY - BLOCK_HEADER;
+
 function ensureEarSectorCapacity(plainBuf: Buffer): Buffer {
   const n = blockCountOf(plainBuf);
   const oversized: number[] = [];
   for (let id = 1; id <= n; id++) {
     const h = readHeader(plainBuf, id);
-    const used = BLOCK_HEADER + (PAYLOAD_SIZE - h.free);
-    if (used > EAR_SECTOR_BODY) {
+    if (BLOCK_HEADER + (PAYLOAD_SIZE - h.free) <= EAR_SECTOR_BODY) continue;
+    const actualPayload = usedLength(payload(plainBuf, id));
+    if (actualPayload > EAR_PAYLOAD_CAPACITY) {
       if (h.level !== 0) {
         throw new NativeWriteError(`ear-sector-trailer-overflow: index block ${id} exceeds 4064-byte EAR sector capacity`);
       }
@@ -91,8 +95,7 @@ function ensureEarSectorCapacity(plainBuf: Buffer): Buffer {
   if (oversized.length === 0) return plainBuf;
   const w = new FileWork(Buffer.from(plainBuf));
   for (const id of oversized) {
-    const h = readHeader(w.buf, id);
-    const streamLen = PAYLOAD_SIZE - h.free;
+    const streamLen = usedLength(payload(w.buf, id));
     const stream = Buffer.from(payload(w.buf, id).subarray(0, streamLen));
     installSplitLeaf(w, id, stream);
   }
@@ -101,15 +104,16 @@ function ensureEarSectorCapacity(plainBuf: Buffer): Buffer {
 }
 
 function encryptSector(plainSector: Uint8Array, aesKey: Buffer): Buffer {
-  const free = (plainSector[14] << 8) | plainSector[15];
-  const used = BLOCK_HEADER + (PAYLOAD_SIZE - free);
-  if (used > EAR_SECTOR_BODY) {
+  const actualPayload = usedLength(plainSector.subarray(BLOCK_HEADER));
+  if (actualPayload > EAR_PAYLOAD_CAPACITY) {
     throw new NativeWriteError('ear-sector-trailer-overflow: sector payload exceeds 4064-byte EAR sector capacity');
   }
+  const body = Buffer.from(plainSector.subarray(0, EAR_SECTOR_BODY));
+  body.writeUInt16BE(EAR_PAYLOAD_CAPACITY - actualPayload, 14);
   const iv = randomBytes(EAR_IV_LENGTH);
   const cipher = createCipheriv('aes-256-cbc', aesKey, iv);
   cipher.setAutoPadding(false);
-  const ct = Buffer.concat([cipher.update(plainSector.subarray(0, EAR_SECTOR_BODY)), cipher.final()]);
+  const ct = Buffer.concat([cipher.update(body), cipher.final()]);
   const mac = createHmac('sha256', aesKey).update(ct).update(iv).digest().subarray(0, EAR_MAC_LENGTH);
   const out = Buffer.alloc(BLOCK_SIZE);
   ct.copy(out, 0);

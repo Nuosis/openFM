@@ -155,12 +155,13 @@ async function withSnapshotCopy<T>(
     throw new Error(`Branch .fmp12 file missing on disk: ${filePath}`);
   }
   const { snapDir, snapFile, dbName } = copyStatVerifiedSnapshot(filePath);
+  const earKey = process.env.FMS_EAR_KEY || undefined;
   let host: Host | undefined;
   try {
     host = await Host.open(
       {
         hostingRoot: snapDir,
-        databases: [{ name: dbName, file: basename(snapFile), readOnly: true, localFileAccess: true }],
+        databases: [{ name: dbName, file: basename(snapFile), readOnly: true, localFileAccess: true, ...(earKey ? { earKey } : {}) }],
       },
       () => {},
     );
@@ -196,6 +197,7 @@ async function evaluateBranchGate(
       filePath: snapFile,
       baseDigest: branch.baseDigest,
       ...(branch.baseDesignErrorCount !== undefined ? { baselineErrorCount: branch.baseDesignErrorCount } : {}),
+      ...(process.env.FMS_EAR_KEY ? { earKey: process.env.FMS_EAR_KEY } : {}),
       fmdtPath,
     }),
   );

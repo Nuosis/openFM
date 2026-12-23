@@ -476,14 +476,16 @@ export function createCompanionHandler(opts: CompanionServerOptions): http.Reque
         const runId = randomBytes(8).toString('hex');
         const tmpCopy = join(opts.stagingDir, `pull-src-${runId}.fmp12`);
         const tmpClone = join(opts.stagingDir, `pull-clone-${runId}.fmp12`);
+        const tmpPlainClone = join(opts.stagingDir, `pull-plain-${runId}.fmp12`);
         try {
           copyFileSync(sourceSnapshotPath, tmpCopy);
 
+          const earKey = typeof parsed.earKey === 'string' && parsed.earKey ? parsed.earKey : undefined;
           let outPath = tmpCopy;
+          let outEarKey = earKey;
           if (wantClone) {
             const dbAcc = typeof parsed.dbAccount === 'string' && parsed.dbAccount.trim() ? parsed.dbAccount.trim() : 'Admin';
             const dbPwd = typeof parsed.dbPassword === 'string' ? parsed.dbPassword : '';
-            const earKey = typeof parsed.earKey === 'string' && parsed.earKey ? parsed.earKey : undefined;
             const cloneArgs = [
               '--clone',
               tmpCopy,
@@ -506,9 +508,36 @@ export function createCompanionHandler(opts: CompanionServerOptions): http.Reque
               return sendJson(res, 500, { ok: false, error: 'FMDeveloperTool --clone did not produce a clone file' });
             }
             outPath = tmpClone;
+            if (earKey) {
+              // Strip EAR on the local development clone using Claris FMDeveloperTool so local openFM edits
+              // operate on clean HBAM7; FMDataMigration restores production EAR from the live source on promote.
+              try {
+                execFileSync(fmdt, [
+                  '--removeEncryption',
+                  tmpClone,
+                  dbAcc,
+                  dbPwd,
+                  '-target_filename',
+                  tmpPlainClone,
+                  '-encryption_key',
+                  earKey,
+                ], {
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  timeout: 120_000,
+                });
+              } catch {
+                return sendJson(res, 500, { ok: false, error: 'FMDeveloperTool --removeEncryption failed on dev clone' });
+              }
+              if (!existsSync(tmpPlainClone)) {
+                return sendJson(res, 500, { ok: false, error: 'FMDeveloperTool --removeEncryption did not produce a clone file' });
+              }
+              outPath = tmpPlainClone;
+              outEarKey = undefined;
+            }
           }
 
-          const check = checkFmp12Consistency(outPath, fmdt);
+          const check = checkFmp12Consistency(outPath, fmdt, outEarKey);
           if (check.checked && !check.ok) {
             return sendJson(res, 422, { ok: false, error: `Pulled file failed consistency check (${check.badBlocks ?? 'unknown'} bad blocks)` });
           }
@@ -526,7 +555,7 @@ export function createCompanionHandler(opts: CompanionServerOptions): http.Reque
           res.end(bytes);
           return;
         } finally {
-          for (const p of [tmpCopy, tmpClone]) {
+          for (const p of [tmpCopy, tmpClone, tmpPlainClone]) {
             try { if (existsSync(p)) unlinkSync(p); } catch { /* ignore */ }
           }
         }

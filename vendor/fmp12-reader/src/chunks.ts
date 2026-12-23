@@ -62,6 +62,11 @@ export interface DecodeResult {
   error?: ChunkError;
 }
 
+function isAllZero(p: Uint8Array, from: number, to: number): boolean {
+  for (let j = from; j < to; j++) if (p[j] !== 0) return false;
+  return true;
+}
+
 /**
  * The chunks in a block payload. With `ends`, the byte offset just past the
  * opcode that produced each chunk is recorded too (for tools that rewrite blocks).
@@ -98,7 +103,7 @@ export function decodePayload(p: Uint8Array, ends?: number[], stopAtZeroPadding 
       }
       i++;
       if (c === 0x00) {
-        if (stopAtZeroPadding && (i >= end || p[i] === 0x00)) break; // end of payload padding
+        if (stopAtZeroPadding && !pops && (i >= end || (p[i] === 0x00 && isAllZero(p, i + 1, end)))) break; // end of payload padding
         chunks.push({ type: 'data', data: take(1) });
       } else if (c <= 0x05) {
         const key = u8();

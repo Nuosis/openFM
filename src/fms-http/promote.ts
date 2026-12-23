@@ -5,7 +5,7 @@
 // Zero port-5003 wire traffic, zero client spoofing, zero credential logging.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, chownSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
@@ -311,9 +311,25 @@ export function diffSchemaDigests(base: SchemaDigest, current: SchemaDigest): Pr
   };
 }
 
+function isEarEncryptedFile(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const hdr = Buffer.alloc(20);
+      const n = readSync(fd, hdr, 0, 20, 0);
+      return n >= 20 && hdr.subarray(15, 20).toString('latin1') === 'HBAMe';
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export function checkFmp12Consistency(
   filePath: string,
   fmdtPath = '/usr/local/bin/FMDeveloperTool',
+  earKey?: string,
 ): { checked: boolean; ok: boolean; badBlocks: number | null; detail?: string } {
   if (!existsSync(fmdtPath)) {
     return { checked: false, ok: true, badBlocks: null };
@@ -321,7 +337,9 @@ export function checkFmp12Consistency(
   const tmpCopy = join(tmpdir(), `openfm-cons-${randomBytes(8).toString('hex')}.fmp12`);
   try {
     copyFileSync(filePath, tmpCopy);
-    const out = execFileSync(fmdtPath, ['--checkConsistency', tmpCopy], {
+    const needKey = Boolean(earKey && isEarEncryptedFile(tmpCopy));
+    const args = ['--checkConsistency', tmpCopy, ...(needKey ? ['-encryption_key', earKey!] : [])];
+    const out = execFileSync(fmdtPath, args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000,
@@ -347,6 +365,7 @@ export function runPrePromotionGate(params: {
   filePath: string;
   baseDigest: SchemaDigest;
   baselineErrorCount?: number;
+  earKey?: string;
   fmdtPath?: string;
 }): PrePromotionGateResult {
   const blockers: string[] = [];
@@ -387,7 +406,7 @@ export function runPrePromotionGate(params: {
   let consistencyChecked = false;
   let badBlocks: number | null = null;
   if (params.fmdtPath !== '') {
-    const c = checkFmp12Consistency(params.filePath, params.fmdtPath);
+    const c = checkFmp12Consistency(params.filePath, params.fmdtPath, params.earKey);
     consistencyChecked = c.checked;
     badBlocks = c.badBlocks;
     if (c.checked && !c.ok) {
@@ -608,7 +627,7 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
   if (opts.expectedCandidateSha256 && candInfo.sha256 !== opts.expectedCandidateSha256) {
     return { ok: false, rolledBack: false, steps, failedStep: 'preflight', error: 'Candidate SHA-256 mismatch' };
   }
-  const candCheck = checkFmp12Consistency(opts.candidateFilePath, fmdt);
+  const candCheck = checkFmp12Consistency(opts.candidateFilePath, fmdt, opts.cloneEarKey ?? opts.srcEarKey);
   if (candCheck.checked && !candCheck.ok) {
     return { ok: false, rolledBack: false, steps, failedStep: 'preflight', error: `Candidate consistency check failed (${candCheck.badBlocks ?? 'unknown'} bad blocks)` };
   }
@@ -677,14 +696,47 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
     dbId = match.id;
     steps.push(`locate-db:${dbId}`);
 
-    // Step 3: Stage clean clone using FMDeveloperTool --clone (positional <username> <password>, no -force)
+    // Step 3: Stage clean clone using FMDeveloperTool --clone (positional <username> <password>, no -force).
+    // If production is EAR-encrypted (HBAMe) while the dev candidate is unencrypted (HBAM7), run
+    // --enableEncryption BEFORE --clone so FMDataMigration receives a Claris-native encrypted clone.
+    let encCandPath: string | undefined;
     if (existsSync(fmdt)) {
       const cloneUser = opts.cloneAccount ?? opts.srcAccount ?? 'Admin';
       const clonePass = opts.clonePassword ?? opts.srcPassword ?? '';
-      const cloneEar = opts.cloneEarKey ?? opts.srcEarKey;
+      const earKey = opts.cloneEarKey ?? opts.srcEarKey;
+      let cloneSourcePath = opts.candidateFilePath;
+      let cloneEar = earKey && isEarEncryptedFile(cloneSourcePath) ? earKey : undefined;
+      if (earKey && isEarEncryptedFile(opts.productionFilePath) && !isEarEncryptedFile(cloneSourcePath)) {
+        encCandPath = join(opts.stagingDir, `enc-cand-${runId}.fmp12`);
+        const sharedId = opts.databaseName.replace(/[^A-Za-z0-9_-]/g, '_') || 'openfm';
+        try {
+          execFileSync(fmdt, [
+            '--enableEncryption',
+            cloneSourcePath,
+            cloneUser,
+            clonePass,
+            '-target_filename',
+            encCandPath,
+            '-sharedID',
+            sharedId,
+            '-passcode',
+            earKey,
+          ], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 120_000,
+          });
+        } catch (err) {
+          const e = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+          const detail = [e.stdout, e.stderr].map((x) => (x ? String(x).trim() : '')).filter(Boolean).join(' | ').slice(0, 240);
+          return { ok: false, rolledBack: false, steps, failedStep: 'stage-clone', error: `FMDeveloperTool --enableEncryption failed${detail ? `: ${detail}` : ''}` };
+        }
+        cloneSourcePath = encCandPath;
+        cloneEar = earKey;
+      }
       const cloneArgs = [
         '--clone',
-        opts.candidateFilePath,
+        cloneSourcePath,
         cloneUser,
         clonePass,
         '-target_filename',
@@ -699,7 +751,11 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
         });
       } catch {
         // Fallback if candidate is already a clone or --clone failed
-        copyFileSync(opts.candidateFilePath, clonePath);
+        copyFileSync(cloneSourcePath, clonePath);
+      } finally {
+        if (encCandPath) {
+          try { if (existsSync(encCandPath)) unlinkSync(encCandPath); } catch { /* ignore */ }
+        }
       }
     } else {
       copyFileSync(opts.candidateFilePath, clonePath);
@@ -756,19 +812,22 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
       '-force',
       '-q',
     ];
-    if (opts.srcEarKey) dmArgs.push('-src_key', opts.srcEarKey);
-    if (opts.cloneEarKey) dmArgs.push('-clone_key', opts.cloneEarKey);
+    if (opts.srcEarKey && isEarEncryptedFile(opts.productionFilePath)) dmArgs.push('-src_key', opts.srcEarKey);
+    const effectiveCloneEar = opts.cloneEarKey ?? opts.srcEarKey;
+    if (effectiveCloneEar && isEarEncryptedFile(clonePath)) dmArgs.push('-clone_key', effectiveCloneEar);
 
     try {
       execFileSync(fmdm, dmArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 });
     } catch (err) {
-      const exitCode = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 'unknown';
-      return await rollback('migrate', `FMDataMigration failed (exit code ${exitCode})`);
+      const e = err as { status?: unknown; stdout?: string | Buffer; stderr?: string | Buffer };
+      const exitCode = typeof e?.status === 'number' ? e.status : 'unknown';
+      const detail = [e?.stdout, e?.stderr].map((x) => (x ? String(x).trim() : '')).filter(Boolean).join(' | ').slice(0, 240);
+      return await rollback('migrate', `FMDataMigration failed (exit code ${exitCode})${detail ? `: ${detail}` : ''}`);
     }
     if (!existsSync(migratedPath)) {
       return await rollback('migrate', 'FMDataMigration did not produce target file');
     }
-    const postCheck = checkFmp12Consistency(migratedPath, fmdt);
+    const postCheck = checkFmp12Consistency(migratedPath, fmdt, opts.cloneEarKey ?? opts.srcEarKey);
     if (postCheck.checked && !postCheck.ok) {
       return await rollback('post-verify', `Migrated file failed consistency check (${postCheck.badBlocks ?? 'unknown'} bad blocks)`);
     }

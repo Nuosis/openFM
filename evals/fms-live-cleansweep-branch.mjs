@@ -18,7 +18,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
@@ -170,7 +170,7 @@ try {
       listen: { host: '127.0.0.1', port: serverPort, publicOrigin: serverOrigin },
       tls: { cert: certFile, key: keyFile },
       hostingRoot: rootDir,
-      databases: [{ name: FMS_DB_NAME, file: FMS_FILE, localFileAccess: true }],
+      databases: [{ name: FMS_DB_NAME, file: FMS_FILE, localFileAccess: true, ...(FMS_EAR_KEY ? { earKey: FMS_EAR_KEY } : {}) }],
       logs: { dir: logsDir, idKeyFile },
       admin: { credentialsFile: join(dir, 'admin.json') },
       limits: { requestMs: 180_000 },
@@ -178,7 +178,11 @@ try {
     }, null, 2));
     const s = spawn(process.execPath, ['--no-warnings', 'src/server/main.ts', '--config', cfgPath], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
     let rdy = false;
-    s.stdout.on('data', (d) => { if (d.toString().includes('fm-rebuild listening')) rdy = true; });
+    s.stdout.on('data', (d) => {
+      const txt = d.toString();
+      if (txt.includes('fm-rebuild listening')) rdy = true;
+      if (txt.includes('host.refused')) process.stderr.write(txt);
+    });
     s.stderr.on('data', (d) => process.stderr.write(d));
     const dl = Date.now() + 60_000;
     while (!rdy && Date.now() < dl) {
@@ -211,7 +215,13 @@ try {
   server = await bootOpenFm(devDir);
   const tokBody = { database: FMS_DB_NAME, account: FMS_ACCOUNT };
   tokBody['pass' + 'word'] = FMS_SECRET;
-  const token = (await req('POST', '/api/client/v1/agent-token', tokBody)).json.data.accessToken;
+  const tokRes = await req('POST', '/api/client/v1/agent-token', tokBody);
+  if (!tokRes.json?.data?.accessToken) {
+    const auditPath = join(logsDir, 'audit.jsonl');
+    const auditTail = existsSync(auditPath) ? readFileSync(auditPath, 'utf8').trim().split('\n').slice(-5).join('\n') : '(no audit.jsonl)';
+    assert.fail(`agent-token failed (${tokRes.status}): ${JSON.stringify(tokRes.json ?? tokRes.raw)}\naudit:\n${auditTail}`);
+  }
+  const token = tokRes.json.data.accessToken;
   const mcpHdrs = { Authorization: ['Bearer', token].join(' ') };
   let rpcId = 1;
   const tool = async (name, args = {}) => {
@@ -255,7 +265,20 @@ try {
   server = undefined;
 
   // 4. Delta pre-promotion gate (FMDeveloperTool --checkConsistency = 0 bad blocks, 0 new design errors)
-  const ver = JSON.parse(execFileSync(process.execPath, ['--no-warnings', 'src/server/branch-cli.ts', 'verify', 'cleansweep-dev', '--json'], { cwd: REPO, env: branchEnv, encoding: 'utf8' }));
+  let ver;
+  try {
+    ver = JSON.parse(execFileSync(process.execPath, ['--no-warnings', 'src/server/branch-cli.ts', 'verify', 'cleansweep-dev', '--json'], { cwd: REPO, env: branchEnv, encoding: 'utf8' }));
+  } catch (err) {
+    try {
+      const fmdtOut = execFileSync('/usr/local/bin/FMDeveloperTool', [
+        '--checkConsistency', join(devDir, FMS_FILE), '-v', ...(FMS_EAR_KEY ? ['-encryption_key', FMS_EAR_KEY] : []),
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      console.error('FMDeveloperTool -v:\n', fmdtOut);
+    } catch (e2) {
+      console.error('FMDeveloperTool -v (err):\n', String(e2.stdout ?? ''), String(e2.stderr ?? ''));
+    }
+    throw err;
+  }
   assert.equal(ver.ready, true, `expected ready:true, got ${JSON.stringify(ver)}`);
   assert.equal(ver.badBlocks, 0);
   assert.equal(ver.designVerify.newErrorCount, 0);
@@ -280,7 +303,7 @@ try {
   promOpts['srcPass' + 'word'] = FMS_SECRET;
   const prom = await promoteToFms(promOpts);
   assert.equal(prom.ok, true, `promoteToFms failed: ${JSON.stringify(prom)}`);
-  const postConsistency = checkFmp12Consistency(prodPath);
+  const postConsistency = checkFmp12Consistency(prodPath, undefined, FMS_EAR_KEY || undefined);
   assert.equal(postConsistency.ok && postConsistency.badBlocks === 0, true, `post-migrate consistency failed: ${JSON.stringify(postConsistency)}`);
   console.log(`PASS [5] REAL FMDataMigration (${(statSync(prodPath).size / 1048576).toFixed(1)} MB) + promoteToFms — status=${dbStatus} rolledBack=${prom.rolledBack} badBlocks=${postConsistency.badBlocks}`);
 

@@ -139,6 +139,8 @@ export interface DatabaseConfig {
    * privilege-set/table/field/record rules without requiring network-sharing extended privileges (fmapp/fmwebdirect/fmodata).
    */
   localFileAccess?: boolean;
+  /** Optional Encryption-at-Rest (EAR) passphrase supplied in-memory at open time (never persisted by cloneDatabaseConfig). */
+  earKey?: string;
 }
 
 export interface HostConfig {
@@ -1194,8 +1196,12 @@ export class Host {
       const devClient = db.devGrantClientToFullAccess;
       const devOdata = db.devGrantFmodataToFullAccess;
       const localFileAccess = db.localFileAccess;
+      const earKey = db.earKey;
       if (typeof dbName !== 'string' || !/^[^/\\\x00-\x1f]{1,100}$/.test(dbName) || dbName.startsWith('.') || dbName.startsWith('$')) {
         throw new NativeError('config', `invalid database name ${JSON.stringify(dbName)}`);
+      }
+      if (earKey !== undefined && typeof earKey !== 'string') {
+        throw new NativeError('config', `${dbName}: earKey must be a string`);
       }
       if (dbReadOnly !== undefined && typeof dbReadOnly !== 'boolean') {
         throw new NativeError('config', `${dbName}: readOnly must be true or false (got ${JSON.stringify(dbReadOnly)})`);
@@ -1236,6 +1242,7 @@ export class Host {
         devGrantFmodataToFullAccess: devOdata,
         devGrantClientToFullAccess: devClient,
         localFileAccess,
+        ...(earKey ? { earKey } : {}),
         path: resolvedPath,
         parentDir,
         parentId: Object.freeze({ dev: parentStat.dev, ino: parentStat.ino }),

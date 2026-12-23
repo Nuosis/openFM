@@ -17,7 +17,7 @@ import { decodePayload } from '../../vendor/fmp12-reader/src/chunks.ts';
 import { BLOCK_SIZE, NativeWriteError, PAYLOAD_SIZE, blockCountOf, payload, readHeader } from './blocks.ts';
 import { usedLength } from './btree.ts';
 
-export type Final = { kind: 'kv'; key: number; wide: boolean; raw?: Buffer } | { kind: 'kvlong'; key: Buffer } | { kind: 'node'; tag: number };
+export type Final = { kind: 'kv'; key: number; wide: boolean; raw?: Buffer } | { kind: 'kv3'; key: Buffer } | { kind: 'kvlong'; key: Buffer } | { kind: 'node'; tag: number };
 export interface Separator { path: Buffer[]; final: Final; child: number }
 
 const pathIntValue = (s: Uint8Array): number | undefined =>
@@ -52,6 +52,13 @@ export function decodeIndexPage(p: Uint8Array): Separator[] {
       if (flag) popAfter();
       continue;
     }
+    if (c.type === 'data' && c.data.length === 7 && (p[o] & 0x3f) === 0x13) {
+      const key = Buffer.from(c.data.subarray(0, 3));
+      const child = Buffer.from(c.data.subarray(3, 7)).readUInt32BE(0);
+      out.push({ path: st.map((x) => x.seg), final: { kind: 'kv3', key }, child });
+      if (flag) popAfter();
+      continue;
+    }
     throw new NativeWriteError(`unexpected ${c.type} chunk in an index page`);
   }
   return out;
@@ -65,6 +72,10 @@ function entryBytes(s: Separator): Buffer {
   ptr.writeUInt32BE(s.child, 0);
   const f = s.final;
   if (f.kind === 'node') return Buffer.concat([Buffer.of(0x1b, 0x00, f.tag), ptr]);
+  if (f.kind === 'kv3') {
+    if (f.key.length !== 3) throw new NativeWriteError('kv3 separator key size');
+    return Buffer.concat([Buffer.of(0x13), f.key, ptr]);
+  }
   if (f.kind === 'kvlong') {
     if (f.key.length === 0 || f.key.length > 255) throw new NativeWriteError('kvlong separator key size');
     return Buffer.concat([Buffer.of(0x1b, f.key.length), f.key, ptr]);
@@ -121,7 +132,7 @@ export function encodeIndexPage(seps: Separator[]): Buffer {
 /** Separator key as comparable segments: path + final (kv key as a path integer, kvlong raw, node = path only). */
 export function sepKey(s: Separator): Buffer[] {
   if (s.final.kind === 'node') return s.path;
-  if (s.final.kind === 'kvlong') return [...s.path, s.final.key];
+  if (s.final.kind === 'kv3' || s.final.kind === 'kvlong') return [...s.path, s.final.key];
   return [...s.path, encPathInt(s.final.key)];
 }
 
