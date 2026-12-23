@@ -83,6 +83,9 @@ export interface CompanionPullRequest {
   readonly adminUser: string;
   readonly adminPassword: string;
   readonly cloneOnly?: boolean;
+  readonly dbAccount?: string;
+  readonly dbPassword?: string;
+  readonly earKey?: string;
 }
 
 function constantTimeTokenMatch(provided: string, expected: string): boolean {
@@ -478,8 +481,20 @@ export function createCompanionHandler(opts: CompanionServerOptions): http.Reque
 
           let outPath = tmpCopy;
           if (wantClone) {
+            const dbAcc = typeof parsed.dbAccount === 'string' && parsed.dbAccount.trim() ? parsed.dbAccount.trim() : 'Admin';
+            const dbPwd = typeof parsed.dbPassword === 'string' ? parsed.dbPassword : '';
+            const earKey = typeof parsed.earKey === 'string' && parsed.earKey ? parsed.earKey : undefined;
+            const cloneArgs = [
+              '--clone',
+              tmpCopy,
+              dbAcc,
+              dbPwd,
+              '-target_filename',
+              tmpClone,
+              ...(earKey ? ['-encryption_key', earKey] : []),
+            ];
             try {
-              execFileSync(fmdt, ['--clone', tmpCopy, '-target_filename', tmpClone, '-force'], {
+              execFileSync(fmdt, cloneArgs, {
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'pipe'],
                 timeout: 120_000,

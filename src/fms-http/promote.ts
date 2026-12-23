@@ -346,6 +346,7 @@ export function runPrePromotionGate(params: {
   snapshot: ReadSnapshot;
   filePath: string;
   baseDigest: SchemaDigest;
+  baselineErrorCount?: number;
   fmdtPath?: string;
 }): PrePromotionGateResult {
   const blockers: string[] = [];
@@ -355,17 +356,31 @@ export function runPrePromotionGate(params: {
   const diff = diffSchemaDigests(params.baseDigest, currentDigest);
   const { sha256, sizeBytes } = sha256File(params.filePath);
 
-  let designVerify: Pick<DesignVerifyReport, 'ok' | 'issueCount' | 'summary'> = {
+  let designVerify: Pick<DesignVerifyReport, 'ok' | 'issueCount' | 'summary'> & {
+    preExistingErrorCount?: number;
+    newErrorCount?: number;
+  } = {
     ok: true,
     issueCount: 0,
     summary: {},
   };
   if (root) {
     const rep = verifyDesignState(root, schema);
-    designVerify = { ok: rep.ok, issueCount: rep.issueCount, summary: rep.summary };
-    const errCount = rep.summary.error ?? 0;
-    if (!rep.ok || errCount > 0) {
-      blockers.push(`Design integrity check found ${errCount || rep.issueCount} broken reference(s)`);
+    const errCount = rep.summary.error ?? (rep.ok ? 0 : rep.issueCount);
+    const baseline = params.baselineErrorCount;
+    const newErrors = baseline !== undefined ? Math.max(0, errCount - baseline) : errCount;
+    designVerify = {
+      ok: baseline !== undefined ? newErrors === 0 : rep.ok,
+      issueCount: rep.issueCount,
+      summary: rep.summary,
+      ...(baseline !== undefined ? { preExistingErrorCount: Math.min(errCount, baseline), newErrorCount: newErrors } : {}),
+    };
+    if (newErrors > 0) {
+      blockers.push(
+        baseline !== undefined
+          ? `Design integrity check found ${newErrors} new broken reference(s) (${errCount} total, ${baseline} pre-existing)`
+          : `Design integrity check found ${errCount || rep.issueCount} broken reference(s)`,
+      );
     }
   }
 
@@ -662,16 +677,28 @@ export async function promoteToFms(opts: PromoteToFmsOptions): Promise<PromoteTo
     dbId = match.id;
     steps.push(`locate-db:${dbId}`);
 
-    // Step 3: Stage clean clone using FMDeveloperTool --clone (if available, else copy candidate)
+    // Step 3: Stage clean clone using FMDeveloperTool --clone (positional <username> <password>, no -force)
     if (existsSync(fmdt)) {
+      const cloneUser = opts.cloneAccount ?? opts.srcAccount ?? 'Admin';
+      const clonePass = opts.clonePassword ?? opts.srcPassword ?? '';
+      const cloneEar = opts.cloneEarKey ?? opts.srcEarKey;
+      const cloneArgs = [
+        '--clone',
+        opts.candidateFilePath,
+        cloneUser,
+        clonePass,
+        '-target_filename',
+        clonePath,
+        ...(cloneEar ? ['-encryption_key', cloneEar] : []),
+      ];
       try {
-        execFileSync(fmdt, ['--clone', opts.candidateFilePath, '-target_filename', clonePath, '-force'], {
+        execFileSync(fmdt, cloneArgs, {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 120_000,
         });
       } catch {
-        // Fallback if candidate is already empty or --clone flags differ
+        // Fallback if candidate is already a clone or --clone failed
         copyFileSync(opts.candidateFilePath, clonePath);
       }
     } else {

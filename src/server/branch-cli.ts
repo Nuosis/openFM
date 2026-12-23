@@ -26,6 +26,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Host } from '../native/host.ts';
+import { verifyDesignState } from '../native/design-verify.ts';
 import { syncDirectory } from '../native/recover.ts';
 import { loadConfig } from './config.ts';
 import { parseFmsTarget } from '../fms-http/policy.ts';
@@ -47,6 +48,7 @@ export interface CliBranchRecord {
   readonly sourceDatabase: string;
   readonly baseSha256: string;
   readonly baseDigest: SchemaDigest;
+  readonly baseDesignErrorCount?: number;
   readonly createdAt: string;
 }
 
@@ -193,6 +195,7 @@ async function evaluateBranchGate(
       snapshot,
       filePath: snapFile,
       baseDigest: branch.baseDigest,
+      ...(branch.baseDesignErrorCount !== undefined ? { baselineErrorCount: branch.baseDesignErrorCount } : {}),
       fmdtPath,
     }),
   );
@@ -349,10 +352,16 @@ export async function runBranchCli(argv: string[]): Promise<number> {
       throw new Error('Branch name must be 1-120 characters');
     }
 
-    const { baseInfo, baseDigest } = await withSnapshotCopy(filePath, ({ snapshot, snapFile }) => ({
-      baseInfo: sha256File(snapFile),
-      baseDigest: captureSchemaDigest(snapshot.designSchema(), snapshot.rootNode?.()),
-    }));
+    const { baseInfo, baseDigest, baseDesignErrorCount } = await withSnapshotCopy(filePath, ({ snapshot, snapFile }) => {
+      const schema = snapshot.designSchema();
+      const root = snapshot.rootNode?.();
+      const rep = root ? verifyDesignState(root, schema) : undefined;
+      return {
+        baseInfo: sha256File(snapFile),
+        baseDigest: captureSchemaDigest(schema, root),
+        baseDesignErrorCount: rep ? (rep.summary.error ?? (rep.ok ? 0 : rep.issueCount)) : 0,
+      };
+    });
 
     const store = loadStore(storePath);
     if (store.branches.some((b) => b.name.toLowerCase() === name.toLowerCase())) {
@@ -366,6 +375,7 @@ export async function runBranchCli(argv: string[]): Promise<number> {
       sourceDatabase: database,
       baseSha256: baseInfo.sha256,
       baseDigest,
+      baseDesignErrorCount,
       createdAt: new Date().toISOString(),
     };
     store.branches.push(record);
