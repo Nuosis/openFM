@@ -390,6 +390,14 @@ export const upsertLayoutObject = (id: string, body: { layoutId: number; kind: '
 export const applyDesignTransaction = (id: string, body: { operations: any[]; expectedGeneration?: number; transactionId?: string }) =>
   call<DesignWriteResult>('POST', `${db(id)}/design/transactions`, body);
 
+export type TriggerName =
+  | 'OnFirstWindowOpen'
+  | 'OnLayoutEnter' | 'OnLayoutExit' | 'OnLayoutKeystroke'
+  | 'OnRecordLoad' | 'OnRecordCommit' | 'OnRecordRevert'
+  | 'OnModeEnter' | 'OnModeExit' | 'OnViewChange'
+  | 'OnObjectEnter' | 'OnObjectExit' | 'OnObjectModify' | 'OnObjectSave'
+  | 'OnObjectKeystroke' | 'OnObjectValidate' | 'OnPanelSwitch' | 'OnObjectAVPlayerChange';
+
 export interface RunButtonResult {
   executed: true;
   mode?: 'native' | 'remote-fms';
@@ -397,7 +405,7 @@ export interface RunButtonResult {
   scriptName: string;
   layoutId: number;
   objectId?: number;
-  trigger?: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad';
+  trigger?: TriggerName;
   generation: number;
   recordId?: number;
   modId?: number | null;
@@ -419,7 +427,7 @@ export type RunTriggerResult = RunButtonResult | { executed: false; reason: 'no-
 export const runButtonScript = (id: string, body: { layoutId: number; objectId: number; viewId?: string; recordId?: number; expectedModId?: number; transactionId?: string; globalVariables?: Record<string, string> }) =>
   call<RunButtonResult>('POST', `${db(id)}/scripts/run-button`, body);
 
-export const runTriggerScript = (id: string, body: { trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad'; layoutId?: number; viewId?: string; recordId?: number; globalVariables?: Record<string, string> }) =>
+export const runTriggerScript = (id: string, body: { trigger: TriggerName; layoutId?: number; objectId?: number; viewId?: string; recordId?: number; globalVariables?: Record<string, string> }) =>
   call<RunTriggerResult>('POST', `${db(id)}/scripts/run-trigger`, body);
 
 export const setSessionGlobal = (id: string, tableId: number, fieldId: number, value: string | number | null, repetition = 1) =>

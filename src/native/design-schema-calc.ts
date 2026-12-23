@@ -663,11 +663,84 @@ function handleSetRelationshipSort(rawOp: DesignExtensionOperation, ctx: DesignP
     pushResult(ctx, { op: 'set_relationship_sort', id: relId, relationshipId: relId, side: op.side, sorted: false, changed: false });
     return;
   }
-  ctx.fail(
-    'unsupported',
-    'relationship-sort-encoding-undecoded',
-    `relationship sort records are not decoded by schema.ts (only the per-side sorted bit is) and no FileMaker-written sorted relationship is available, so the ${op.side} sort cannot be ${op.sort.length ? 'written' : 'removed'} faithfully`,
+
+  // Parse existing kv[2]: leftRef(5B) | rightRef(5B) | rightCount(4B) | rightEntries... | leftCount(4B) | leftEntries... | tail(4B)
+  // Verified byte-for-byte against FileMaker Server 21.1.1 sorted relationship (Testify_PWFM Rel 2, 46 bytes):
+  //   each entry (24B for 1-byte field/vl ids) = 04 <toRef(4B)> | <fieldSerLen(1B)> <S(fieldId)> | <order(2B): 1=asc, 2=desc, 3=vl> | <vlSerLen(1B)> <S(vlId)> | 02 01 00 | 00 01 00 00 00 00 00 00
+  const readSortEntries = (buf: Buffer, offset: number): { count: number; raw: Buffer; next: number } => {
+    if (offset + 4 > buf.length) ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} sort header truncated`);
+    const count = buf.readUInt32BE(offset);
+    let pos = offset + 4;
+    for (let i = 0; i < count; i++) {
+      if (pos + 6 > buf.length || buf[pos] !== 4) ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} sort entry ${i} unrecognised`);
+      pos += 1 + 1 + buf[pos + 1]; // 04 + len + toSeg
+      if (pos + 1 > buf.length) ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} sort entry ${i} field truncated`);
+      pos += 1 + buf[pos]; // fieldSerLen + S(fieldId)
+      pos += 2; // order (u16)
+      if (pos + 1 > buf.length) ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} sort entry ${i} vl truncated`);
+      pos += 1 + buf[pos]; // vlSerLen + S(vlId)
+      if (pos + 1 > buf.length) ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} sort entry ${i} lang truncated`);
+      pos += 1 + buf[pos]; // langSerLen + S(lang)
+      pos += 8; // trailing 00 01 00 00 00 00 00 00
+    }
+    return { count, raw: buf.subarray(offset + 4, pos), next: pos };
+  };
+
+  const defBuf = Buffer.from(def);
+  const header = defBuf.subarray(0, 10);
+  const rightSide = readSortEntries(defBuf, 10);
+  const leftSide = readSortEntries(defBuf, rightSide.next);
+  if (leftSide.next + 4 !== defBuf.length) {
+    ctx.fail('unsupported', 'relationship-definition-unrecognised', `relationship ${relId} tail length unexpected`);
+  }
+  const tail = Buffer.from(defBuf.subarray(leftSide.next));
+
+  const sideToRef = op.side === 'left' ? header.subarray(0, 5) : header.subarray(5, 10);
+  const encodeEntries = (): Buffer => {
+    const parts: Buffer[] = [];
+    for (const s of op.sort) {
+      const fid = ctx.resolveId(s.fieldId, 'sort.fieldId');
+      const fSer = encodeSerialKey(fid);
+      const orderCode = s.order === 'asc' ? 1 : s.order === 'desc' ? 2 : 3;
+      const vlSer = s.order === 'valueList' ? encodeSerialKey(ctx.resolveId(s.valueListId!, 'sort.valueListId')) : Buffer.of(1, 0);
+      parts.push(
+        sideToRef,
+        Buffer.of(fSer.length),
+        fSer,
+        Buffer.of(0, orderCode),
+        Buffer.of(vlSer.length),
+        vlSer,
+        Buffer.of(2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0),
+      );
+    }
+    return Buffer.concat(parts);
+  };
+
+  const u32 = (n: number) => { const out = Buffer.alloc(4); out.writeUInt32BE(n, 0); return out; };
+  const newRightCount = op.side === 'right' ? op.sort.length : rightSide.count;
+  const newRightRaw = op.side === 'right' ? encodeEntries() : rightSide.raw;
+  const newLeftCount = op.side === 'left' ? op.sort.length : leftSide.count;
+  const newLeftRaw = op.side === 'left' ? encodeEntries() : leftSide.raw;
+
+  if (op.sort.length > 0) tail[tail.length - 1] |= bit;
+  else tail[tail.length - 1] &= ~bit;
+
+  const nextK2 = Buffer.concat([header, u32(newRightCount), newRightRaw, u32(newLeftCount), newLeftRaw, tail]);
+  rel.modCount += 1;
+  ctx.edits.push(
+    { op: 'put', path, key: { kind: 'kv', key: 2 }, data: nextK2 },
+    { op: 'put', path, key: { kind: 'kv', key: 252 }, data: encodeSerialKey(rel.modCount) },
+    { op: 'put', path, key: { kind: 'kv', key: 31875, wide: true }, data: ctx.timestampBytes },
   );
+  pushResult(ctx, {
+    op: 'set_relationship_sort',
+    id: relId,
+    relationshipId: relId,
+    side: op.side,
+    sorted: op.sort.length > 0,
+    count: op.sort.length,
+    changed: true,
+  });
 }
 
 registerDesignExtension('set_field_auto_enter_calc', handleSetFieldAutoEnterCalc);

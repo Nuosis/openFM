@@ -95,7 +95,7 @@ function send(cfg: FmsRemoteRuntimeConfig, method: string, path: string, headers
         method,
         headers: { Accept: 'application/json', Host: url.host, ...(payload ? { 'Content-Length': String(payload.length) } : {}), ...headers },
         ...(url.protocol === 'https:'
-          ? { rejectUnauthorized: cfg.acceptUntrustedTls !== true, servername: isIP(sniHost) ? undefined : sniHost, ...(cfg.ca ? { ca: cfg.ca } : {}) }
+          ? { rejectUnauthorized: cfg.acceptUntrustedTls !== true, minVersion: 'TLSv1.2' as const, maxVersion: 'TLSv1.2' as const, servername: isIP(sniHost) ? '' : sniHost, ...(cfg.ca ? { ca: cfg.ca } : {}) }
           : {}),
         ...(pin ? { lookup: pin.lookup, agent: false } : {}),
         timeout: timeoutMs,

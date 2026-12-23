@@ -281,10 +281,11 @@ async function rawHttpRequest(params: {
         ...(lookup ? { lookup } : {}),
         ...(isHttps
           ? {
-              ...(params.servername ? { servername: params.servername } : {}),
+              ...(params.servername ? { servername: params.servername } : { servername: '' }),
               ...(params.ca ? { ca: params.ca } : {}),
               rejectUnauthorized: !params.acceptUntrustedTls,
               minVersion: 'TLSv1.2' as const,
+              maxVersion: 'TLSv1.2' as const,
             }
           : {}),
       },

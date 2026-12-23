@@ -16,18 +16,40 @@ const XOR = 0x5a;
  * round-trip observations.
  */
 export function encodeText(text: string): Buffer {
-  const out = Buffer.alloc(text.length);
-  let n = 0;
-  for (const ch of text) {
-    const c = ch.codePointAt(0)!;
-    const plain = c === 0x09 || c === 0x0a || c === 0x0d || (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff);
-    if (!plain) throw new NativeWriteError(`character U+${c.toString(16).padStart(4, '0')} needs SCSU windows; not supported by the prototype`);
-    out[n++] = c ^ XOR;
+  const bytes: number[] = [];
+  let inUnicode = false;
+  const isPlain = (u: number) =>
+    u === 0x09 || u === 0x0a || u === 0x0d || (u >= 0x20 && u <= 0x7e) || (u >= 0xa0 && u <= 0xff);
+  for (let i = 0; i < text.length; i++) {
+    const u = text.charCodeAt(i);
+    if (isPlain(u)) {
+      if (inUnicode) {
+        bytes.push(0xe0 ^ XOR); // UC0: return to single-byte mode (dynamic window 0)
+        inUnicode = false;
+      }
+      bytes.push(u ^ XOR);
+    } else {
+      // If the next code unit is also non-plain (e.g., surrogate pair or CJK/Unicode run),
+      // use SCU Unicode mode; for a single isolated non-plain code unit, use SQU (3 bytes).
+      const nextNonPlain = i + 1 < text.length && !isPlain(text.charCodeAt(i + 1));
+      const hi = u >> 8;
+      const lo = u & 0xff;
+      if (!inUnicode && !nextNonPlain) {
+        bytes.push(0x0e ^ XOR, hi ^ XOR, lo ^ XOR); // SQU: quote single UTF-16 code unit
+      } else {
+        if (!inUnicode) {
+          bytes.push(0x0f ^ XOR); // SCU: enter Unicode mode
+          inUnicode = true;
+        }
+        if (hi >= 0xe0 && hi <= 0xf2) bytes.push(0xf0 ^ XOR); // UQU: quote reserved command byte
+        bytes.push(hi ^ XOR, lo ^ XOR);
+      }
+    }
   }
-  const bytes = out.subarray(0, n);
+  const buf = Buffer.from(bytes);
   // Round-trip through the record-value decoder: the stored bytes must read back identically.
-  if (decodeTextExact(bytes) !== text) throw new NativeWriteError('encoded text does not round-trip through the reader');
-  return bytes;
+  if (decodeTextExact(buf) !== text) throw new NativeWriteError('encoded text does not round-trip through the reader');
+  return buf;
 }
 
 /** FileMaker number text: optional sign, digits, one decimal point. Exponents and locale separators are refused. */

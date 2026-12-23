@@ -126,19 +126,28 @@ interface FnSpec {
   readonly kind: FnKind;
   /** Direct field arguments (all, or only the first) are written as 17 (whole-field / found-set reference) in k6. */
   readonly aggregate?: true | 'first';
+  /** Fixed-arity functions whose k6 bytecode evaluates arguments in reverse order (e.g., SetPrecision, SetRecursion). */
+  readonly reverseK6?: true;
 }
 
 const F = (n: number): FnKind => ({ t: 'fixed', n });
 const V = (min: number, max = Infinity): FnKind => ({ t: 'variadic', min, max });
 
 const FUNCTION_SPECS: readonly FnSpec[] = [
+  // One-byte math, conversion, logic, text, date, time, aggregate, finance, trig, formatting, Japanese
   { name: 'Div', id: 0x2a, kind: F(2) }, { name: 'Mod', id: 0x2b, kind: F(2) }, { name: 'Abs', id: 0x2d, kind: F(1) },
-  { name: 'Int', id: 0x2f, kind: F(1) }, { name: 'Floor', id: 0x36, kind: F(1) }, { name: 'Ceiling', id: 0x37, kind: F(1) },
-  { name: 'Log', id: 0x3a, kind: F(1) }, { name: 'WordCount', id: 0x53, kind: F(1) }, { name: 'Sign', id: 0x33, kind: F(1) },
-  { name: 'GetAsText', id: 0x30, kind: F(1) }, { name: 'Round', id: 0x32, kind: F(2) }, { name: 'GetAsBoolean', id: 0x3e, kind: F(1) },
-  { name: 'GetValue', id: 0x3f, kind: F(2) }, { name: 'EvaluationError', id: 0x4a, kind: F(1) }, { name: 'Exact', id: 0x51, kind: F(2) },
+  { name: 'Exp', id: 0x2e, kind: F(1) }, { name: 'Int', id: 0x2f, kind: F(1) },
+  { name: 'GetAsText', id: 0x30, kind: F(1) }, { name: 'Round', id: 0x32, kind: F(2) }, { name: 'Sign', id: 0x33, kind: F(1) },
+  { name: 'Sqrt', id: 0x34, kind: F(1) }, { name: 'Truncate', id: 0x35, kind: F(2) },
+  { name: 'Floor', id: 0x36, kind: F(1) }, { name: 'Ceiling', id: 0x37, kind: F(1) },
+  { name: 'Lg', id: 0x38, kind: F(1) }, { name: 'Ln', id: 0x39, kind: F(1) }, { name: 'Log', id: 0x3a, kind: F(1) },
+  { name: 'Factorial', id: 0x3b, kind: V(1, 2) }, { name: 'Combination', id: 0x3c, kind: F(2) },
+  { name: 'SetPrecision', id: 0x3d, kind: F(2), reverseK6: true }, { name: 'GetAsBoolean', id: 0x3e, kind: F(1) },
+  { name: 'GetValue', id: 0x3f, kind: F(2) }, { name: 'SetRecursion', id: 0x40, kind: F(2), reverseK6: true },
+  { name: 'EvaluationError', id: 0x4a, kind: F(1) },
   { name: 'If', id: 0x4b, kind: { t: 'if' } }, { name: 'Case', id: 0x4c, kind: { t: 'case' } }, { name: 'Choose', id: 0x4d, kind: { t: 'choose' } },
-  { name: 'IsEmpty', id: 0x4e, kind: F(1) }, { name: 'IsValid', id: 0x4f, kind: F(1) }, { name: 'Length', id: 0x52, kind: F(1) },
+  { name: 'IsEmpty', id: 0x4e, kind: F(1) }, { name: 'IsValid', id: 0x4f, kind: F(1) },
+  { name: 'Exact', id: 0x51, kind: F(2) }, { name: 'Length', id: 0x52, kind: F(1) }, { name: 'WordCount', id: 0x53, kind: F(1) },
   { name: 'Lower', id: 0x54, kind: F(1) }, { name: 'Upper', id: 0x55, kind: F(1) }, { name: 'Proper', id: 0x56, kind: F(1) },
   { name: 'Left', id: 0x57, kind: F(2) }, { name: 'Middle', id: 0x58, kind: F(3) }, { name: 'Right', id: 0x59, kind: F(2) },
   { name: 'LeftWords', id: 0x5a, kind: F(2) }, { name: 'MiddleWords', id: 0x5b, kind: F(3) }, { name: 'RightWords', id: 0x5c, kind: F(2) },
@@ -147,66 +156,106 @@ const FUNCTION_SPECS: readonly FnSpec[] = [
   { name: 'Substitute', id: 0x63, kind: V(2) }, { name: 'Trim', id: 0x64, kind: F(1) }, { name: 'Filter', id: 0x65, kind: F(2) },
   { name: 'FilterValues', id: 0x66, kind: F(2) }, { name: 'SerialIncrement', id: 0x6f, kind: F(2) },
   { name: 'GetAsNumber', id: 0x68, kind: F(1) }, { name: 'GetAsTimestamp', id: 0x69, kind: F(1) }, { name: 'GetAsTime', id: 0x6a, kind: F(1) },
-  { name: 'GetAsDate', id: 0x6b, kind: F(1) }, { name: 'GetAsCSS', id: 0x6d, kind: F(1) }, { name: 'ValueCount', id: 0x6e, kind: F(1) },
+  { name: 'GetAsDate', id: 0x6b, kind: F(1) }, { name: 'GetAsSVG', id: 0x6c, kind: F(1) }, { name: 'GetAsCSS', id: 0x6d, kind: F(1) },
+  { name: 'ValueCount', id: 0x6e, kind: F(1) },
   { name: 'Date', id: 0x70, kind: F(3) }, { name: 'Day', id: 0x71, kind: F(1) }, { name: 'DayName', id: 0x72, kind: F(1) },
   { name: 'DayOfWeek', id: 0x73, kind: F(1) }, { name: 'DayOfYear', id: 0x74, kind: F(1) }, { name: 'Month', id: 0x75, kind: F(1) },
   { name: 'MonthName', id: 0x76, kind: F(1) }, { name: 'WeekOfYear', id: 0x77, kind: F(1) }, { name: 'WeekOfYearFiscal', id: 0x78, kind: F(2) },
   { name: 'Year', id: 0x79, kind: F(1) }, { name: 'Hour', id: 0x7a, kind: F(1) }, { name: 'Minute', id: 0x7b, kind: F(1) },
   { name: 'Seconds', id: 0x7c, kind: F(1) }, { name: 'Time', id: 0x7d, kind: F(3) }, { name: 'Timestamp', id: 0x7e, kind: F(2) },
+  { name: 'Average', id: 0x7f, kind: V(1), aggregate: true },
   { name: 'Count', id: 0x80, kind: V(1), aggregate: true }, { name: 'Max', id: 0x81, kind: V(1), aggregate: true },
   { name: 'Min', id: 0x82, kind: V(1), aggregate: true }, { name: 'StDev', id: 0x83, kind: V(1), aggregate: true },
-  { name: 'Sum', id: 0x85, kind: V(1), aggregate: true }, { name: 'GetSummary', id: 0x86, kind: F(2), aggregate: true },
-  { name: 'List', id: 0x87, kind: V(1), aggregate: true }, { name: 'Extend', id: 0x88, kind: F(1), aggregate: true },
-  { name: 'GetNthRecord', id: 0x8b, kind: F(2), aggregate: 'first' },
-  { name: 'TextSize', id: 0xa3, kind: F(2) }, { name: 'TextColor', id: 0xa4, kind: F(2) }, { name: 'TextStyleAdd', id: 0xa5, kind: F(2) },
-  { name: 'TextStyleRemove', id: 0xa6, kind: F(2) }, { name: 'RGB', id: 0xa7, kind: F(3) }, { name: 'TextFormatRemove', id: 0xbb, kind: F(1) },
+  { name: 'StDevP', id: 0x84, kind: V(1), aggregate: true }, { name: 'Sum', id: 0x85, kind: V(1), aggregate: true },
+  { name: 'GetSummary', id: 0x86, kind: F(2), aggregate: true }, { name: 'List', id: 0x87, kind: V(1), aggregate: true },
+  { name: 'Extend', id: 0x88, kind: F(1), aggregate: true }, { name: 'GetRepetition', id: 0x89, kind: F(2), aggregate: 'first' },
+  { name: 'Last', id: 0x8a, kind: F(1), aggregate: true }, { name: 'GetNthRecord', id: 0x8b, kind: F(2), aggregate: 'first' },
+  { name: 'FV', id: 0x8c, kind: F(3) }, { name: 'NPV', id: 0x8d, kind: F(2), aggregate: 'first' },
+  { name: 'PMT', id: 0x8e, kind: F(3) }, { name: 'PV', id: 0x8f, kind: F(3) },
+  { name: 'Atan', id: 0x94, kind: F(1) }, { name: 'Cos', id: 0x95, kind: F(1) }, { name: 'Degrees', id: 0x96, kind: F(1) },
+  { name: 'Radians', id: 0x98, kind: F(1) }, { name: 'Sin', id: 0x99, kind: F(1) }, { name: 'Tan', id: 0x9a, kind: F(1) },
+  { name: 'Acos', id: 0x9d, kind: F(1) }, { name: 'Asin', id: 0x9e, kind: F(1) },
+  { name: 'Variance', id: 0xa0, kind: V(1), aggregate: true }, { name: 'VarianceP', id: 0xa1, kind: V(1), aggregate: true },
+  { name: 'TextFont', id: 0xa2, kind: V(2, 3) }, { name: 'TextSize', id: 0xa3, kind: F(2) }, { name: 'TextColor', id: 0xa4, kind: F(2) },
+  { name: 'TextStyleAdd', id: 0xa5, kind: F(2) }, { name: 'TextStyleRemove', id: 0xa6, kind: F(2) }, { name: 'RGB', id: 0xa7, kind: F(3) },
+  { name: 'TextColorRemove', id: 0xa8, kind: V(1, 2) }, { name: 'TextFontRemove', id: 0xa9, kind: V(1, 3) },
+  { name: 'TextSizeRemove', id: 0xba, kind: V(1, 2) }, { name: 'TextFormatRemove', id: 0xbb, kind: F(1) },
   { name: 'Evaluate', id: 0xdc, kind: { t: 'evaluate' } }, { name: 'GetField', id: 0xdd, kind: { t: 'getfield' } },
-  { name: 'IsValidExpression', id: 0xde, kind: F(1) }, { name: 'Quote', id: 0xe2, kind: F(1) },
-  { name: 'NumToJText', id: 0xec, kind: F(3) }, { name: 'TrimAll', id: 0xf3, kind: F(3) },
-  // Two-byte functions
+  { name: 'IsValidExpression', id: 0xde, kind: F(1) },
+  { name: 'Lookup', id: 0xe0, kind: V(1, 2) }, { name: 'LookupNext', id: 0xe1, kind: F(2), aggregate: 'first' },
+  { name: 'Quote', id: 0xe2, kind: F(1) },
+  { name: 'DayNameJ', id: 0xe6, kind: F(1) }, { name: 'MonthNameJ', id: 0xe7, kind: F(1) }, { name: 'YearName', id: 0xe8, kind: F(2) },
+  { name: 'KanjiNumeral', id: 0xeb, kind: F(1) }, { name: 'NumToJText', id: 0xec, kind: F(3) },
+  { name: 'Katakana', id: 0xed, kind: F(1) }, { name: 'Hiragana', id: 0xee, kind: F(1) },
+  { name: 'KanaHankaku', id: 0xef, kind: F(1) }, { name: 'KanaZenkaku', id: 0xf0, kind: F(1) },
+  { name: 'RomanHankaku', id: 0xf1, kind: F(1) }, { name: 'RomanZenkaku', id: 0xf2, kind: F(1) },
+  { name: 'TrimAll', id: 0xf3, kind: F(3) },
+  // Two-byte functions: 0xf9 (variadic)
   { name: 'GetLayoutObjectAttribute', id: 0xf901, kind: V(2, 4) }, { name: 'ExecuteSQL', id: 0xf902, kind: V(3) },
-  { name: 'Base64Decode', id: 0xf903, kind: V(1, 2) }, { name: 'SortValues', id: 0xf905, kind: V(1, 3) },
-  { name: 'UniqueValues', id: 0xf906, kind: V(1, 3) }, { name: 'JSONSetElement', id: 0xf907, kind: V(2) },
-  { name: 'HexDecode', id: 0xf908, kind: V(1, 2) }, { name: 'GetRecordIDsFromFoundSet', id: 0xf910, kind: F(1) },
-  { name: 'GetAsURLEncoded', id: 0xfb00, kind: F(1) }, { name: 'GetFieldName', id: 0xfb01, kind: F(1) }, { name: 'Code', id: 0xfb02, kind: F(1) },
-  { name: 'Char', id: 0xfb03, kind: F(1) }, { name: 'Base64Encode', id: 0xfb07, kind: F(1) }, { name: 'JSONFormatElements', id: 0xfb09, kind: F(1) },
+  { name: 'Base64Decode', id: 0xf903, kind: V(1, 2) }, { name: 'Furigana', id: 0xf904, kind: V(1, 2) },
+  { name: 'SortValues', id: 0xf905, kind: V(1, 3) }, { name: 'UniqueValues', id: 0xf906, kind: V(1, 3) },
+  { name: 'JSONSetElement', id: 0xf907, kind: V(2) }, { name: 'HexDecode', id: 0xf908, kind: V(1, 2) },
+  { name: 'GetSensor', id: 0xf909, kind: V(1, 3) }, { name: 'ComputeModel', id: 0xf90a, kind: V(3) },
+  { name: 'GetEmbeddingAsFile', id: 0xf90b, kind: V(1, 2) }, { name: 'ExecuteSQLe', id: 0xf90c, kind: V(3) },
+  { name: 'JSONUniqueValues', id: 0xf90d, kind: V(2) }, { name: 'JSONRemoveValues', id: 0xf90e, kind: V(3) },
+  { name: 'GetRecordIDsFromFoundSet', id: 0xf910, kind: F(1) },
+  // Two-byte functions: 0xfb (1-arg)
+  { name: 'GetAsURLEncoded', id: 0xfb00, kind: F(1) }, { name: 'GetFieldName', id: 0xfb01, kind: F(1) },
+  { name: 'Code', id: 0xfb02, kind: F(1) }, { name: 'Char', id: 0xfb03, kind: F(1) },
+  { name: 'GetWidth', id: 0xfb04, kind: F(1) }, { name: 'GetHeight', id: 0xfb05, kind: F(1) },
+  { name: 'VerifyContainer', id: 0xfb06, kind: F(1) }, { name: 'Base64Encode', id: 0xfb07, kind: F(1) },
+  { name: 'GetAVPlayerAttribute', id: 0xfb08, kind: F(1) }, { name: 'JSONFormatElements', id: 0xfb09, kind: F(1) },
+  { name: 'HexEncode', id: 0xfb0a, kind: F(1) }, { name: 'GetModelAttributes', id: 0xfb0b, kind: F(1) },
+  { name: 'GetLayoutObjectOwnerInfo', id: 0xfb0c, kind: F(1) }, { name: 'GetAddonInfo', id: 0xfb0d, kind: F(1) },
+  { name: 'FindPersistentData', id: 0xfb0e, kind: F(1) }, { name: 'ReadQRCode', id: 0xfb0f, kind: F(1) },
+  { name: 'GetBaseTableName', id: 0xfb10, kind: F(1) }, { name: 'GetEmbeddingAsText', id: 0xfb11, kind: F(1) },
+  { name: 'GetTokenCount', id: 0xfb12, kind: F(1) }, { name: 'GetLayoutSchemaAsJSON', id: 0xfb13, kind: F(1) },
+  // Two-byte functions: 0xfc (2-arg)
   { name: 'GetContainerAttribute', id: 0xfc00, kind: F(2) }, { name: 'JSONGetElement', id: 0xfc01, kind: F(2) },
   { name: 'JSONDeleteElement', id: 0xfc02, kind: F(2) }, { name: 'JSONListKeys', id: 0xfc03, kind: F(2) },
   { name: 'JSONListValues', id: 0xfc04, kind: F(2) }, { name: 'CryptDigest', id: 0xfc05, kind: F(2) },
   { name: 'Base64EncodeRFC', id: 0xfc06, kind: F(2) }, { name: 'TextDecode', id: 0xfc07, kind: F(2) },
+  { name: 'CryptEncrypt', id: 0xfc08, kind: F(2) }, { name: 'CryptDecrypt', id: 0xfc09, kind: F(2) },
+  { name: 'CryptEncryptBase64', id: 0xfc0a, kind: F(2) }, { name: 'CryptDecryptBase64', id: 0xfc0b, kind: F(2) },
   { name: 'ConvertFromFileMakerPath', id: 0xfc0c, kind: F(2) }, { name: 'ConvertToFileMakerPath', id: 0xfc0d, kind: F(2) },
-  { name: 'JSONGetElementType', id: 0xfc0e, kind: F(2) }, { name: 'CosineSimilarity', id: 0xfc10, kind: F(2) },
-  { name: 'GetTableDDL', id: 0xfc12, kind: V(1, 2) }, { name: 'GetThumbnail', id: 0xfd00, kind: F(3) },
-  { name: 'TextEncode', id: 0xfd02, kind: F(3) }, { name: 'GetEmbedding', id: 0xfd04, kind: F(3) },
+  { name: 'JSONGetElementType', id: 0xfc0e, kind: F(2) }, { name: 'GetLiveText', id: 0xfc0f, kind: F(2) },
+  { name: 'CosineSimilarity', id: 0xfc10, kind: F(2) }, { name: 'GetLiveTextAsJSON', id: 0xfc11, kind: F(2) },
+  { name: 'GetTableDDL', id: 0xfc12, kind: V(1, 2) }, { name: 'MLRegressionPredict', id: 0xfc13, kind: F(2) },
+  { name: 'GetRagSpaceInfo', id: 0xfc14, kind: F(2) },
+  // Two-byte functions: 0xfd (3-arg)
+  { name: 'GetThumbnail', id: 0xfd00, kind: F(3) }, { name: 'CryptAuthCode', id: 0xfd01, kind: F(3) },
+  { name: 'TextEncode', id: 0xfd02, kind: F(3) }, { name: 'JSONMakeArray', id: 0xfd03, kind: F(3) },
+  { name: 'GetEmbedding', id: 0xfd04, kind: F(3) }, { name: 'JSONValueExists', id: 0xfd05, kind: F(3) },
+  { name: 'JSONValueCount', id: 0xfd06, kind: F(3) }, { name: 'JSONAnyValuesExist', id: 0xfd07, kind: F(3) },
+  // Two-byte functions: 0xfe (4-arg)
+  { name: 'CryptGenerateSignature', id: 0xfe00, kind: F(4) }, { name: 'CryptVerifySignature', id: 0xfe01, kind: F(4) },
+  { name: 'SetPersistentData', id: 0xfe02, kind: F(4) }, { name: 'GetPersistentData', id: 0xfe03, kind: F(4) },
 ];
 
 /** Zero-argument names written bare (constants and argument-less functions). */
 const CONSTANT_SPECS: readonly { readonly name: string; readonly id: number }[] = [
-  { name: 'Random', id: 0x31 },
+  { name: 'Random', id: 0x31 }, { name: 'Pi', id: 0x97 },
   { name: 'Plain', id: 0xaa }, { name: 'Bold', id: 0xab }, { name: 'Italic', id: 0xac }, { name: 'Underline', id: 0xad },
   { name: 'Condense', id: 0xae }, { name: 'Extend', id: 0xaf }, { name: 'Strikethrough', id: 0xb0 }, { name: 'SmallCaps', id: 0xb1 },
   { name: 'Superscript', id: 0xb2 }, { name: 'Subscript', id: 0xb3 }, { name: 'Uppercase', id: 0xb4 }, { name: 'Lowercase', id: 0xb5 },
   { name: 'Titlecase', id: 0xb6 }, { name: 'WordUnderline', id: 0xb7 }, { name: 'DoubleUnderline', id: 0xb8 }, { name: 'AllStyles', id: 0xb9 },
+  { name: 'Lower', id: 0xbc }, { name: 'Higher', id: 0xbd },
+  { name: 'Roman', id: 0xbe }, { name: 'Greek', id: 0xbf }, { name: 'Cyrillic', id: 0xc0 }, { name: 'CentralEurope', id: 0xc1 },
+  { name: 'ShiftJIS', id: 0xc2 }, { name: 'TraditionalChinese', id: 0xc3 }, { name: 'SimplifiedChinese', id: 0xc4 },
+  { name: 'OEM', id: 0xc5 }, { name: 'Symbol', id: 0xc6 }, { name: 'Other', id: 0xc7 }, { name: 'HighlightYellow', id: 0xc8 },
+  { name: 'LunarDate', id: 0xe9 }, { name: 'SolarDate', id: 0xea },
   { name: 'Self', id: 0xfa00 }, { name: 'JSONString', id: 0xfa01 }, { name: 'JSONNumber', id: 0xfa02 }, { name: 'JSONObject', id: 0xfa03 },
   { name: 'JSONArray', id: 0xfa04 }, { name: 'JSONBoolean', id: 0xfa05 }, { name: 'JSONNull', id: 0xfa06 }, { name: 'JSONRaw', id: 0xfa07 },
-  { name: 'PosixPath', id: 0xfa08 }, { name: 'URLPath', id: 0xfa09 }, { name: 'WinPath', id: 0xfa0a },
+  { name: 'PosixPath', id: 0xfa08 }, { name: 'URLPath', id: 0xfa09 }, { name: 'WinPath', id: 0xfa0a }, { name: 'LayoutObjectUUID', id: 0xfa0b },
 ];
 
-/** FileMaker functions the decoder has no token id for yet: refused as unsupported (not as unknown names). */
+/** FileMaker 22+ functions whose token ids are not present in FMS 21.1.1 yet. */
 const UNMAPPED_FILEMAKER_FUNCTIONS = new Set(
-  [
-    'Average', 'Truncate', 'Exp', 'Sqrt', 'Ln', 'Lg', 'SetPrecision', 'Last', 'GetRepetition', 'Variance', 'VarianceP', 'StDevP',
-    'Lookup', 'LookupNext', 'Pi', 'Atan', 'Sin', 'Cos', 'Tan', 'Asin', 'Acos', 'Degrees', 'Radians', 'Factorial', 'Combination',
-    'FV', 'NPV', 'PMT', 'PV', 'Hiragana', 'Katakana', 'KanaHankaku', 'KanaZenkaku', 'RomanHankaku', 'RomanZenkaku',
-    'Location', 'LocationValues', 'RangeEmpty', 'TextColorRemove', 'TextFontRemove', 'TextFont', 'TextSizeRemove',
-    'JSONMakeArray', 'GetSensor', 'GetLiveText', 'ReadQRCode', 'CryptAuthCode', 'CryptDecrypt', 'CryptEncrypt',
-    'CryptDecryptBase64', 'CryptEncryptBase64', 'CryptGenerateSignature', 'CryptVerifySignature', 'GetModelAttributes',
-    'GetTextFromPDF', 'GetFieldsOnLayout', 'GetTokenCount', 'GetRAGSpaceInfo',
-  ].map((n) => n.toLowerCase()),
+  ['GetTextFromPDF', 'GetFieldsOnLayout'].map((n) => n.toLowerCase()),
 );
 
-/** Owners of plug-in / design functions in calc.ts EXTERNAL (with their index range), searched by decoding on first use. */
-const EXTERNAL_OWNERS: readonly (readonly [string, number])[] = [['FMDR', 0xff], ['MBSP', 0xff], ['GyBE', 0x1fff], ['AUDI', 0xff], ['3MLR', 0xffff]];
+/** Owners of plug-in / design / mobile functions in calc.ts EXTERNAL (with their index range), searched by decoding on first use. */
+const EXTERNAL_OWNERS: readonly (readonly [string, number])[] = [['FMDR', 0xff], ['FMMB', 0x0f], ['MBSP', 0xff], ['GyBE', 0x1fff], ['AUDI', 0xff], ['3MLR', 0xffff]];
 
 const opBytes = (id: number): Buffer => (id > 0xff ? Buffer.of(id >> 8, id & 0xff) : Buffer.of(id));
 
@@ -230,6 +279,8 @@ for (let id = 0; id < 256; id++) {
   const n = getParameterName(id);
   if (n) GET_PARAMS.set(n.toLowerCase(), id);
 }
+// Legacy FileMaker alias for Get ( LastErrorDetail ) (0x29).
+GET_PARAMS.set('lastodbcerror', 0x29);
 
 let externalCache: Map<string, { name: string; owner: string; index: number }> | undefined;
 function externalFunction(lowerName: string): { name: string; owner: string; index: number } | undefined {
@@ -313,10 +364,10 @@ function encodeCalcText(value: string, what: string): Buffer {
   }
 }
 
-/** `13 n text 00`: n is the character count, one byte below 128, else two bytes with the top bit set. */
+/** `13 n text 00`: n is the UTF-16 code-unit count, one byte below 128, else two bytes with the top bit set. */
 function encodeStringToken(value: string): Buffer {
   const encoded = encodeCalcText(value, 'text constant');
-  const n = encoded.length;
+  const n = value.length;
   if (n > 0x7fff) throw new CalcCompileError('unsupported-calc-string-length', `text constant exceeds ${0x7fff} characters`);
   const len = n < 0x80 ? Buffer.of(n) : Buffer.of(0x80 | (n >> 8), n & 0xff);
   return Buffer.concat([Buffer.of(0x13), len, encoded, Buffer.of(0x00)]);
@@ -325,10 +376,10 @@ function encodeStringToken(value: string): Buffer {
 /** `1a n name` ($variable) or `0b n name 00 00` (Let / While name). */
 function encodeNameToken(op: 0x1a | 0x0b, name: string): Buffer {
   const encoded = encodeCalcText(name, `variable name "${name}"`);
-  if (encoded.length === 0 || encoded.length > 255) {
+  if (name.length === 0 || name.length > 255) {
     throw new CalcCompileError('invalid-calc-variable', `variable name "${name}" must be 1..255 characters`);
   }
-  return Buffer.concat([Buffer.of(op, encoded.length), encoded, op === 0x0b ? Buffer.of(0, 0) : Buffer.alloc(0)]);
+  return Buffer.concat([Buffer.of(op, name.length), encoded, op === 0x0b ? Buffer.of(0, 0) : Buffer.alloc(0)]);
 }
 
 /** Splits a number literal into integer and fraction digits (exponents expanded); limits match decodeNumber. */
@@ -504,7 +555,7 @@ class Resolver {
       case 'num': {
         if (n === TRUE_NODE) return { t: 'const', id: 0x22 };
         if (n === FALSE_NODE) return { t: 'const', id: 0x23 };
-        if (n === PI_NODE) throw new CalcCompileError('unsupported-calc-function', 'function "Pi" has no known token id');
+        if (n === PI_NODE) return { t: 'const', id: 0x97 };
         const text = n.raw ?? (n.exact !== undefined ? n.exact.toString() : String(n.value));
         return { t: 'num', ...normalizeNumber(text) };
       }
@@ -738,11 +789,13 @@ function emitK6(ir: Ir): Buffer {
       const op = opBytes(fn.id);
       const n = ir.args.length;
       switch (fn.kind.t) {
-        case 'fixed':
+        case 'fixed': {
+          const ordered = fn.reverseK6 ? [...ir.args].reverse() : ir.args;
           return Buffer.concat([
             op,
-            ...ir.args.map((a, i) => (fn.aggregate === true || (fn.aggregate === 'first' && i === 0) ? emitAggArgK6(a) : emitK6(a))),
+            ...ordered.map((a, i) => (fn.aggregate === true || (fn.aggregate === 'first' && i === 0) ? emitAggArgK6(a) : emitK6(a))),
           ]);
+        }
         case 'if':
           return Buffer.concat([op, ...ir.args.map(emitK6), n === 2 ? Buffer.of(0x00) : Buffer.alloc(0)]);
         case 'case': {
@@ -1154,9 +1207,24 @@ function handleSetFieldCalculation(rawOp: DesignExtensionOperation, ctx: DesignP
       ctx.fail('unsupported', 'cannot-convert-normal-to-calc', `field "${existing.name}" is not a calculation field`);
     }
     if (op.name !== undefined && op.name !== existing.name) {
-      ctx.fail('unsupported', 'unsupported-calc-rename', `set_field_calculation does not rename field "${existing.name}"`);
+      if (typeof op.name !== 'string' || op.name.trim().length === 0 || op.name.length > 64 || op.name.trim() !== op.name) {
+        ctx.fail('validation-error', 'invalid-field-name', 'calculation field name must be 1..64 trimmed characters');
+      }
+      for (const f of table.fields.values()) {
+        if (f.id !== fieldId && f.name.toLowerCase() === op.name.toLowerCase()) {
+          ctx.fail('conflict', 'duplicate-field-name', `field "${op.name}" already exists on table "${table.name}"`);
+        }
+      }
+      try {
+        encodeText(op.name);
+        catalogCollationWeights(op.name);
+      } catch (err) {
+        ctx.fail('unsupported', 'unsupported-catalog-name-characters', err instanceof Error ? err.message : 'unsupported field name');
+      }
+      fieldName = op.name;
+    } else {
+      fieldName = existing.name;
     }
-    fieldName = existing.name;
     if (!Object.hasOwn(RESULT_TYPE_CODES, existing.type)) {
       ctx.fail('unsupported', 'unsupported-calc-result-type', `existing calculation result type "${existing.type}" is not supported`);
     }
@@ -1285,9 +1353,21 @@ function handleSetFieldCalculation(rawOp: DesignExtensionOperation, ctx: DesignP
       { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), Fp], key: { kind: 'kv', key: 31875, wide: true }, data: ctx.timestampBytes },
       { op: 'put', path: [T, Buffer.of(3), Buffer.of(1)], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(table.fieldCatalogModCount) },
     );
-    if (previousType !== undefined && previousType !== resultType) {
-      // The typed field-name index key starts with (kind, type tag): move the entry to the new tag.
-      const oldTag = RESULT_TYPE_CODES[previousType] * 4;
+    const existing = table.fields.get(fieldId)!;
+    const renamed = existing.name !== fieldName;
+    const typeChanged = previousType !== undefined && previousType !== resultType;
+    if (renamed) {
+      const oldCw = catalogCollationWeights(existing.name);
+      const newCw = catalogCollationWeights(fieldName);
+      edits.push(
+        { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), Fp], key: { kind: 'kv', key: 16 }, data: encodeText(fieldName) },
+        { op: 'delete', path: [T, Buffer.of(3), Buffer.of(1), Buffer.of(1)], key: { kind: 'kvlong', key: Buffer.concat([oldCw, Buffer.of(0, 0, 0)]) } },
+        { op: 'put', path: [T, Buffer.of(3), Buffer.of(1), Buffer.of(1)], key: { kind: 'kvlong', key: Buffer.concat([newCw, Buffer.of(0, 0, 0)]) }, data: SF },
+      );
+    }
+    if (renamed || typeChanged) {
+      // The typed field-name index key starts with (kind, type tag) followed by collation weights.
+      const oldTag = RESULT_TYPE_CODES[previousType ?? resultType] * 4;
       let oldKey: Buffer | undefined;
       try {
         for (const e of readNode(ctx.db, tableId, 3, 1, 6)?.kvLong ?? []) {
@@ -1299,14 +1379,16 @@ function handleSetFieldCalculation(rawOp: DesignExtensionOperation, ctx: DesignP
       } catch {
         oldKey = undefined;
       }
-      oldKey ??= Buffer.concat([Buffer.of(2, oldTag), catalogCollationWeights(fieldName), Buffer.of(0, 0)]);
-      const newKey = Buffer.concat([Buffer.of(2, typeTag | (oldKey[1] & 0x03)), oldKey.subarray(2)]);
+      const oldCw = catalogCollationWeights(existing.name);
+      const newCw = catalogCollationWeights(fieldName);
+      oldKey ??= Buffer.concat([Buffer.of(2, oldTag), oldCw, Buffer.of(0, 0)]);
+      const newKey = Buffer.concat([Buffer.of(2, typeTag | (oldKey[1] & 0x03)), newCw, Buffer.of(0, 0)]);
       edits.push(
         { op: 'delete', path: fieldIndexPath, key: { kind: 'kvlong', key: oldKey } },
         { op: 'put', path: fieldIndexPath, key: { kind: 'kvlong', key: newKey }, data: SF },
       );
     }
-    const existing = table.fields.get(fieldId)!;
+    existing.name = fieldName;
     existing.k2 = k2;
     existing.type = resultType;
   }

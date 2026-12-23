@@ -155,6 +155,7 @@ export class FmsODataDdlClient {
           headers,
           ca,
           minVersion: 'TLSv1.2',
+          maxVersion: 'TLSv1.2',
           rejectUnauthorized: !insecureAllowed,
           timeout: this.config.limits.operationTimeoutMs,
         },

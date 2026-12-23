@@ -10,8 +10,9 @@ import { publishTwoPhase } from '../client-api/read-adapter.ts';
 import type { ReadRequestContext } from '../client-api/read-adapter.ts';
 import { executeDesignWrite } from '../client-api/design-write.ts';
 import { isRemoteBinding } from '../client-api/source.ts';
-import { executeClientWrite } from '../client-api/write.ts';
-import { designAdmission } from '../auth/presentation-policy.ts';
+import { executeClientWrite, executeContainerWrite } from '../client-api/write.ts';
+import { authorizeContainerRead } from '../read/service.ts';
+import { designAdmission, presentationAccess } from '../auth/presentation-policy.ts';
 import { executeRemoteHttpDesignWrite } from '../fms-http/design-write.ts';
 import {
   odataCreateRecord,
@@ -793,16 +794,98 @@ export class AgentRouter {
               return send(200, buf);
             }
             if (MUTATE_NAMES.has(p.name)) {
-              const op = p.name === 'create_record' ? 'create' : p.name === 'update_record' ? 'update' : 'delete';
               const def = MUTATE_TOOL_DEFS.find((t) => t.name === p.name)!;
               const allowedKeys = Object.keys((def.inputSchema.properties as Record<string, unknown>) ?? {});
-              const extra = Object.keys(args as Record<string, unknown>).filter((k) => !allowedKeys.includes(k));
+              const rawArgs = args as Record<string, unknown>;
+              const extra = Object.keys(rawArgs).filter((k) => !allowedKeys.includes(k));
               if (extra.length) throw new ClientError(400, 'invalid-request', `unexpected argument ${extra[0]}`);
               const cancel = cancellation(this.s.config.limits.requestMs);
               releaseLease();
-              const data = await executeClientWrite(this.s, binding, op, args as Record<string, unknown>, ctx, cancel, drop);
+              let data: { generation: number } & Record<string, unknown>;
+              if (p.name === 'upload_container') {
+                const tableId = Number(rawArgs.tableId);
+                const recordId = Number(rawArgs.recordId);
+                const fieldId = Number(rawArgs.fieldId);
+                const repetition = rawArgs.repetition !== undefined ? Number(rawArgs.repetition) : 1;
+                if (!Number.isInteger(tableId) || !Number.isInteger(recordId) || !Number.isInteger(fieldId) || !Number.isInteger(repetition) || repetition < 1) {
+                  throw new ClientError(400, 'invalid-request', 'tableId, recordId, fieldId, and repetition must be positive integers');
+                }
+                const clear = rawArgs.clear === true;
+                let payload: { filename: string; mime: string; bytes: Uint8Array } | null = null;
+                if (!clear) {
+                  if (typeof rawArgs.base64 !== 'string' || typeof rawArgs.filename !== 'string' || !rawArgs.filename.trim()) {
+                    throw new ClientError(400, 'invalid-request', 'upload_container requires filename and base64 (or clear: true)');
+                  }
+                  const bytes = Buffer.from(rawArgs.base64, 'base64');
+                  const mime = typeof rawArgs.mime === 'string' && rawArgs.mime.trim() ? rawArgs.mime.trim() : 'application/octet-stream';
+                  payload = { filename: rawArgs.filename.trim(), mime, bytes };
+                }
+                data = await executeContainerWrite(
+                  this.s,
+                  binding,
+                  {
+                    tableId,
+                    recordId,
+                    fieldId,
+                    repetition,
+                    ...(rawArgs.layoutId !== undefined ? { layoutId: Number(rawArgs.layoutId) } : {}),
+                    payload,
+                  },
+                  ctx,
+                  cancel,
+                  drop,
+                );
+              } else {
+                const op = p.name === 'create_record' ? 'create' : p.name === 'update_record' ? 'update' : 'delete';
+                data = (await executeClientWrite(this.s, binding, op, rawArgs, ctx, cancel, drop)) as { generation: number } & Record<string, unknown>;
+              }
               const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: data.generation, data };
               const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              return send(200, buf);
+            }
+            if (p.name === 'read_container') {
+              readAuthorized(this.s, binding.principal, ctx);
+              const rawArgs = args as Record<string, unknown>;
+              const tableId = Number(rawArgs.tableId);
+              const recordId = Number(rawArgs.recordId);
+              const fieldId = Number(rawArgs.fieldId);
+              const repetition = rawArgs.repetition !== undefined ? Number(rawArgs.repetition) : 1;
+              if (!Number.isInteger(tableId) || !Number.isInteger(recordId) || !Number.isInteger(fieldId) || !Number.isInteger(repetition) || repetition < 1) {
+                throw new ClientError(400, 'invalid-request', 'tableId, recordId, fieldId, and repetition must be positive integers');
+              }
+              const adm = presentationAccess(lease.snapshot, binding.principal);
+              if (!adm.ok) throw new ClientError(adm.status === 410 ? 409 : 403, adm.status === 410 ? 'stale-session' : 'forbidden', 'Container read is not permitted');
+              const containerField = lease.snapshot.catalog().tables.find((t) => t.id === tableId)?.fields.find((x) => x.id === fieldId);
+              if (lease.snapshot.prepareTable && !containerField?.global) await lease.snapshot.prepareTable(tableId);
+              const decision = authorizeContainerRead(lease.snapshot, adm.access, tableId, recordId, fieldId, {
+                repetition,
+                cancellation: cancellation(this.s.config.limits.requestMs),
+              });
+              if (!decision.ok) throw new ClientError(decision.status === 403 ? 403 : 404, decision.status === 403 ? 'forbidden' : 'not-found', 'Container content not found');
+              const payload = lease.snapshot.fetchContainerPayload
+                ? await lease.snapshot.fetchContainerPayload(tableId, decision.blobId, { download: true })
+                : lease.snapshot.readContainerPayload?.(tableId, decision.blobId, { download: true });
+              const asset = payload
+                ? undefined
+                : lease.snapshot.fetchContainerBlob
+                  ? await lease.snapshot.fetchContainerBlob(tableId, decision.blobId)
+                  : lease.snapshot.readContainerBlob?.(tableId, decision.blobId);
+              const bytes = payload ? Buffer.from(payload.data) : asset ? Buffer.from(asset.data) : undefined;
+              if (!bytes) throw new ClientError(404, 'not-found', 'Container content not found');
+              const data = {
+                tableId,
+                recordId,
+                fieldId,
+                repetition,
+                filename: payload?.filename ?? undefined,
+                contentType: payload?.contentType ?? asset?.contentType ?? 'application/octet-stream',
+                sizeBytes: bytes.length,
+                base64: bytes.toString('base64'),
+              };
+              const result = { apiVersion: API_VERSION, requestId: ctx.requestId, generation: lease.snapshot.generation.seq, data };
+              const buf = Buffer.from(json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: json(result) }], structuredContent: result, isError: false } }), 'utf8');
+              if (buf.length > this.s.config.client.maxResponseBytes) throw new ClientError(429, 'resource-limit', `Container payload exceeds ${this.s.config.client.maxResponseBytes} bytes`);
+              confirmBeforePublish(this.s, lease.snapshot, drop, binding);
               return send(200, buf);
             }
             readAuthorized(this.s, binding.principal, ctx);

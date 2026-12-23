@@ -449,7 +449,7 @@ function plannedChildLeaves(ctx: DesignPlanningContext, childPath: readonly Buff
  * `key` holding k0 = u32 total length and parts 1..n (<= 255 bytes as kv, otherwise segment).
  *
  * Only leaf puts and leaf deletes are emitted, and no delete ever targets a leaf that is also put here, so the result
- * is the same whether edits apply in order (mutateCatalog) or puts-before-deletes (the fms-wire executor). Stale
+ * is the same whether edits apply in order (mutateCatalog) or puts-before-deletes. Stale
  * storage of the other form, opposite-kind parts and surplus parts are removed leaf by leaf.
  */
 export function emitTextOrLong(
@@ -1612,13 +1612,29 @@ function rebuildReachability(ctx: DesignPlanningContext, sources: Iterable<numbe
       }
     }
     const path = [P3, P17, P1, b(8), encodeToSeg(src)];
-    const existing = plannedDataSet(ctx, path, hdr?.child(src)?.data ?? []);
-    const wanted = new Set([...firstHop].map(([dst, rel]) => Buffer.concat([encodeToSeg(dst), encodeSerialKey(rel)]).toString('hex')));
-    for (const hex of existing) {
-      if (!wanted.has(hex)) ctx.edits.push({ op: 'delete', path, key: { kind: 'data', matchData: Buffer.from(hex, 'hex') } });
+    const existingNode = hdr?.child(src);
+    const existingMap = new Map<string, string>();
+    for (const d of existingNode?.data ?? []) {
+      if (d.length > 3) existingMap.set(Buffer.from(d.subarray(0, 3)).toString('hex'), Buffer.from(d.subarray(3)).toString('hex'));
     }
-    for (const hex of wanted) {
-      if (!existing.has(hex)) ctx.edits.push({ op: 'put', path, key: { kind: 'data', matchData: Buffer.from(hex, 'hex') }, data: Buffer.from(hex, 'hex') });
+    for (const e of existingNode?.kvLong ?? []) {
+      existingMap.set(Buffer.from(e.key).toString('hex'), Buffer.from(e.data).toString('hex'));
+    }
+    const wantedMap = new Map<string, { dstSeg: Buffer; hopSer: Buffer }>();
+    for (const [dst, rel] of firstHop) {
+      const dstSeg = encodeToSeg(dst);
+      const hopSer = encodeSerialKey(rel);
+      wantedMap.set(dstSeg.toString('hex'), { dstSeg, hopSer });
+    }
+    for (const dstHex of existingMap.keys()) {
+      if (!wantedMap.has(dstHex)) {
+        ctx.edits.push({ op: 'delete', path, key: { kind: 'kvlong', key: Buffer.from(dstHex, 'hex') } });
+      }
+    }
+    for (const [dstHex, { dstSeg, hopSer }] of wantedMap) {
+      if (existingMap.get(dstHex) !== hopSer.toString('hex')) {
+        ctx.edits.push({ op: 'put', path, key: { kind: 'kvlong', key: dstSeg }, data: hopSer });
+      }
     }
   }
 }
@@ -1626,13 +1642,12 @@ function rebuildReachability(ctx: DesignPlanningContext, sources: Iterable<numbe
 function deleteRelationshipCore(ctx: DesignPlanningContext, relId: number): void {
   const rel = ctx.relationships.get(relId)!;
   const before = new Set([...componentOf(ctx, rel.leftOccurrenceId), ...componentOf(ctx, rel.rightOccurrenceId)]);
-  const SR = encodeSerialKey(relId);
   const leftSeg = encodeToSeg(rel.leftOccurrenceId);
   const rightSeg = encodeToSeg(rel.rightOccurrenceId);
   ctx.edits.push(
     { op: 'delete', path: relPath(relId), key: { kind: 'subtree' } },
-    { op: 'delete', path: [P3, P17, P5, leftSeg, P251], key: { kind: 'data', matchData: Buffer.concat([rightSeg, SR]) } },
-    { op: 'delete', path: [P3, P17, P5, rightSeg, P251], key: { kind: 'data', matchData: Buffer.concat([leftSeg, SR]) } },
+    { op: 'delete', path: [P3, P17, P5, leftSeg, P251], key: { kind: 'kvlong', key: rightSeg } },
+    { op: 'delete', path: [P3, P17, P5, rightSeg, P251], key: { kind: 'kvlong', key: leftSeg } },
   );
   for (const id of [rel.leftOccurrenceId, rel.rightOccurrenceId]) {
     const o = ctx.occurrences.get(id);

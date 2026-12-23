@@ -429,7 +429,7 @@ const TRIGGER_EVENTS: Record<number, string> = {
   1: 'OnObjectEnter', 2: 'OnObjectExit', 3: 'OnObjectModify', 4: 'OnObjectSave', 5: 'OnObjectKeystroke',
   6: 'OnObjectValidate', 7: 'OnPanelSwitch', 8: 'OnObjectAVPlayerChange',
   0x65: 'OnLayoutEnter', 0x66: 'OnLayoutKeystroke', 0x67: 'OnRecordLoad', 0x68: 'OnRecordCommit', 0x69: 'OnRecordRevert',
-  0x6a: 'OnModeEnter', 0x6b: 'OnModeExit', 0x6d: 'OnLayoutExit',
+  0x6a: 'OnModeEnter', 0x6b: 'OnModeExit', 0x6c: 'OnViewChange', 0x6d: 'OnLayoutExit',
 };
 
 /**

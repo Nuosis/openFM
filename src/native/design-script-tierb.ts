@@ -218,6 +218,29 @@ export type TierBScriptStepSpec =
     })
   | (B & { readonly type: 'configure_prompt_template'; readonly templateNameFormula: string; readonly sqlPromptFormula?: string; readonly naturalLanguagePromptFormula?: string; readonly requestType?: 'sqlQuery' })
   | (B & { readonly type: 'send_event' | 'perform_applescript' | 'speak'; readonly textFormula: string })
+  // Remaining FileMaker Pro 21/22 steps (full 216/216 step catalog parity)
+  | (B & PathOpt & { readonly type: 'import_records' | 'export_records'; readonly noDialog?: boolean; readonly format?: string; readonly createFolders?: boolean })
+  | (B & PathOpt & { readonly type: 'save_records_as_snapshot_link' | 'save_a_copy_as_add_on_package' | 'convert_file' | 'save_records_as_jsonl' | 'create_pdf'; readonly noDialog?: boolean; readonly createFolders?: boolean })
+  | (B & PathOpt & { readonly type: 'print_pdf' | 'append_pdf' | 'open_pdf'; readonly noDialog?: boolean })
+  | (B & OptField & PathOpt & { readonly type: 'install_plug_in_file' | 'insert_audio_video' })
+  | (B & OptField & { readonly type: 'insert_from_device'; readonly source?: 'music' | 'photoLibrary' | 'camera' | 'videoCamera' | 'microphone' | 'barcode' | 'signature' })
+  | (B & { readonly type: 'set_multi_user'; readonly mode?: 'on' | 'onHidden' | 'off' })
+  | (B & { readonly type: 'enable_touch_keyboard'; readonly mode?: 'on' | 'off' | 'toggle' })
+  | (B & { readonly type: 'send_dde_execute'; readonly serviceFormula?: string; readonly topicFormula?: string; readonly commandsFormula?: string })
+  | (B & { readonly type: 'dial_phone'; readonly noDialog?: boolean; readonly numberFormula?: string })
+  | (B & OptField & { readonly type: 'avplayer_play'; readonly urlFormula?: string; readonly presentation?: 'fullScreen' | 'embedded' | 'audioOnly' })
+  | (B & { readonly type: 'avplayer_set_playback_state'; readonly state?: 'stopped' | 'playing' | 'paused' })
+  | (B & { readonly type: 'avplayer_set_options'; readonly presentation?: 'fullScreen' | 'embedded' | 'audioOnly'; readonly positionFormula?: string; readonly startOffsetFormula?: string; readonly endOffsetFormula?: string })
+  | (B & { readonly type: 'configure_region_monitor_script'; readonly monitor?: 'iBeacon' | 'geofence'; readonly nameFormula?: string; readonly scriptId?: IdOrHandle; readonly parameterFormula?: string })
+  | (B & { readonly type: 'configure_local_notification'; readonly action?: 'queue' | 'clear'; readonly nameFormula?: string; readonly scriptId?: IdOrHandle; readonly titleFormula?: string; readonly bodyFormula?: string; readonly delayFormula?: string })
+  | (B & { readonly type: 'configure_nfc_reading'; readonly action?: 'read' | 'cancel'; readonly scriptId?: IdOrHandle; readonly parameterFormula?: string; readonly timeoutFormula?: string })
+  | (B & OptField & { readonly type: 'configure_machine_learning_model'; readonly operation?: 'vision' | 'general' | 'unload'; readonly nameFormula?: string })
+  | (B & ResultTarget & { readonly type: 'fine_tune_model'; readonly accountNameFormula?: string; readonly baseModelFormula?: string; readonly trainingDataFormula?: string })
+  | (B & ResultTarget & { readonly type: 'perform_sql_query_by_natural_language'; readonly accountNameFormula?: string; readonly modelFormula?: string; readonly promptFormula?: string; readonly tablesFormula?: string; readonly templateNameFormula?: string })
+  | (B & { readonly type: 'configure_regression_model'; readonly operation?: 'train' | 'unload'; readonly nameFormula?: string })
+  | (B & { readonly type: 'configure_rag_account'; readonly accountNameFormula?: string; readonly endpointFormula?: string; readonly apiKeyFormula?: string })
+  | (B & ResultTarget & { readonly type: 'configure_persistent_data'; readonly action?: 'set' | 'get' | 'clear'; readonly keyFormula?: string; readonly valueFormula?: string })
+  | (B & OptField & { readonly type: 'insert_image_caption' | 'insert_image_captions_in_found_set'; readonly accountNameFormula?: string; readonly modelFormula?: string; readonly promptFormula?: string; readonly inputOccurrenceId?: IdOrHandle; readonly inputFieldId?: IdOrHandle })
   // Catalog-driven simple steps and the escape hatch
   | (B & { readonly type: SimpleTierBType })
   | (B & {
@@ -378,6 +401,37 @@ const STRUCTURED: Record<string, readonly [number, Evidence]> = {
   perform_semantic_find: [218, 'reader'],
   perform_rag_action: [219, 'reader'],
   generate_response_from_model: [220, 'reader'],
+  import_records: [35, 'reader'],
+  export_records: [36, 'reader'],
+  send_dde_execute: [64, 'inferred'],
+  dial_phone: [65, 'inferred'],
+  set_multi_user: [84, 'inferred'],
+  save_a_copy_as_add_on_package: [96, 'inferred'],
+  convert_file: [139, 'inferred'],
+  save_records_as_snapshot_link: [152, 'reader'],
+  install_plug_in_file: [157, 'reader'],
+  insert_audio_video: [159, 'inferred'],
+  insert_from_device: [161, 'inferred'],
+  enable_touch_keyboard: [174, 'inferred'],
+  avplayer_play: [177, 'inferred'],
+  avplayer_set_playback_state: [178, 'inferred'],
+  avplayer_set_options: [179, 'inferred'],
+  configure_region_monitor_script: [185, 'inferred'],
+  configure_local_notification: [187, 'inferred'],
+  configure_nfc_reading: [201, 'inferred'],
+  configure_machine_learning_model: [202, 'inferred'],
+  fine_tune_model: [213, 'inferred'],
+  perform_sql_query_by_natural_language: [214, 'inferred'],
+  configure_regression_model: [222, 'inferred'],
+  save_records_as_jsonl: [225, 'inferred'],
+  configure_rag_account: [227, 'inferred'],
+  configure_persistent_data: [238, 'inferred'],
+  insert_image_captions_in_found_set: [240, 'inferred'],
+  insert_image_caption: [241, 'inferred'],
+  print_pdf: [242, 'inferred'],
+  create_pdf: [243, 'inferred'],
+  append_pdf: [244, 'inferred'],
+  open_pdf: [246, 'inferred'],
   perform_find_by_natural_language: [221, 'reader'],
   configure_prompt_template: [226, 'reader'],
   send_event: [57, 'inferred'],
@@ -507,26 +561,31 @@ function pathListBytes(k: TierBKit, entries: readonly string[]): Buffer {
   const parts: Buffer[] = [u32be(entries.length)];
   for (const e of entries) {
     if (typeof e !== 'string' || e.length === 0) bad(k, 'path entries must be non-empty strings');
-    if (e.includes('/')) {
-      k.ctx.fail(
-        'unsupported',
-        'unsupported-file-path-folder',
-        `${k.label}: "${e}" has a folder component; folder separators need SCSU text the writer does not emit (use a $variable path)`,
-      );
-    }
     const m = /^([a-z]+):(.+)$/.exec(e);
     const kind = m && !e.startsWith('$') ? m[1] : '';
-    const name = m && !e.startsWith('$') ? m[2] : e;
+    const rest = m && !e.startsWith('$') ? m[2] : e;
+    const slash = e.startsWith('$') ? -1 : rest.lastIndexOf('/');
+    const folder = slash >= 0 ? rest.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? rest.slice(slash + 1) : rest;
     let kindBytes: Buffer;
+    let folderBytes: Buffer;
     let nameBytes: Buffer;
     try {
       kindBytes = encodeText(kind);
+      folderBytes = folder ? encodeText(folder) : Buffer.alloc(0);
       nameBytes = encodeText(name);
     } catch (err) {
       k.ctx.fail('unsupported', 'unsupported-file-path-characters', `${k.label}: ${err instanceof Error ? err.message : 'unsupported characters'}`);
     }
-    if (kindBytes.length > 255 || nameBytes.length > 255) bad(k, `path "${e}" is too long`);
-    parts.push(Buffer.of(kindBytes.length), kindBytes, Buffer.of(0), Buffer.of(nameBytes.length), nameBytes);
+    if (kindBytes.length > 255 || folderBytes.length > 255 || nameBytes.length > 255) bad(k, `path "${e}" is too long`);
+    parts.push(
+      Buffer.of(kindBytes.length),
+      kindBytes,
+      Buffer.of(folderBytes.length),
+      folderBytes,
+      Buffer.of(nameBytes.length),
+      nameBytes,
+    );
   }
   const out = Buffer.concat(parts);
   if (out.length > 228) k.ctx.fail('unsupported', 'unsupported-file-path-length', `${k.label}: the path list exceeds 228 bytes`);
@@ -1126,6 +1185,163 @@ export function encodeTierBStep(k: TierBKit, step: TierBScriptStepSpec): number 
     case 'speak':
       k.calc(128, str(k, s.textFormula, 'textFormula'), 'text');
       break;
+    case 'import_records':
+    case 'export_records':
+      noDialog(k, s.noDialog);
+      paths(k, s, false);
+      if (s.type === 'export_records') createFolders(k, s.createFolders);
+      if (s.format !== undefined) {
+        const fmt = str(k, s.format, 'format').padEnd(4, ' ').slice(0, 4);
+        instKv(k, 134, Buffer.from(fmt, 'ascii'));
+      }
+      break;
+    case 'save_records_as_snapshot_link':
+    case 'save_a_copy_as_add_on_package':
+    case 'convert_file':
+    case 'save_records_as_jsonl':
+    case 'create_pdf':
+      noDialog(k, s.noDialog);
+      paths(k, s, false);
+      createFolders(k, s.createFolders);
+      break;
+    case 'print_pdf':
+    case 'append_pdf':
+    case 'open_pdf':
+      noDialog(k, s.noDialog);
+      paths(k, s, false);
+      break;
+    case 'install_plug_in_file':
+    case 'insert_audio_video':
+      optFieldTarget(k, s, true);
+      paths(k, s, false);
+      break;
+    case 'insert_from_device': {
+      optFieldTarget(k, s, true);
+      if (s.source !== undefined) {
+        const srcs = ['music', 'photoLibrary', 'camera', 'videoCamera', 'microphone', 'barcode', 'signature'] as const;
+        choice(k, srcs.indexOf(pick(k, s.source, srcs, 'source')) + 1);
+      }
+      break;
+    }
+    case 'set_multi_user': {
+      const m = s.mode === undefined ? 'on' : pick(k, s.mode, ['on', 'onHidden', 'off'] as const, 'mode');
+      choice(k, m === 'on' ? 1 : m === 'onHidden' ? 2 : 3);
+      break;
+    }
+    case 'enable_touch_keyboard': {
+      const m = s.mode === undefined ? 'toggle' : pick(k, s.mode, ['on', 'off', 'toggle'] as const, 'mode');
+      choice(k, m === 'on' ? 1 : m === 'off' ? 2 : 3);
+      break;
+    }
+    case 'send_dde_execute':
+      optCalc(k, 128, s.serviceFormula, 'serviceFormula');
+      optCalc(k, 129, s.topicFormula, 'topicFormula');
+      optCalc(k, 130, s.commandsFormula, 'commandsFormula');
+      break;
+    case 'dial_phone':
+      noDialog(k, s.noDialog);
+      optCalc(k, 128, s.numberFormula, 'numberFormula');
+      break;
+    case 'avplayer_play': {
+      const occ = optFieldTarget(k, s, false);
+      optCalc(k, 128, s.urlFormula, 'urlFormula', occ);
+      if (s.presentation !== undefined) {
+        const ps = ['fullScreen', 'embedded', 'audioOnly'] as const;
+        choice(k, ps.indexOf(pick(k, s.presentation, ps, 'presentation')) + 1);
+      }
+      break;
+    }
+    case 'avplayer_set_playback_state': {
+      const st = s.state === undefined ? 'playing' : pick(k, s.state, ['stopped', 'playing', 'paused'] as const, 'state');
+      choice(k, st === 'stopped' ? 1 : st === 'playing' ? 2 : 3);
+      break;
+    }
+    case 'avplayer_set_options': {
+      if (s.presentation !== undefined) {
+        const ps = ['fullScreen', 'embedded', 'audioOnly'] as const;
+        choice(k, ps.indexOf(pick(k, s.presentation, ps, 'presentation')) + 1);
+      }
+      optCalc(k, 128, s.positionFormula, 'positionFormula');
+      optCalc(k, 129, s.startOffsetFormula, 'startOffsetFormula');
+      optCalc(k, 130, s.endOffsetFormula, 'endOffsetFormula');
+      break;
+    }
+    case 'configure_region_monitor_script': {
+      const mon = s.monitor === undefined ? 'iBeacon' : pick(k, s.monitor, ['iBeacon', 'geofence'] as const, 'monitor');
+      choice(k, mon === 'iBeacon' ? 1 : 2);
+      optCalc(k, 128, s.nameFormula, 'nameFormula');
+      if (s.scriptId !== undefined) k.writeRef(6, k.script(s.scriptId));
+      optCalc(k, 129, s.parameterFormula, 'parameterFormula');
+      break;
+    }
+    case 'configure_local_notification': {
+      const act = s.action === undefined ? 'queue' : pick(k, s.action, ['queue', 'clear'] as const, 'action');
+      choice(k, act === 'queue' ? 1 : 2);
+      optCalc(k, 128, s.nameFormula, 'nameFormula');
+      if (s.scriptId !== undefined) k.writeRef(6, k.script(s.scriptId));
+      optCalc(k, 129, s.titleFormula, 'titleFormula');
+      optCalc(k, 130, s.bodyFormula, 'bodyFormula');
+      optCalc(k, 131, s.delayFormula, 'delayFormula');
+      break;
+    }
+    case 'configure_nfc_reading': {
+      const act = s.action === undefined ? 'read' : pick(k, s.action, ['read', 'cancel'] as const, 'action');
+      choice(k, act === 'read' ? 1 : 2);
+      if (s.scriptId !== undefined) k.writeRef(6, k.script(s.scriptId));
+      optCalc(k, 128, s.parameterFormula, 'parameterFormula');
+      optCalc(k, 129, s.timeoutFormula, 'timeoutFormula');
+      break;
+    }
+    case 'configure_machine_learning_model': {
+      const op = s.operation === undefined ? 'general' : pick(k, s.operation, ['vision', 'general', 'unload'] as const, 'operation');
+      choice(k, op === 'vision' ? 1 : op === 'general' ? 2 : 3);
+      const occ = optFieldTarget(k, s, false);
+      optCalc(k, 128, s.nameFormula, 'nameFormula', occ);
+      break;
+    }
+    case 'fine_tune_model': {
+      const occ = resultTarget(k, s, false);
+      optCalc(k, 129, s.accountNameFormula, 'accountNameFormula', occ);
+      optCalc(k, 130, s.baseModelFormula, 'baseModelFormula', occ);
+      optCalc(k, 131, s.trainingDataFormula, 'trainingDataFormula', occ);
+      break;
+    }
+    case 'perform_sql_query_by_natural_language': {
+      const occ = resultTarget(k, s, false);
+      optCalc(k, 129, s.accountNameFormula, 'accountNameFormula', occ);
+      optCalc(k, 130, s.modelFormula, 'modelFormula', occ);
+      optCalc(k, 131, s.promptFormula, 'promptFormula', occ);
+      optCalc(k, 132, s.tablesFormula, 'tablesFormula', occ);
+      optCalc(k, 135, s.templateNameFormula, 'templateNameFormula', occ);
+      break;
+    }
+    case 'configure_regression_model': {
+      const op = s.operation === undefined ? 'train' : pick(k, s.operation, ['train', 'unload'] as const, 'operation');
+      choice(k, op === 'train' ? 1 : 2);
+      optCalc(k, 128, s.nameFormula, 'nameFormula');
+      break;
+    }
+    case 'configure_rag_account':
+      optCalc(k, 129, s.accountNameFormula, 'accountNameFormula');
+      optCalc(k, 130, s.endpointFormula, 'endpointFormula');
+      optCalc(k, 131, s.apiKeyFormula, 'apiKeyFormula');
+      break;
+    case 'configure_persistent_data': {
+      const act = s.action === undefined ? 'set' : pick(k, s.action, ['set', 'get', 'clear'] as const, 'action');
+      choice(k, act === 'set' ? 1 : act === 'get' ? 2 : 3);
+      const occ = resultTarget(k, s, false);
+      optCalc(k, 128, s.keyFormula, 'keyFormula', occ);
+      optCalc(k, 129, s.valueFormula, 'valueFormula', occ);
+      break;
+    }
+    case 'insert_image_caption':
+    case 'insert_image_captions_in_found_set': {
+      const occ = optFieldTarget(k, s, true);
+      optCalc(k, 129, s.accountNameFormula, 'accountNameFormula', occ);
+      optCalc(k, 130, s.modelFormula, 'modelFormula', occ);
+      optCalc(k, 131, s.promptFormula, 'promptFormula', occ);
+      break;
+    }
     default:
       return undefined;
   }

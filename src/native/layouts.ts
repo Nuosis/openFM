@@ -184,12 +184,14 @@ export function mergeTokens(text: string): { token: string; occurrence?: string;
   return out;
 }
 
-/** A literal http(s) address (`"https://…"`), or undefined when the web viewer address is a calculation. */
+/** A literal http(s) or data:text/html address, or undefined when the web viewer address is a calculation. */
 export function literalWebUrl(formula: string | undefined): string | undefined {
-  const m = formula && /^\s*"([^"\\]*)"\s*$/.exec(formula);
+  const m = formula && /^\s*"((?:[^"\\]|\\.)*)"\s*$/.exec(formula);
   if (!m) return undefined;
+  const raw = m[1].replace(/\\(.)/g, '$1');
+  if (/^data:text\/html/i.test(raw)) return raw;
   try {
-    const u = new URL(m[1]);
+    const u = new URL(raw);
     return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined;
   } catch {
     return undefined;
@@ -343,6 +345,24 @@ export class Presentation {
   triggerParameter(layoutId: number, event: string): string | undefined {
     const d = this.readerDesigns.get(layoutId);
     const p = d?.triggers?.find((t) => t.event === event)?.parameter;
+    return typeof p === 'string' && p.length > 0 ? p : undefined;
+  }
+
+  /** Server-side object/field/panel trigger parameter formula (never serialized on RenderModel). */
+  objectTriggerParameter(layoutId: number, objectId: number, event: string): string | undefined {
+    const d = this.readerDesigns.get(layoutId);
+    if (!d) return undefined;
+    const find = (objs: ReaderObject[]): ReaderObject | undefined => {
+      for (const o of objs) {
+        if (o.id === objectId) return o;
+        if (o.children?.length) {
+          const hit = find(o.children);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+    const p = find(d.objects)?.triggers?.find((t) => t.event === event)?.parameter;
     return typeof p === 'string' && p.length > 0 ? p : undefined;
   }
 
@@ -514,6 +534,15 @@ export class Presentation {
         hide: hide.state,
         conditionalRules: o.conditions?.length ?? 0,
         triggers: !!o.triggers?.length,
+        ...(o.triggers?.length
+          ? {
+              objectTriggers: o.triggers.map((t) => ({
+                event: t.event,
+                ...(t.scriptId !== undefined ? { scriptId: t.scriptId } : {}),
+                ...(t.modes?.length ? { modes: [...t.modes] } : {}),
+              })),
+            }
+          : {}),
         capability,
       };
       if (o.action) {
@@ -538,9 +567,15 @@ export class Presentation {
       if (o.kind === 'button-bar' && o.activeSegment !== undefined) out.activeSegmentId = o.activeSegment;
       if (o.kind === 'web-viewer') {
         const url = literalWebUrl(o.webUrl);
-        out.web = { ...(url ? { url } : {}), dynamic: !url && !!o.webUrl };
+        out.web = {
+          ...(url ? { url } : {}),
+          dynamic: !url && !!o.webUrl,
+          allowInteraction: o.webOptions?.interaction !== false,
+        };
         if (o.webUrl) f.webUrl = o.webUrl;
       }
+      if (o.locked) out.locked = true;
+      if (o.hideWhenPrinting) out.hideWhenPrinting = true;
       if (o.icon) {
         out.icon = { imageId: o.icon.imageId, size: o.icon.size, display: o.icon.display };
       }
@@ -562,6 +597,8 @@ export class Presentation {
         if (o.field.format) out.format = { ...(o.field.format.number ? { number: { ...o.field.format.number } } : {}), ...(o.field.format.date ? { date: { ...o.field.format.date } } : {}), ...(o.field.format.time ? { time: { ...o.field.format.time } } : {}) };
         if (o.field.behavior?.browse) out.entry = o.field.behavior.browse;
         if (o.field.behavior?.concealed) out.concealed = true;
+        if (o.field.behavior?.scrollBar) out.scrollBar = true;
+        if (o.field.behavior?.selectOnEntry) out.selectOnEntry = true;
         if (o.field.format?.container) {
           out.containerFormat = o.field.format.container === 'fit' ? 'reduce-or-enlarge' : o.field.format.container;
         }
@@ -645,7 +682,11 @@ export class Presentation {
       view: summary.view, ...(d.viewsAllowed ? { viewsAllowed: d.viewsAllowed } : {}),
       ...(d.width ? { width: d.width } : {}), ...(d.themeId !== undefined ? { themeId: d.themeId } : {}),
       parts, objects, ...(d.tabOrder ? { tabOrder: d.tabOrder } : {}),
-      layoutTriggers: (d.triggers ?? []).map((t) => ({ event: t.event, ...(t.scriptId !== undefined ? { scriptId: t.scriptId } : {}) })),
+      layoutTriggers: (d.triggers ?? []).map((t) => ({
+        event: t.event,
+        ...(t.scriptId !== undefined ? { scriptId: t.scriptId } : {}),
+        ...(t.modes?.length ? { modes: [...t.modes] } : {}),
+      })),
       portals, valueListIds: [...valueListIds].sort((a, b) => a - b),
       // Unknown property ids on the layout or its parts cannot be told apart by the probe: attributed to the layout.
       resolvedStyle: styleOf(d.style, d.style?.element ?? 20, undefined, lgaps.layout),

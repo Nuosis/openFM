@@ -206,8 +206,10 @@ export interface RenderObject {
   hide: HideState;
   /** Number of conditional-formatting rules (evaluated server side from C1b; C1a reports unsupported). */
   conditionalRules: number;
-  /** Object has script triggers; they never run in C1a. */
+  /** Object has script triggers (see `objectTriggers` for the full event list). */
   triggers: boolean;
+  /** Configured object/field/panel script triggers (events, scriptIds, modes; parameter formulas stay server-side). */
+  objectTriggers?: { event: string; scriptId?: number; modes?: ('browse' | 'find' | 'preview')[] }[];
   /** Button/script action present (Perform Script buttons execute via /scripts/run-button in C3). */
   action?: { step: string; scriptId?: number; scriptName?: string; navigation?: ButtonNavigation };
   /** Popover button: the id of its popover object. */
@@ -219,10 +221,15 @@ export interface RenderObject {
   /** Button bar: the segment object shown active (absent: none, or decided by a calculation not sent). */
   activeSegmentId?: number;
   /**
-   * Web viewer: `url` only when the address is a literal http(s) URL; `dynamic` when it is a calculation (the server
-   * may send its evaluated address as cell `web:<objectId>`). The viewer never runs in the client.
+   * Web viewer: `url` when the address is a literal http(s) or data:text/html URL; `dynamic` when it is a calculation
+   * (the server may send its evaluated address as cell `web:<objectId>`).
    */
-  web?: { url?: string; dynamic: boolean };
+  web?: { url?: string; dynamic: boolean; allowInteraction?: boolean };
+  /** Field edit box options forwarded from FieldBehavior. */
+  scrollBar?: boolean;
+  selectOnEntry?: boolean;
+  locked?: boolean;
+  hideWhenPrinting?: boolean;
   /** Button / button-bar segment icon: image library id ([31, 5, imageId]), size in points, and placement. */
   icon?: { imageId: number; size: number; display: 'label' | 'icon' | 'left' | 'right' | 'top' | 'bottom' };
   /** Graphic object: its image library id. */
@@ -247,8 +254,8 @@ export interface RenderModel {
   parts: RenderPart[];
   objects: RenderObject[];
   tabOrder?: number[];
-  /** Layout-level script triggers exist (e.g. OnLayoutEnter); they never run, so the found set may differ. */
-  layoutTriggers: { event: string; scriptId?: number }[];
+  /** Layout-level script triggers (events, scriptIds, modes; parameter formulas stay server-side). */
+  layoutTriggers: { event: string; scriptId?: number; modes?: ('browse' | 'find' | 'preview')[] }[];
   portals: PortalDescriptor[];
   valueListIds: number[];
   /** C1b B1: the layout's own background/border style. */

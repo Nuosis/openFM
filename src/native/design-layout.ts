@@ -13,12 +13,12 @@
 // 138 conditional formats = 0x8a with conditions at 2-byte slots 00 00.., 48 triggers = 0x30 with trigger
 // nodes at slot 00 <event> and parameter 0x31, button parameter at [0x11, 00 00, 5], web viewer URL at [00 00, 5].
 // Every calculation child is written with buildCalcNodeEdits (kv / segment / long child parts), so long
-// formulas behave the same through mutateCatalog and the fms-wire executor (puts before deletes).
+// formulas behave the same through mutateCatalog (puts before deletes).
 
 import { Node } from '../../vendor/fmp12-reader/src/index.ts';
 import { pbParse, Pb } from '../../vendor/fmp12-reader/src/proto.ts';
 import { STYLE_ELEMENTS } from '../../vendor/fmp12-reader/src/styles.ts';
-import { WEB_VIEWER_DEFAULTS, webViewerFlags } from '../../vendor/fmp12-reader/src/layouts.ts';
+import { WEB_VIEWER_DEFAULTS, webViewerFlags, webViewerOptions } from '../../vendor/fmp12-reader/src/layouts.ts';
 import { pathValue } from '../../vendor/fmp12-reader/src/chunks.ts';
 import { catalogCollationWeights, encodeToSeg, type CatalogEdit } from './catalog-chunks.ts';
 import {
@@ -660,16 +660,9 @@ export function emitLayoutBlobEdits(
     }
     let promoted = false;
     if (state.mode === 'inline' && newBlob.length > 3800) {
-      if (ctx.source.length === 0) {
-        ctx.fail(
-          'unsupported',
-          'layout-blob7-too-large',
-          `patched layout blob 7 (${newBlob.length} bytes) exceeds inline segment limit (3800 bytes); inline-to-chunked promotion is not supported on remote FMS wire`,
-        );
-      }
       if (state.inlineKind === 'kv') {
         ctx.edits.push({ op: 'delete', path: layPath, key: { kind: 'kv', key: 7 } });
-      } else {
+      } else if (state.inlineKind === 'segment') {
         ctx.edits.push({ op: 'delete', path: layPath, key: { kind: 'segment', index: 7 } });
       }
       state.mode = 'chunked';
@@ -914,14 +907,19 @@ function calcExistsAt(ctx: DesignPlanningContext, rawPath: readonly Buffer[], ex
 
 export const OBJECT_TRIGGER_EVENTS: Record<string, number> = {
   onObjectEnter: 1, onObjectExit: 2, onObjectModify: 3, onObjectSave: 4, onObjectKeystroke: 5, onObjectValidate: 6,
+  onPanelSwitch: 7, onObjectAVPlayerChange: 8,
 };
-/** onViewChange (0x6c) is inferred from the gap between OnModeExit (0x6b) and OnLayoutExit (0x6d); no sample file has it. */
 export const LAYOUT_TRIGGER_EVENTS: Record<string, number> = {
   onLayoutEnter: 0x65, onLayoutKeystroke: 0x66, onRecordLoad: 0x67, onRecordCommit: 0x68, onRecordRevert: 0x69,
   onModeEnter: 0x6a, onModeExit: 0x6b, onViewChange: 0x6c, onLayoutExit: 0x6d,
 };
 
-export type TriggerSpec = { readonly scriptId: IdOrHandle; readonly parameterFormula?: string } | null;
+export type TriggerModeSpec = 'browse' | 'find' | 'preview';
+export type TriggerSpec = {
+  readonly scriptId: IdOrHandle;
+  readonly parameterFormula?: string;
+  readonly modes?: readonly TriggerModeSpec[];
+} | null;
 
 const TRIGGER_STATES = new WeakMap<DesignPlanningContext, Map<string, Map<number, { kv1: Buffer }>>>();
 
@@ -932,8 +930,20 @@ export function scriptExists(ctx: DesignPlanningContext, scriptId: number): bool
   );
 }
 
-function triggerKv1(event: number, scriptId: number): Buffer {
-  return Buffer.concat([P(0x00, event), taggedId(scriptId), Buffer.alloc(4), P(0x01), Buffer.alloc(6)]);
+function triggerModesMask(modes: readonly TriggerModeSpec[] | undefined, ctx: DesignPlanningContext): number {
+  if (!modes || modes.length === 0) return 1; // browse default
+  let mask = 0;
+  for (const m of modes) {
+    if (m === 'browse') mask |= 1;
+    else if (m === 'find') mask |= 2;
+    else if (m === 'preview') mask |= 4;
+    else ctx.fail('validation-error', 'invalid-trigger-mode', `invalid trigger mode "${String(m)}" (expected browse, find, or preview)`);
+  }
+  return mask || 1;
+}
+
+function triggerKv1(event: number, scriptId: number, modeMask = 1): Buffer {
+  return Buffer.concat([P(0x00, event), taggedId(scriptId), Buffer.alloc(4), P(modeMask), Buffer.alloc(6)]);
 }
 
 /**
@@ -962,9 +972,10 @@ export function writeTriggers(
     }
     m.set(k, current);
   }
+  const lowerEvents = new Map<string, number>(Object.entries(events).map(([k, v]) => [k.toLowerCase(), v]));
   const existingTrig = (ev: number) => ownerNode?.child(48)?.child(5)?.child(128 + ev);
   for (const [name, spec] of Object.entries(specs)) {
-    const ev = events[name];
+    const ev = events[name] ?? lowerEvents.get(name.toLowerCase());
     if (ev === undefined) ctx.fail('validation-error', 'unknown-trigger-event', `unknown trigger event "${name}" (supported: ${Object.keys(events).join(', ')})`);
     if (spec === undefined) continue;
     const trigPath = [...base, P(5), slotKey(128 + ev)];
@@ -981,7 +992,8 @@ export function writeTriggers(
     if (typeof spec !== 'object' || spec.scriptId === undefined) ctx.fail('validation-error', 'invalid-script-trigger', `trigger ${name} requires scriptId`);
     const scriptId = ctx.resolveId(spec.scriptId, 'scriptId');
     if (!scriptExists(ctx, scriptId)) ctx.fail('validation-error', 'unknown-script', `script ${scriptId} does not exist`);
-    const kv1 = triggerKv1(ev, scriptId);
+    const modeMask = triggerModesMask(spec.modes, ctx);
+    const kv1 = triggerKv1(ev, scriptId, modeMask);
     ctx.edits.push({ op: 'put', path: trigPath, key: { kind: 'kv', key: 1 }, data: kv1 });
     current.set(ev, { kv1 });
     if (spec.parameterFormula !== undefined && spec.parameterFormula !== null && spec.parameterFormula !== '') {
@@ -1133,18 +1145,16 @@ class BlobEditor {
 
 type BoundsSpec = { readonly top: number; readonly left: number; readonly bottom: number; readonly right: number };
 
-function validateBounds(bounds: unknown, ctx: DesignPlanningContext, what = 'bounds'): { top: number; left: number; bottom: number; right: number } {
+function validateBounds(bounds: unknown, ctx: DesignPlanningContext, what = 'bounds', allowZeroThickness = false): { top: number; left: number; bottom: number; right: number } {
   const b = bounds as { top?: unknown; left?: unknown; bottom?: unknown; right?: unknown } | undefined;
-  if (
-    !b ||
-    typeof b !== 'object' ||
-    ![b.top, b.left, b.bottom, b.right].every((v) => typeof v === 'number' && Number.isFinite(v)) ||
-    (b.right as number) <= (b.left as number) ||
-    (b.bottom as number) <= (b.top as number)
-  ) {
-    ctx.fail('validation-error', 'invalid-bounds', `${what} must have finite top < bottom and left < right`);
+  const finite = !!b && typeof b === 'object' && [b.top, b.left, b.bottom, b.right].every((v) => typeof v === 'number' && Number.isFinite(v));
+  const ok = finite && (allowZeroThickness
+    ? (b!.right as number) >= (b!.left as number) && (b!.bottom as number) >= (b!.top as number) && ((b!.right as number) > (b!.left as number) || (b!.bottom as number) > (b!.top as number))
+    : (b!.right as number) > (b!.left as number) && (b!.bottom as number) > (b!.top as number));
+  if (!ok) {
+    ctx.fail('validation-error', 'invalid-bounds', `${what} must have finite ${allowZeroThickness ? 'top <= bottom and left <= right (non-zero length)' : 'top < bottom and left < right'}`);
   }
-  return { top: b.top as number, left: b.left as number, bottom: b.bottom as number, right: b.right as number };
+  return { top: b!.top as number, left: b!.left as number, bottom: b!.bottom as number, right: b!.right as number };
 }
 
 function validateObjectName(ctx: DesignPlanningContext, name: unknown): string {
@@ -1479,8 +1489,11 @@ export interface LayoutObjectAttributes {
   readonly tooltipFormula?: string | null;
   readonly hideWhenFormula?: string | null;
   readonly hideInFindMode?: boolean;
+  readonly hideWhenPrinting?: boolean;
+  readonly locked?: boolean;
+  readonly sliding?: { readonly up?: boolean; readonly left?: boolean; readonly resizePart?: boolean };
   readonly conditionalFormatting?: readonly ConditionalFormatSpec[] | null;
-  readonly scriptTriggers?: Partial<Record<'onObjectEnter' | 'onObjectKeystroke' | 'onObjectModify' | 'onObjectValidate' | 'onObjectSave' | 'onObjectExit', TriggerSpec>>;
+  readonly scriptTriggers?: Partial<Record<'onObjectEnter' | 'onObjectKeystroke' | 'onObjectModify' | 'onObjectValidate' | 'onObjectSave' | 'onObjectExit' | 'onPanelSwitch' | 'onObjectAVPlayerChange', TriggerSpec>>;
   readonly anchors?: { readonly top?: boolean; readonly bottom?: boolean; readonly left?: boolean; readonly right?: boolean };
   readonly styleName?: string | null;
   readonly localCss?: Record<string, string>;
@@ -1490,7 +1503,8 @@ export interface LayoutObjectAttributes {
 
 const ATTRIBUTE_KEYS: readonly (keyof LayoutObjectAttributes)[] = [
   'display', 'valueListId', 'behavior', 'placeholderFormula', 'tooltipFormula', 'hideWhenFormula', 'hideInFindMode',
-  'conditionalFormatting', 'scriptTriggers', 'anchors', 'styleName', 'localCss', 'zOrder', 'tabOrder',
+  'hideWhenPrinting', 'locked', 'sliding', 'conditionalFormatting', 'scriptTriggers', 'anchors', 'styleName', 'localCss',
+  'zOrder', 'tabOrder',
 ];
 
 /** Field-only attributes: display, value list, behavior (field message 8: 1 options, 5 display, 6 value list). */
@@ -1545,7 +1559,15 @@ function applyCommonAttributes(c: ObjCtx, objId: number, a: LayoutObjectAttribut
   applyOptionalCalc(c, objId, KEY_TOOLTIP, 3, a.tooltipFormula, 'tooltip formula');
   applyOptionalCalc(c, objId, KEY_HIDE, 141, a.hideWhenFormula, 'hide condition');
   const bits: [number, boolean][] = [];
+  if (a.locked !== undefined) bits.push([1, !!a.locked]);
+  if (a.sliding !== undefined) {
+    if (!a.sliding || typeof a.sliding !== 'object') ctx.fail('validation-error', 'invalid-sliding', 'sliding must be an object');
+    if (a.sliding.up !== undefined) bits.push([4, !!a.sliding.up]);
+    if (a.sliding.left !== undefined) bits.push([5, !!a.sliding.left]);
+    if (a.sliding.resizePart !== undefined) bits.push([6, !!a.sliding.resizePart]);
+  }
   if (a.hideInFindMode !== undefined) bits.push([8, !!a.hideInFindMode]);
+  if (a.hideWhenPrinting !== undefined) bits.push([9, !!a.hideWhenPrinting]);
   if (a.anchors !== undefined) {
     if (!a.anchors || typeof a.anchors !== 'object') ctx.fail('validation-error', 'invalid-anchors', 'anchors must be an object');
     const map: Record<string, number> = { left: 28, top: 29, right: 30, bottom: 31 };
@@ -1672,13 +1694,16 @@ function portalSortBytes(c: ObjCtx, occId: number, sort: readonly { fieldId: IdO
 // ---------------------------------------------------------------------------------------------------------------
 
 export type LayoutObjectKind =
-  | 'field' | 'button' | 'text' | 'rectangle' | 'rounded-rectangle' | 'oval' | 'line' | 'web-viewer' | 'portal'
-  | 'tab-control' | 'slide-control' | 'popover-button' | 'button-bar';
+  | 'field' | 'button' | 'text' | 'graphic' | 'group' | 'rectangle' | 'rounded-rectangle' | 'oval' | 'line'
+  | 'web-viewer' | 'chart' | 'portal' | 'tab-control' | 'slide-control' | 'popover-button' | 'button-bar';
 
 const SUPPORTED_KINDS = new Set<string>([
-  'field', 'button', 'text', 'rectangle', 'rounded-rectangle', 'oval', 'line', 'web-viewer', 'portal', 'tab-control',
-  'slide-control', 'popover-button', 'button-bar',
+  'field', 'button', 'text', 'graphic', 'group', 'rectangle', 'rounded-rectangle', 'oval', 'line', 'web-viewer', 'chart',
+  'portal', 'tab-control', 'slide-control', 'popover-button', 'button-bar',
 ]);
+const CHART_TYPE_CODES: Record<string, number> = {
+  column: 0, bar: 1, line: 2, area: 3, pie: 4, 'stacked-column': 6, 'stacked-bar': 7, bubble: 8, scatter: 9,
+};
 const SHAPE_TYPES: Record<string, [number, number]> = { line: [4, 50], rectangle: [5, 51], 'rounded-rectangle': [6, 52], oval: [7, 53] };
 
 /** A child object spec (an upsert_layout_object without op / layoutId / parentObjectId). */
@@ -1703,12 +1728,24 @@ export interface UpsertLayoutObjectOperation extends DesignExtensionOperation, L
   readonly text?: string;
   readonly scriptId?: IdOrHandle;
   readonly scriptParameterFormula?: string;
+  // graphic
+  readonly imageId?: number;
   // web viewer
   readonly urlFormula?: string;
   readonly allowInteraction?: boolean;
   readonly showProgress?: boolean;
   readonly showStatus?: boolean;
   readonly autoEncode?: boolean;
+  // chart
+  readonly chartType?: 'column' | 'stacked-column' | 'bar' | 'stacked-bar' | 'line' | 'area' | 'pie' | 'scatter' | 'bubble';
+  readonly dataSource?: 'found-set' | 'delimited' | 'record' | 'related';
+  readonly relatedOccurrenceId?: IdOrHandle;
+  readonly summarized?: boolean;
+  readonly titleFormula?: string;
+  readonly xAxisTitleFormula?: string;
+  readonly yAxisTitleFormula?: string;
+  readonly xFormula?: string;
+  readonly series?: readonly { readonly yFormula: string; readonly nameFormula?: string; readonly xFormula?: string; readonly radiusFormula?: string }[];
   // portal
   readonly rows?: number;
   readonly scrollBar?: 'always' | 'whenScrolling' | 'never';
@@ -1736,7 +1773,7 @@ function handleUpsertLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
   if (!SUPPORTED_KINDS.has(op.kind as string)) {
     ctx.fail('unsupported', 'unsupported-layout-object-kind', `layout object kind "${String(op.kind)}" is not supported (supported: ${[...SUPPORTED_KINDS].join(', ')})`);
   }
-  const bounds = validateBounds(op.bounds, ctx);
+  const bounds = validateBounds(op.bounds, ctx, 'bounds', op.kind === 'line');
   const objName = validateObjectName(ctx, op.name);
 
   const L = encPathInt(layoutId);
@@ -1812,11 +1849,8 @@ function handleUpsertLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
       break;
     }
     case 'button': {
-      // Perform Script
-      if (op.scriptId === undefined) {
-        ctx.fail('validation-error', 'missing-script-id', 'button layout object requires scriptId');
-      }
-      const labelText = typeof op.label === 'string' && op.label.length > 0 ? op.label : objName || 'Run Script';
+      // Perform Script or action-less button (scriptId is optional so developers can wire actions later)
+      const labelText = typeof op.label === 'string' && op.label.length > 0 ? op.label : objName || 'Button';
       const styleBytes = findDefaultStyleBytes(blob7, 10, 80);
       const btnMsg = buildButtonAction(c, objId, op.scriptId, op.scriptParameterFormula);
       newObjMsg = Buffer.concat([
@@ -1841,6 +1875,23 @@ function handleUpsertLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
       edits.push({ op: 'put', path: companionPath, key: { kind: 'kv', key: 13 }, data: Buffer.of(0x00, 0x0c) });
       emitTextOrLong(ctx, companionPath, undefined, 1, encodeTextOr(ctx, text, 'text'));
       uuidEdits(c, objId, false);
+      break;
+    }
+    case 'graphic': {
+      if (typeof op.imageId !== 'number' || !Number.isInteger(op.imageId) || op.imageId < 1) {
+        ctx.fail('validation-error', 'invalid-image-id', 'graphic object requires a positive integer imageId');
+      }
+      newObjMsg = baseObjectMsg(3, objId, DEFAULT_FLAGS, rel, findDefaultStyleBytes(blob7, 3, 55), [
+        pbBytes(10, pbVarint(1, op.imageId)),
+      ]);
+      uuidEdits(c, objId, false);
+      extra.imageId = op.imageId;
+      break;
+    }
+    case 'group': {
+      newObjMsg = baseObjectMsg(8, objId, DEFAULT_FLAGS, rel, findDefaultStyleBytes(blob7, 8, 54), []);
+      uuidEdits(c, objId, false);
+      if (op.children?.length) nested.push({ parent: objId, specs: op.children });
       break;
     }
     case 'rectangle':
@@ -1869,6 +1920,94 @@ function handleUpsertLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
       edits.push({ op: 'put', path: companionPath, key: { kind: 'kv', key: 13 }, data: Buffer.of(0x00, 0x10) });
       putCalcAt(ctx, [...companionPath, slotKey(128), P(5)], urlCompiled, undefined);
       uuidEdits(c, objId, false);
+      break;
+    }
+    case 'chart': {
+      const chartType = op.chartType ?? 'column';
+      const typeCode = CHART_TYPE_CODES[chartType];
+      if (typeCode === undefined) {
+        ctx.fail('validation-error', 'invalid-chart-type', `chartType must be one of ${Object.keys(CHART_TYPE_CODES).join(', ')}`);
+      }
+      const dataSource = op.dataSource ?? 'found-set';
+      const sourceCode = dataSource === 'related' ? 3 : dataSource === 'found-set' ? 2 : (dataSource === 'delimited' || dataSource === 'record') ? 1 : 0;
+      if (!sourceCode) {
+        ctx.fail('validation-error', 'invalid-chart-data-source', "dataSource must be 'found-set', 'delimited', 'record', or 'related'");
+      }
+      const series = op.series;
+      if (!Array.isArray(series) || series.length < 1 || series.length > 32) {
+        ctx.fail('validation-error', 'invalid-chart-series', 'chart requires series array with 1..32 entries');
+      }
+      let relOccId: number | undefined;
+      if (sourceCode === 3) {
+        if (op.relatedOccurrenceId === undefined) ctx.fail('validation-error', 'missing-related-occurrence', 'related chart requires relatedOccurrenceId');
+        relOccId = ctx.resolveId(op.relatedOccurrenceId, 'relatedOccurrenceId');
+        if (!ctx.occurrences.get(relOccId)) ctx.fail('validation-error', 'unknown-occurrence', `occurrence ${relOccId} does not exist`);
+      }
+      const formulaOccId = relOccId ?? info.occurrenceId;
+      // Build 1110-byte Chart Setup descriptor matching readChart() / decodeChartSpec()
+      const desc = Buffer.alloc(1110);
+      desc.writeUInt32BE(typeCode, 8);
+      // White background gradient (offsets 44 & 48)
+      desc.set([255, 255, 255, 255, 255, 255, 255, 255], 44);
+      if (sourceCode === 2 && op.summarized) desc.writeUInt32BE(3, 113);
+      desc.writeUInt32BE(sourceCode, 117);
+      if (relOccId !== undefined) {
+        const toBytes = encPathInt(relOccId);
+        desc[122] = 0x04;
+        desc[123] = toBytes.length;
+        toBytes.copy(desc, 124);
+      }
+      const font = 132;
+      for (const off of [0, 40, 61, 101, 122, 147]) {
+        desc.writeUInt32BE(13, font + off);
+        desc.writeUInt32BE(off === 0 ? 14 : 11, font + off + 8);
+        desc.set([34, 34, 34, 255], font + off + 12);
+      }
+      desc.writeUInt32BE(series.length, font + 164);
+
+      newObjMsg = baseObjectMsg(13, objId, DEFAULT_FLAGS, rel, findDefaultStyleBytes(blob7, 13, 86), [
+        pbBytes(11, Buffer.concat([pbVarint(1, 0x43485254), pbVarint(2, 0), pbVarint(3, 0)])),
+      ]);
+      edits.push({ op: 'put', path: companionPath, key: { kind: 'kv', key: 13 }, data: Buffer.of(0x00, 0x10) });
+      // Write descriptor as long value at [companionPath, slotKey(139), slotKey(138)]
+      const descPath = [...companionPath, slotKey(139), slotKey(138)];
+      edits.push({ op: 'put', path: descPath, key: { kind: 'kv', key: 0 }, data: u32be(desc.length) });
+      for (let off = 0, part = 1; off < desc.length; off += 1000, part++) {
+        const chunk = desc.subarray(off, Math.min(off + 1000, desc.length));
+        edits.push({ op: 'put', path: descPath, key: chunk.length > 255 ? { kind: 'segment', index: part } : { kind: 'kv', key: part }, data: chunk });
+      }
+      const putSlot = (slotNum: number, formula: string | undefined, what: string, occ = info.occurrenceId) => {
+        if (formula === undefined || formula === '') return;
+        putCalcAt(ctx, [...companionPath, slotKey(slotNum), P(5)], compileLayoutCalc(ctx, formula, occ, what), undefined);
+      };
+      putSlot(128, op.titleFormula, 'chart title');
+      putSlot(129, op.xAxisTitleFormula, 'chart x-axis title');
+      putSlot(130, op.yAxisTitleFormula, 'chart y-axis title');
+      putSlot(131, op.xFormula, 'chart categories', formulaOccId);
+      const isXY = chartType === 'scatter' || chartType === 'bubble';
+      for (let i = 0; i < series.length; i++) {
+        const s = series[i];
+        if (!s || typeof s.yFormula !== 'string' || !s.yFormula.length) {
+          ctx.fail('validation-error', 'invalid-chart-series', `series[${i}] requires yFormula`);
+        }
+        putSlot(133 + 2 * i, s.yFormula, `chart series ${i} data`, formulaOccId);
+        putSlot(134 + 2 * i, s.nameFormula, `chart series ${i} name`);
+        if (isXY) {
+          if (typeof s.xFormula !== 'string' || !s.xFormula.length) {
+            ctx.fail('validation-error', 'invalid-chart-series', `series[${i}] requires xFormula for ${chartType} charts`);
+          }
+          putSlot(133 + 2 * series.length + 2 * i, s.xFormula, `chart series ${i} x`, formulaOccId);
+        }
+        if (chartType === 'bubble') {
+          if (typeof s.radiusFormula !== 'string' || !s.radiusFormula.length) {
+            ctx.fail('validation-error', 'invalid-chart-series', `series[${i}] requires radiusFormula for bubble charts`);
+          }
+          putSlot(133 + 4 * series.length + 2 * i, s.radiusFormula, `chart series ${i} radius`, formulaOccId);
+        }
+      }
+      uuidEdits(c, objId, false);
+      extra.chartType = chartType;
+      extra.dataSource = dataSource;
       break;
     }
     case 'portal': {
@@ -2066,8 +2205,36 @@ export interface UpdateLayoutObjectOperation extends DesignExtensionOperation, L
   /** Absolute layout coordinates (nested objects are converted to their parent's coordinates). */
   readonly bounds?: BoundsSpec;
   readonly label?: string;
+  readonly text?: string;
+  readonly imageId?: number;
   readonly scriptId?: IdOrHandle;
   readonly scriptParameterFormula?: string;
+  // web viewer updates
+  readonly urlFormula?: string;
+  readonly allowInteraction?: boolean;
+  readonly showProgress?: boolean;
+  readonly showStatus?: boolean;
+  readonly autoEncode?: boolean;
+  // chart
+  readonly chartType?: 'column' | 'stacked-column' | 'bar' | 'stacked-bar' | 'line' | 'area' | 'pie' | 'scatter' | 'bubble';
+  readonly dataSource?: 'found-set' | 'delimited' | 'record' | 'related';
+  readonly relatedOccurrenceId?: IdOrHandle;
+  readonly summarized?: boolean;
+  readonly titleFormula?: string;
+  readonly xAxisTitleFormula?: string;
+  readonly yAxisTitleFormula?: string;
+  readonly xFormula?: string;
+  readonly series?: readonly { readonly yFormula: string; readonly nameFormula?: string; readonly xFormula?: string; readonly radiusFormula?: string }[];
+  // portal updates
+  readonly rows?: number;
+  readonly scrollBar?: 'always' | 'whenScrolling' | 'never';
+  readonly allowDelete?: boolean;
+  readonly alternateRowState?: boolean;
+  readonly activeRowState?: boolean;
+  readonly filterFormula?: string | null;
+  readonly sort?: readonly { readonly fieldId: IdOrHandle; readonly order: 'asc' | 'desc' }[] | null;
+  // popover updates
+  readonly popoverTitle?: string | null;
 }
 
 function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPlanningContext): void {
@@ -2075,18 +2242,35 @@ function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
   const layoutId = ctx.resolveId(op.layoutId, 'layoutId');
   const objectId = ctx.resolveId(op.objectId, 'objectId');
   const { info, node: layNode } = requireLayout(ctx, layoutId);
+  const hasTypeSpecificUpdate =
+    op.text !== undefined ||
+    op.imageId !== undefined ||
+    op.urlFormula !== undefined ||
+    op.allowInteraction !== undefined ||
+    op.showProgress !== undefined ||
+    op.showStatus !== undefined ||
+    op.autoEncode !== undefined ||
+    op.rows !== undefined ||
+    op.scrollBar !== undefined ||
+    op.allowDelete !== undefined ||
+    op.alternateRowState !== undefined ||
+    op.activeRowState !== undefined ||
+    op.filterFormula !== undefined ||
+    op.sort !== undefined ||
+    op.popoverTitle !== undefined;
   if (
     op.name === undefined &&
     op.bounds === undefined &&
     op.label === undefined &&
     op.scriptId === undefined &&
     op.scriptParameterFormula === undefined &&
+    !hasTypeSpecificUpdate &&
     ATTRIBUTE_KEYS.every((k) => op[k] === undefined)
   ) {
     ctx.fail(
       'validation-error',
       'empty-layout-object-update',
-      `update_layout_object requires at least one of name, bounds, label, scriptId, scriptParameterFormula, ${ATTRIBUTE_KEYS.join(', ')}`,
+      `update_layout_object requires at least one of name, bounds, label, text, imageId, scriptId, scriptParameterFormula, urlFormula, portal/popover options, or ${ATTRIBUTE_KEYS.join(', ')}`,
     );
   }
 
@@ -2104,7 +2288,7 @@ function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
   const companionNode = layNode.child(5)?.child(objectId);
 
   if (op.bounds !== undefined) {
-    const bounds = validateBounds(op.bounds, ctx);
+    const bounds = validateBounds(op.bounds, ctx, 'bounds', objType === 4);
     const o = ed.originFor(objectId);
     const rel = { top: bounds.top - o.top, left: bounds.left - o.left, bottom: bounds.bottom - o.top, right: bounds.right - o.left };
     ed.set(objectId, replacePbField(ed.msg(objectId), 4, pbBytes(4, encodeBounds(rel))));
@@ -2115,13 +2299,18 @@ function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
     if (!actionFieldNum) {
       ctx.fail('unsupported', 'unsupported-layout-object-action', `object ${objectId} (type ${objType}) is not a button`);
     }
+    if (op.scriptId === null) {
+      // Clear button action (revert to action-less button)
+      const clearedAction = Buffer.concat([pbVarint(1, 0), pbVarint(2, 0), pbVarint(5, 8), pbVarint(6, 0)]);
+      ed.set(objectId, replacePbField(ed.msg(objectId), actionFieldNum, pbBytes(actionFieldNum, clearedAction)));
+    } else {
     const objPb = Pb.parse(ed.msg(objectId));
     let actionRaw = objPb?.bytes(actionFieldNum) ? Buffer.from(objPb.bytes(actionFieldNum)!) : undefined;
     const stepRawExisting = actionRaw ? Pb.parse(actionRaw)?.bytes(3) : undefined;
     let stepPb = stepRawExisting ? Pb.parse(stepRawExisting) : undefined;
     let stepRaw = stepRawExisting ? Buffer.from(stepRawExisting) : undefined;
-    if ((!actionRaw || !stepRaw) && objType === 10 && op.scriptId !== undefined) {
-      // A button (or button bar segment) without an action gets a new Perform Script step.
+    if ((!actionRaw || !stepRaw || stepPb?.num(1) !== 1) && op.scriptId !== undefined) {
+      // A button (or button bar segment / popover) without a Perform Script action gets a new Perform Script step.
       stepRaw = Buffer.concat([pbVarint(1, 1), pbVarint(2, 0), pbVarint(3, 64), pbBytes(4, Buffer.alloc(14))]);
       stepPb = Pb.parse(stepRaw);
       actionRaw = actionRaw ?? Buffer.concat([pbVarint(1, 0), pbVarint(2, 0), pbVarint(5, 8), pbVarint(6, 0)]);
@@ -2131,7 +2320,7 @@ function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
     }
 
     let newStepMsg = Buffer.from(stepRaw);
-    let stepChanged = !stepRawExisting;
+    let stepChanged = !stepRawExisting || stepPb?.num(1) !== 1;
 
     if (op.scriptId !== undefined) {
       if (companionNode?.child(17)?.kv.has(32)) {
@@ -2170,30 +2359,148 @@ function handleUpdateLayoutObject(rawOp: DesignExtensionOperation, ctx: DesignPl
       const newActionMsg = replacePbField(Buffer.from(actionRaw), 3, pbBytes(3, newStepMsg));
       ed.set(objectId, replacePbField(ed.msg(objectId), actionFieldNum, pbBytes(actionFieldNum, newActionMsg)));
     }
+    }
   }
 
-  if (op.label !== undefined) {
-    if (typeof op.label !== 'string' || op.label.length === 0) {
-      ctx.fail('validation-error', 'invalid-button-label', 'label must be a non-empty string');
+  const textOrLabel = op.label ?? (objType === 2 ? op.text : undefined);
+  if (textOrLabel !== undefined) {
+    if (typeof textOrLabel !== 'string' || textOrLabel.length === 0) {
+      ctx.fail('validation-error', 'invalid-button-label', 'label/text must be a non-empty string');
     }
     if (objType === 2) {
       // Text objects: inline k1, or the long-text child 1 when the encoded text is longer than an inline value.
-      if (op.label.length > 30000) ctx.fail('validation-error', 'invalid-text', 'text must be at most 30000 characters');
-      emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, op.label, 'label'));
+      if (textOrLabel.length > 30000) ctx.fail('validation-error', 'invalid-text', 'text must be at most 30000 characters');
+      emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, textOrLabel, 'label'));
     } else {
-      if (op.label.length > 200) ctx.fail('validation-error', 'invalid-button-label', 'label must be a non-empty string (<= 200 chars)');
+      if (textOrLabel.length > 200) ctx.fail('validation-error', 'invalid-button-label', 'label must be a non-empty string (<= 200 chars)');
       if (objType !== 8 && objType !== 10 && objType !== 12 && objType !== 14 && objType !== 15) {
         ctx.fail('unsupported', 'unsupported-label-object-type', `object ${objectId} (type ${objType}) does not support label updates`);
       }
       if (objType === 12) {
         // Tab panels keep the tab title as k1 text and as the child 2 label calculation.
-        emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, op.label, 'label'));
-        putLabelCalc(c, objectId, op.label, 'label');
+        emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, textOrLabel, 'label'));
+        putLabelCalc(c, objectId, textOrLabel, 'label');
       } else if (companionNode?.kv.has(1) || companionNode?.children.has(1)) {
-        emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, op.label, 'label'));
+        emitTextOrLong(ctx, companionPath, companionNode, 1, encodeTextOr(ctx, textOrLabel, 'label'));
       } else {
-        putLabelCalc(c, objectId, op.label, 'label');
+        putLabelCalc(c, objectId, textOrLabel, 'label');
       }
+    }
+  }
+
+  if (op.imageId !== undefined) {
+    if (objType !== 3) ctx.fail('unsupported', 'image-id-on-non-graphic', `object ${objectId} is not a graphic`);
+    if (typeof op.imageId !== 'number' || !Number.isInteger(op.imageId) || op.imageId < 1) {
+      ctx.fail('validation-error', 'invalid-image-id', 'imageId must be a positive integer');
+    }
+    ed.set(objectId, setPbFieldRecords(ed.msg(objectId), 10, [pbBytes(10, pbVarint(1, op.imageId))]));
+  }
+
+  if (
+    op.urlFormula !== undefined ||
+    op.allowInteraction !== undefined ||
+    op.showProgress !== undefined ||
+    op.showStatus !== undefined ||
+    op.autoEncode !== undefined
+  ) {
+    if (objType !== 13) ctx.fail('unsupported', 'web-viewer-update-on-non-web-viewer', `object ${objectId} is not a web viewer`);
+    if (op.urlFormula !== undefined) {
+      const urlCompiled = compileLayoutCalc(ctx, op.urlFormula, info.occurrenceId, 'web viewer URL');
+      putCalcAt(ctx, [...companionPath, slotKey(128), P(5)], urlCompiled, companionNode?.child(128)?.child(5));
+    }
+    if (
+      op.allowInteraction !== undefined ||
+      op.showProgress !== undefined ||
+      op.showStatus !== undefined ||
+      op.autoEncode !== undefined
+    ) {
+      const extPb = Pb.parse(ed.msg(objectId))?.msg(11);
+      const curFlags = extPb?.num(3);
+      const curOpts = curFlags !== undefined ? webViewerOptions(curFlags) : WEB_VIEWER_DEFAULTS;
+      const nextFlags = webViewerFlags({
+        ...curOpts,
+        ...(op.allowInteraction !== undefined ? { interaction: !!op.allowInteraction } : {}),
+        ...(op.showProgress !== undefined ? { progressBar: !!op.showProgress } : {}),
+        ...(op.showStatus !== undefined ? { statusMessages: !!op.showStatus } : {}),
+        ...(op.autoEncode !== undefined ? { encodeUrl: !!op.autoEncode } : {}),
+      });
+      const extRaw = Pb.parse(ed.msg(objectId))?.bytes(11);
+      const nextExt = extRaw
+        ? setPbFieldRecords(Buffer.from(extRaw), 3, [pbVarint(3, nextFlags)])
+        : Buffer.concat([pbVarint(1, 0x57454256), pbVarint(2, 0), pbVarint(3, nextFlags)]);
+      ed.set(objectId, setPbFieldRecords(ed.msg(objectId), 11, [pbBytes(11, nextExt)]));
+    }
+  }
+
+  if (
+    op.rows !== undefined ||
+    op.scrollBar !== undefined ||
+    op.allowDelete !== undefined ||
+    op.alternateRowState !== undefined ||
+    op.activeRowState !== undefined ||
+    op.filterFormula !== undefined ||
+    op.sort !== undefined
+  ) {
+    if (objType !== 9) ctx.fail('unsupported', 'portal-update-on-non-portal', `object ${objectId} is not a portal`);
+    const pRaw = Pb.parse(ed.msg(objectId))?.bytes(15);
+    if (!pRaw) ctx.fail('unsupported', 'unsupported-portal-object', `portal object ${objectId} has no portal message`);
+    let pMsg = Buffer.from(pRaw);
+    const pPb = Pb.parse(pMsg);
+    const rawTo = pPb?.num(2);
+    const occId = rawTo !== undefined ? rawTo - TO_BASE : undefined;
+    let flags = pPb?.num(3) ?? 0;
+    if (op.rows !== undefined) {
+      if (!Number.isInteger(op.rows) || op.rows < 1 || op.rows > 500) ctx.fail('validation-error', 'invalid-portal-rows', 'rows must be an integer 1..500');
+      pMsg = setPbFieldRecords(pMsg, 6, [pbVarint(6, op.rows)]);
+    }
+    if (op.scrollBar !== undefined) {
+      if (!['always', 'whenScrolling', 'never'].includes(op.scrollBar)) ctx.fail('validation-error', 'invalid-portal-scroll-bar', "scrollBar must be 'always', 'whenScrolling' or 'never'");
+      flags = (flags & ~(1 | 0x100)) | (op.scrollBar !== 'never' ? 1 : 0) | (op.scrollBar === 'whenScrolling' ? 0x100 : 0);
+    }
+    if (op.allowDelete !== undefined) flags = op.allowDelete ? (flags | 4) : (flags & ~4);
+    if (op.alternateRowState !== undefined) flags = op.alternateRowState ? (flags | 0x10) : (flags & ~0x10);
+    if (op.activeRowState !== undefined) flags = op.activeRowState ? (flags | 0x20) : (flags & ~0x20);
+    if (op.filterFormula !== undefined) {
+      const fPath = [...companionPath, KEY_PORTAL_FILTER];
+      const existingF = companionNode?.child(37);
+      if (op.filterFormula === null || op.filterFormula === '') {
+        flags &= ~0x80;
+        if (calcExistsAt(ctx, fPath, existingF)) deleteCalcAt(ctx, fPath, existingF);
+      } else {
+        flags |= 0x80;
+        putCalcAt(ctx, fPath, compileLayoutCalc(ctx, op.filterFormula, info.occurrenceId, 'portal filter'), existingF);
+      }
+    }
+    if (op.sort !== undefined) {
+      if (op.sort === null || op.sort.length === 0) {
+        flags &= ~8;
+        if (companionNode?.kv.has(10)) ctx.edits.push({ op: 'delete', path: companionPath, key: { kind: 'kv', key: 10 } });
+      } else {
+        if (occId === undefined) ctx.fail('unsupported', 'unknown-portal-occurrence', `portal ${objectId} has no table occurrence`);
+        flags |= 8;
+        ctx.edits.push({ op: 'put', path: companionPath, key: { kind: 'kv', key: 10 }, data: portalSortBytes(c, occId, op.sort) });
+      }
+    }
+    pMsg = setPbFieldRecords(pMsg, 3, [pbVarint(3, flags)]);
+    ed.set(objectId, setPbFieldRecords(ed.msg(objectId), 15, [pbBytes(15, pMsg)]));
+  }
+
+  if (op.popoverTitle !== undefined) {
+    const popId = objType === 15 ? objectId : objType === 14 ? Pb.parse(ed.msg(objectId))?.msg(17)?.num(3) : undefined;
+    if (popId === undefined || !ed.has(popId) || ed.type(popId) !== 15) {
+      ctx.fail('unsupported', 'popover-title-on-non-popover', `object ${objectId} is not a popover or popover button`);
+    }
+    if (op.popoverTitle === null || op.popoverTitle === '') {
+      ed.set(popId, setPbFieldRecords(ed.msg(popId), 18, [pbBytes(18, pbVarint(1, 2))]));
+      const tPath = [...companionPathOf(L, popId), P(2)];
+      const existingT = layNode.child(5)?.child(popId)?.child(2);
+      if (calcExistsAt(ctx, tPath, existingT)) deleteCalcAt(ctx, tPath, existingT);
+    } else {
+      if (typeof op.popoverTitle !== 'string' || op.popoverTitle.length > 200) {
+        ctx.fail('validation-error', 'invalid-popover-title', 'popoverTitle must be a string of at most 200 characters');
+      }
+      ed.set(popId, setPbFieldRecords(ed.msg(popId), 18, [pbBytes(18, pbVarint(1, 0))]));
+      putLabelCalc(c, popId, op.popoverTitle, 'popover title');
     }
   }
 

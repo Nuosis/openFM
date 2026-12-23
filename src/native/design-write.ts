@@ -399,6 +399,7 @@ function addFieldChunks(
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 16 }, data: encodeText(name) },
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 216 }, data: randomUuid16() },
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 217 }, data: randomUuid16() },
+    { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(1) },
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 31873, wide: true }, data: encodeText('fm-rebuild') },
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 31874, wide: true }, data: encodeText(accountName) },
     { op: 'put', path: [T, Buffer.of(3), Buffer.of(5), F], key: { kind: 'kv', key: 31875, wide: true }, data: timestampBytes },
@@ -477,18 +478,21 @@ function emitReachabilityUpdates(
       }
     }
     const existingNode = readNode(db, 3, 17, 1, 8)?.children.get(src);
-    const existingHexes = new Set<string>(
-      (existingNode?.data ?? []).map((d) => Buffer.from(d).toString('hex')),
-    );
+    const existingHexes = new Set<string>([
+      ...(existingNode?.data ?? []).map((d) => Buffer.from(d).toString('hex')),
+      ...(existingNode?.kvLong ?? []).map((e) => Buffer.concat([e.key, e.data]).toString('hex')),
+    ]);
     const srcSeg = encodeToSeg(src);
     for (const [dst, hopRel] of firstHop) {
-      const payload = Buffer.concat([encodeToSeg(dst), encodeSerialKey(hopRel)]);
-      if (!existingHexes.has(payload.toString('hex'))) {
+      const dstSeg = encodeToSeg(dst);
+      const hopSer = encodeSerialKey(hopRel);
+      const payloadHex = Buffer.concat([dstSeg, hopSer]).toString('hex');
+      if (!existingHexes.has(payloadHex)) {
         edits.push({
           op: 'put',
           path: [Buffer.of(3), Buffer.of(17), Buffer.of(1), Buffer.of(8), srcSeg],
-          key: { kind: 'data', matchData: payload },
-          data: payload,
+          key: { kind: 'kvlong', key: dstSeg },
+          data: hopSer,
         });
       }
     }
@@ -560,8 +564,8 @@ export function planDesignEdits(
   if (!Array.isArray(operations) || operations.length === 0) {
     return { ok: false, category: 'validation-error', code: 'empty-design-operations', message: 'at least one design operation is required' };
   }
-  if (operations.length > 32) {
-    return { ok: false, category: 'validation-error', code: 'too-many-design-operations', message: 'at most 32 design operations per transaction' };
+  if (operations.length > 128) {
+    return { ok: false, category: 'validation-error', code: 'too-many-design-operations', message: 'at most 128 design operations per transaction' };
   }
 
   const timestampBytes = catalogTimestampBytes(db);
@@ -773,8 +777,11 @@ export function planDesignEdits(
         const cw = catalogCollationWeights(name);
 
         // Update base table catalog header + name/ordinal indexes + definition
+        const tblHdrMod = readSerialOrDefault(readNode(db, 3, 16, 1)?.kv.get(252), 0) + 1;
         edits.push(
+          { op: 'put', path: [Buffer.of(3), Buffer.of(16), Buffer.of(1)], key: { kind: 'kv', key: 0 }, data: ST },
           { op: 'put', path: [Buffer.of(3), Buffer.of(16), Buffer.of(1)], key: { kind: 'kv', key: 4 }, data: u32be(tableCount) },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(16), Buffer.of(1)], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(tblHdrMod) },
           {
             op: 'put',
             path: [Buffer.of(3), Buffer.of(16), Buffer.of(1), Buffer.of(1)],
@@ -1160,23 +1167,24 @@ export function planDesignEdits(
 
         leftOcc.modCount += 1;
         rightOcc.modCount += 1;
-        const leftAdjData = Buffer.concat([rightSeg, SR]);
-        const rightAdjData = Buffer.concat([leftSeg, SR]);
 
+        const relHdrMod = readSerialOrDefault(readNode(db, 3, 251, 1)?.kv.get(252), 0) + 1;
         edits.push(
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(1)], key: { kind: 'kv', key: 0 }, data: SR },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(1)], key: { kind: 'kv', key: 4 }, data: u32be(relCount) },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(1)], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(relHdrMod) },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 2 }, data: k2 },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R, Buffer.of(3)], key: { kind: 'kv', key: 1 }, data: pred },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 216 }, data: randomUuid16() },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 217 }, data: randomUuid16() },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(1) },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 31873, wide: true }, data: encodeText('fm-rebuild') },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 31874, wide: true }, data: encodeText(accountName) },
           { op: 'put', path: [Buffer.of(3), Buffer.of(251), Buffer.of(5), R], key: { kind: 'kv', key: 31875, wide: true }, data: timestampBytes },
-          // Adjacency entries on both TOs
-          { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), leftSeg, Buffer.of(251)], key: { kind: 'data', matchData: leftAdjData }, data: leftAdjData },
+          // Adjacency entries on both TOs (HBAM 0x12: 3-byte key = neighbor TO seg, 2-byte value = S(relId))
+          { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), leftSeg, Buffer.of(251)], key: { kind: 'kvlong', key: rightSeg }, data: SR },
           { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), leftSeg], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(leftOcc.modCount) },
-          { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), rightSeg, Buffer.of(251)], key: { kind: 'data', matchData: rightAdjData }, data: rightAdjData },
+          { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), rightSeg, Buffer.of(251)], key: { kind: 'kvlong', key: leftSeg }, data: SR },
           { op: 'put', path: [Buffer.of(3), Buffer.of(17), Buffer.of(5), rightSeg], key: { kind: 'kv', key: 252 }, data: encodeSerialKey(rightOcc.modCount) },
         );
 

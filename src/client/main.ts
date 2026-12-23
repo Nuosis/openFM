@@ -1153,6 +1153,11 @@ function env(): RenderEnv | undefined {
     editGlobal,
     saveRecord: (recordId?: number) => void saveCurrentRecord(recordId),
     runButton,
+    fireObjectTrigger: (event: string, objectId: number, recordId?: number) => {
+      const v = state.view;
+      if (!v) return Promise.resolve(true);
+      return fireTrigger(event as api.TriggerName, v.layoutId, recordId, objectId);
+    },
     navigateLayout,
     openRelated,
     renderChoiceControl,
@@ -1317,6 +1322,13 @@ async function openLayout(layoutId: number, opts?: { initialViewAs?: ViewAsMode;
   const fileId = state.fileId;
   const file = fileId ? state.files.get(fileId) : undefined;
   if (!file || !fileId) return;
+  if (!opts?.skipTriggers && state.view && state.view.layoutId !== layoutId) {
+    const prevTriggers: any[] = state.view.model?.layoutTriggers ?? [];
+    if (prevTriggers.some((t) => t.event === 'OnLayoutExit')) {
+      const ok = await fireTrigger('OnLayoutExit', state.view.layoutId, state.view.records[state.view.index]?.recordId);
+      if (!ok) return;
+    }
+  }
   closePanel();
   state.latest.cancelAll();
   const { ticket } = state.latest.begin('layout');
@@ -1594,8 +1606,12 @@ const quickNav = createQuickNav({
   onViewAs: (mode) => {
     const view = state.view;
     if (!view) return;
+    const prev = view.viewAs;
     view.viewAs = mode;
     render();
+    if (prev !== mode && (view.model.layoutTriggers ?? []).some((t: any) => t.event === 'OnViewChange')) {
+      void fireTrigger('OnViewChange', view.layoutId, view.records[view.index]?.recordId);
+    }
   },
   onJumpRecord: (oneBasedIndex) => {
     const view = state.view;
@@ -1931,29 +1947,37 @@ async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallb
   }
 }
 
-async function fireTrigger(trigger: 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad', layoutId: number, recordId?: number): Promise<void> {
+async function fireTrigger(trigger: api.TriggerName, layoutId: number, recordId?: number, objectId?: number): Promise<boolean> {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
-  if (!file || triggerDepth >= 3) return;
+  if (!file || triggerDepth >= 3) return true;
   triggerDepth++;
   try {
     const activeViewId = state.view?.layoutId === layoutId ? state.view.viewId : undefined;
     const res = await api.runTriggerScript(file.id, {
       trigger,
       layoutId,
+      ...(objectId !== undefined ? { objectId } : {}),
       ...(activeViewId ? { viewId: activeViewId } : {}),
       ...(recordId !== undefined ? { recordId } : {}),
       globalVariables: file.globalVariables,
     });
-    if (state.fileId !== file.id) return;
+    if (state.fileId !== file.id) return true;
     if (res.data.executed) {
       await applyScriptOutcome(file, res.data, recordId, true);
+      const exitVal = res.data.exitResult;
+      if (exitVal !== undefined && exitVal !== null) {
+        const norm = String(exitVal).trim().toLowerCase();
+        if (norm === '0' || norm === 'false') return false;
+      }
     }
+    return true;
   } catch (e) {
     if (!handle(e, file.id)) {
       if (e instanceof ApiError && e.status !== 403 && e.code !== 'script-step-unsupported') {
         notice(`${trigger}: ${e.message}`);
       }
     }
+    return true;
   } finally {
     triggerDepth--;
   }
@@ -2029,6 +2053,13 @@ async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
     notice('Edited record is no longer in the current view');
     render();
     return;
+  }
+  if ((view.model.layoutTriggers ?? []).some((t: any) => t.event === 'OnRecordCommit')) {
+    const ok = await fireTrigger('OnRecordCommit', view.layoutId, rec.recordId);
+    if (!ok) {
+      notice('Record commit cancelled by OnRecordCommit trigger');
+      return;
+    }
   }
   writeBusy = true;
   syncControls();

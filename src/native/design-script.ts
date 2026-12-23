@@ -669,10 +669,63 @@ function scriptPath(sid: number): Buffer[] {
   return [P17, P5, encPathInt(sid)];
 }
 
+/**
+ * Link FileMaker control-flow jump targets in bytes 22..23 of each 28-byte step record:
+ *  - If (68) / Else If (125) -> index of matching Else If / Else / End If
+ *  - Else (69) -> index of matching End If
+ *  - End If (70) -> 0
+ *  - Loop (71) / Exit Loop If (72) -> index of matching End Loop
+ *  - End Loop (73) -> index of matching Loop
+ */
+function linkControlFlowJumps(steps: readonly { bytes: Buffer }[]): void {
+  const stepIdAt = (i: number): number => {
+    const raw = steps[i].bytes.readUInt16BE(20);
+    return raw > 0x8000 ? 0x10000 - raw : raw;
+  };
+  const ifStack: number[] = [];
+  const loopStack: { loopIdx: number; exits: number[] }[] = [];
+  for (let i = 0; i < steps.length; i++) {
+    const sid = stepIdAt(i);
+    if (sid === 68) {
+      steps[i].bytes.writeUInt16BE(0, 22);
+      ifStack.push(i);
+    } else if (sid === 125 || sid === 69) {
+      if (ifStack.length > 0) {
+        const prev = ifStack.pop()!;
+        steps[prev].bytes.writeUInt16BE(i, 22);
+      }
+      steps[i].bytes.writeUInt16BE(0, 22);
+      ifStack.push(i);
+    } else if (sid === 70) {
+      if (ifStack.length > 0) {
+        const prev = ifStack.pop()!;
+        steps[prev].bytes.writeUInt16BE(i, 22);
+      }
+      steps[i].bytes.writeUInt16BE(0, 22);
+    } else if (sid === 71) {
+      steps[i].bytes.writeUInt16BE(0, 22);
+      loopStack.push({ loopIdx: i, exits: [] });
+    } else if (sid === 72) {
+      steps[i].bytes.writeUInt16BE(0, 22);
+      if (loopStack.length > 0) loopStack[loopStack.length - 1].exits.push(i);
+    } else if (sid === 73) {
+      if (loopStack.length > 0) {
+        const frame = loopStack.pop()!;
+        steps[frame.loopIdx].bytes.writeUInt16BE(i, 22);
+        for (const ex of frame.exits) steps[ex].bytes.writeUInt16BE(i, 22);
+        steps[i].bytes.writeUInt16BE(frame.loopIdx, 22);
+      } else {
+        steps[i].bytes.writeUInt16BE(0, 22);
+      }
+    }
+  }
+}
+
 function emitScriptSteps(ctx: DesignPlanningContext, st: ScriptBatchState, s: ScriptState): void {
   const base = scriptPath(s.id);
   const edits: CatalogEdit[] = [];
   if (s.stepsChanged) {
+    linkControlFlowJumps(s.steps);
     const table = s.steps.length ? Buffer.concat(s.steps.map((r) => r.bytes)) : undefined;
     edits.push(...longValueEdits(base, 4, table, s.origK4));
     if (s.lastInst !== s.origLastInst) {

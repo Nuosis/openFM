@@ -163,7 +163,9 @@ function request(
         ...(url.protocol === 'https:'
           ? {
               rejectUnauthorized: cfg.acceptUntrustedTls !== true,
-              servername: isIP(sniHost) ? undefined : sniHost,
+              minVersion: 'TLSv1.2' as const,
+              maxVersion: 'TLSv1.2' as const,
+              servername: isIP(sniHost) ? '' : sniHost,
               ...(cfg.ca ? { ca: cfg.ca } : {}),
             }
           : {}),

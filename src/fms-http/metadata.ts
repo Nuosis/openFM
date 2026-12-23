@@ -82,10 +82,11 @@ export async function fmsHttpsGet(params: {
         ...(lookup ? { lookup } : {}),
         ...(isHttps
           ? {
-              ...(servername && !params.baseUrlOverride ? { servername } : {}),
+              ...(servername && !params.baseUrlOverride ? { servername } : !params.baseUrlOverride ? { servername: '' } : {}),
               ...(params.ca ? { ca: params.ca } : {}),
               rejectUnauthorized: !params.acceptUntrustedTls,
               minVersion: 'TLSv1.2' as const,
+              maxVersion: 'TLSv1.2' as const,
             }
           : {}),
       },

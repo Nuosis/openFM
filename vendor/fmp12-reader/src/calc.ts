@@ -23,59 +23,66 @@ export class CalcDecodeError extends Error {}
 // (argument shapes, comments, neighbouring ids, values FileMaker stored).
 const ONE_BYTE: Record<number, string> = {
   0x1e: 'not', 0x1f: 'and', 0x20: 'or', 0x21: 'xor', 0x22: 'True', 0x23: 'False', 0x24: '¶',
-  0x25: '+', 0x26: '-', 0x27: '*', 0x28: '/', 0x29: '^', 0x2a: 'Div', 0x2b: 'Mod', 0x2d: 'Abs', 0x2f: 'Int',
-  // 0x36 / 0x37: Floor (a ms timestamp split into seconds and Right ( utc ; 3 ))
-  // and its pair Ceiling; inferred, no stored value to confirm them.
-  0x36: 'Floor', 0x37: 'Ceiling',
-  // 0x3a: digit count as Int ( Log ( n ) ) + 1 (private samples); 0x53: word count beside Length (private samples).
-  0x3a: 'Log', 0x53: 'WordCount',
-  // 0x33 Sign: Choose ( 1 + Sign ( n ) ; ... ) with three branches for < 0, 0 and > 0 (fmIDE's fmJAML).
-  0x33: 'Sign',
-  0x30: 'GetAsText', 0x31: 'Random', 0x32: 'Round', 0x3e: 'GetAsBoolean', 0x3f: 'GetValue',
+  0x25: '+', 0x26: '-', 0x27: '*', 0x28: '/', 0x29: '^', 0x2a: 'Div', 0x2b: 'Mod', 0x2d: 'Abs', 0x2e: 'Exp', 0x2f: 'Int',
+  0x30: 'GetAsText', 0x31: 'Random', 0x32: 'Round', 0x33: 'Sign', 0x34: 'Sqrt', 0x35: 'Truncate', 0x36: 'Floor', 0x37: 'Ceiling',
+  0x38: 'Lg', 0x39: 'Ln', 0x3a: 'Log', 0x3b: 'Factorial', 0x3c: 'Combination', 0x3d: 'SetPrecision', 0x3e: 'GetAsBoolean', 0x3f: 'GetValue',
+  0x40: 'SetRecursion',
   0x41: '<', 0x42: '<=', 0x43: '≤', 0x44: '=', 0x45: '<>', 0x46: '≠', 0x47: '>=', 0x48: '≥', 0x49: '>', 0x4a: 'EvaluationError',
-  // 0x51 Exact: not IsEmpty ( t ) and Exact ( GetAsNumber ( t ) ; t ) tests for a number (fmIDE's fmJAML.IsNumber).
-  0x51: 'Exact',
   0x4b: 'If', 0x4c: 'Case', 0x4d: 'Choose', 0x4e: 'IsEmpty', 0x4f: 'IsValid', 0x50: '&',
-  0x52: 'Length', 0x54: 'Lower', 0x55: 'Upper', 0x56: 'Proper', 0x57: 'Left', 0x58: 'Middle', 0x59: 'Right',
+  0x51: 'Exact', 0x52: 'Length', 0x53: 'WordCount', 0x54: 'Lower', 0x55: 'Upper', 0x56: 'Proper', 0x57: 'Left', 0x58: 'Middle', 0x59: 'Right',
   0x5a: 'LeftWords', 0x5b: 'MiddleWords', 0x5c: 'RightWords', 0x5d: 'LeftValues', 0x5e: 'MiddleValues', 0x5f: 'RightValues',
   0x60: 'PatternCount', 0x61: 'Position', 0x62: 'Replace', 0x63: 'Substitute', 0x64: 'Trim', 0x65: 'Filter', 0x66: 'FilterValues',
-  // 0x6f SerialIncrement: Year ( d ) & SerialIncrement ( "-00" ; Month ( d ) ) pads to two digits (fmIDE's fmJAML).
-  0x6f: 'SerialIncrement',
-  0x68: 'GetAsNumber', 0x69: 'GetAsTimestamp', 0x6a: 'GetAsTime', 0x6b: 'GetAsDate', 0x6d: 'GetAsCSS', 0x6e: 'ValueCount',
-  // 0x70-0x79 run through FileMaker's date functions in alphabetical order.
+  0x68: 'GetAsNumber', 0x69: 'GetAsTimestamp', 0x6a: 'GetAsTime', 0x6b: 'GetAsDate', 0x6c: 'GetAsSVG', 0x6d: 'GetAsCSS', 0x6e: 'ValueCount', 0x6f: 'SerialIncrement',
   0x70: 'Date', 0x71: 'Day', 0x72: 'DayName', 0x73: 'DayOfWeek', 0x74: 'DayOfYear', 0x75: 'Month', 0x76: 'MonthName',
   0x77: 'WeekOfYear', 0x78: 'WeekOfYearFiscal', 0x79: 'Year',
   0x7a: 'Hour', 0x7b: 'Minute', 0x7c: 'Seconds', 0x7d: 'Time', 0x7e: 'Timestamp',
-  0x80: 'Count', 0x81: 'Max', 0x82: 'Min', 0x83: 'StDev', 0x85: 'Sum', 0x86: 'GetSummary', 0x87: 'List', 0x88: 'Extend', 0x8b: 'GetNthRecord', 0x9b: 'Get',
-  // 0xa6 TextStyleRemove: TextStyleAdd ( TextStyleRemove ( "/" ; Bold ) ; 0 ), between its pair and RGB (fmIDE).
-  0xa3: 'TextSize', 0xa4: 'TextColor', 0xa5: 'TextStyleAdd', 0xa6: 'TextStyleRemove', 0xa7: 'RGB',
-  // Text styles in the order of FileMaker 7's list (0xb0 Strikethrough is confirmed by a field named so).
+  0x7f: 'Average', 0x80: 'Count', 0x81: 'Max', 0x82: 'Min', 0x83: 'StDev', 0x84: 'StDevP', 0x85: 'Sum', 0x86: 'GetSummary',
+  0x87: 'List', 0x88: 'Extend', 0x89: 'GetRepetition', 0x8a: 'Last', 0x8b: 'GetNthRecord',
+  0x8c: 'FV', 0x8d: 'NPV', 0x8e: 'PMT', 0x8f: 'PV',
+  0x94: 'Atan', 0x95: 'Cos', 0x96: 'Degrees', 0x97: 'Pi', 0x98: 'Radians', 0x99: 'Sin', 0x9a: 'Tan', 0x9b: 'Get',
+  0x9d: 'Acos', 0x9e: 'Asin',
+  0xa0: 'Variance', 0xa1: 'VarianceP', 0xa2: 'TextFont', 0xa3: 'TextSize', 0xa4: 'TextColor', 0xa5: 'TextStyleAdd', 0xa6: 'TextStyleRemove',
+  0xa7: 'RGB', 0xa8: 'TextColorRemove', 0xa9: 'TextFontRemove',
   0xaa: 'Plain', 0xab: 'Bold', 0xac: 'Italic', 0xad: 'Underline', 0xae: 'Condense', 0xaf: 'Extend', 0xb0: 'Strikethrough',
   0xb1: 'SmallCaps', 0xb2: 'Superscript', 0xb3: 'Subscript', 0xb4: 'Uppercase', 0xb5: 'Lowercase', 0xb6: 'Titlecase',
-  0xb7: 'WordUnderline', 0xb8: 'DoubleUnderline', 0xb9: 'AllStyles', 0xbb: 'TextFormatRemove', 0xdc: 'Evaluate', 0xdd: 'GetField', 0xde: 'IsValidExpression', 0xdf: 'Let', 0xe2: 'Quote',
-  // 0xec NumToJText ( n ; 1 ; 0 ) adds thousands separators in FormatNumberAsText; 0xf3 TrimAll ( t ; 0 ; 0 ).
-  0xec: 'NumToJText', 0xf3: 'TrimAll',
+  0xb7: 'WordUnderline', 0xb8: 'DoubleUnderline', 0xb9: 'AllStyles', 0xba: 'TextSizeRemove', 0xbb: 'TextFormatRemove',
+  0xbc: 'Lower', 0xbd: 'Higher', 0xbe: 'Roman', 0xbf: 'Greek', 0xc0: 'Cyrillic', 0xc1: 'CentralEurope', 0xc2: 'ShiftJIS',
+  0xc3: 'TraditionalChinese', 0xc4: 'SimplifiedChinese', 0xc5: 'OEM', 0xc6: 'Symbol', 0xc7: 'Other', 0xc8: 'HighlightYellow',
+  0xdc: 'Evaluate', 0xdd: 'GetField', 0xde: 'IsValidExpression', 0xdf: 'Let', 0xe0: 'Lookup', 0xe1: 'LookupNext', 0xe2: 'Quote',
+  0xe6: 'DayNameJ', 0xe7: 'MonthNameJ', 0xe8: 'YearName', 0xe9: 'LunarDate', 0xea: 'SolarDate', 0xeb: 'KanjiNumeral',
+  0xec: 'NumToJText', 0xed: 'Katakana', 0xee: 'Hiragana', 0xef: 'KanaHankaku', 0xf0: 'KanaZenkaku', 0xf1: 'RomanHankaku', 0xf2: 'RomanZenkaku', 0xf3: 'TrimAll',
 };
 
 const TWO_BYTE: Record<number, string> = {
-  0xf800: 'While', 0xf901: 'GetLayoutObjectAttribute', 0xf902: 'ExecuteSQL', 0xf903: 'Base64Decode', 0xf905: 'SortValues',
-  0xf906: 'UniqueValues', 0xf907: 'JSONSetElement',
-  // 0xf908 HexDecode of a hex GIF (fmIDE's _ColorImageRGB); 0xf910 GetRecordIDsFromFoundSet ( 0 ) as a
-  // return-delimited list for FilterValues (Beezwax MultiSelect).
-  0xf908: 'HexDecode', 0xf910: 'GetRecordIDsFromFoundSet',
+  // 0xf8: Special
+  0xf800: 'While',
+  // 0xf9: Var-arg
+  0xf901: 'GetLayoutObjectAttribute', 0xf902: 'ExecuteSQL', 0xf903: 'Base64Decode', 0xf904: 'Furigana', 0xf905: 'SortValues',
+  0xf906: 'UniqueValues', 0xf907: 'JSONSetElement', 0xf908: 'HexDecode', 0xf909: 'GetSensor', 0xf90a: 'ComputeModel',
+  0xf90b: 'GetEmbeddingAsFile', 0xf90c: 'ExecuteSQLe', 0xf90d: 'JSONUniqueValues', 0xf90e: 'JSONRemoveValues',
+  0xf910: 'GetRecordIDsFromFoundSet',
+  // 0xfa: Zero-arg constants
   0xfa00: 'Self', 0xfa01: 'JSONString', 0xfa02: 'JSONNumber', 0xfa03: 'JSONObject', 0xfa04: 'JSONArray',
   0xfa05: 'JSONBoolean', 0xfa06: 'JSONNull', 0xfa07: 'JSONRaw',
-  // Path formats: WinPath when Get ( SystemPlatform ) = -2, else PosixPath (a private sample); URLPath between them.
-  0xfa08: 'PosixPath', 0xfa09: 'URLPath', 0xfa0a: 'WinPath', 0xfb00: 'GetAsURLEncoded', 0xfb01: 'GetFieldName', 0xfb02: 'Code',
-  0xfb03: 'Char', 0xfb07: 'Base64Encode', 0xfb09: 'JSONFormatElements', 0xfc00: 'GetContainerAttribute', 0xfc01: 'JSONGetElement',
-  0xfc02: 'JSONDeleteElement', 0xfc03: 'JSONListKeys', 0xfc04: 'JSONListValues', 0xfc05: 'CryptDigest', 0xfc06: 'Base64EncodeRFC',
-  0xfc0c: 'ConvertFromFileMakerPath', 0xfc0d: 'ConvertToFileMakerPath', 0xfc0e: 'JSONGetElementType', 0xfd00: 'GetThumbnail', 0xfd02: 'TextEncode',
-  // 0xfc12 GetTableDDL ( table list ; True ) builds agentic-fm's ~ddl variable for a model's prompt;
-  // 0xfc07 TextDecode ( $bytes ; "utf-8" ) turns bytes into text (fmIDE).
-  0xfc07: 'TextDecode', 0xfc12: 'GetTableDDL',
-  // FileMaker 2024 AI (Beezwax's public semantic search demos): CosineSimilarity ( embedding ; GLOBAL::semantic_input_embedding )
-  // in a calculation field, GetEmbedding ( account ; model ; text ) in Set Field.
-  0xfc10: 'CosineSimilarity', 0xfd04: 'GetEmbedding',
+  0xfa08: 'PosixPath', 0xfa09: 'URLPath', 0xfa0a: 'WinPath', 0xfa0b: 'LayoutObjectUUID',
+  // 0xfb: One-arg
+  0xfb00: 'GetAsURLEncoded', 0xfb01: 'GetFieldName', 0xfb02: 'Code', 0xfb03: 'Char', 0xfb04: 'GetWidth', 0xfb05: 'GetHeight',
+  0xfb06: 'VerifyContainer', 0xfb07: 'Base64Encode', 0xfb08: 'GetAVPlayerAttribute', 0xfb09: 'JSONFormatElements',
+  0xfb0a: 'HexEncode', 0xfb0b: 'GetModelAttributes', 0xfb0c: 'GetLayoutObjectOwnerInfo', 0xfb0d: 'GetAddonInfo',
+  0xfb0e: 'FindPersistentData', 0xfb0f: 'ReadQRCode', 0xfb10: 'GetBaseTableName', 0xfb11: 'GetEmbeddingAsText',
+  0xfb12: 'GetTokenCount', 0xfb13: 'GetLayoutSchemaAsJSON',
+  // 0xfc: Two-arg
+  0xfc00: 'GetContainerAttribute', 0xfc01: 'JSONGetElement', 0xfc02: 'JSONDeleteElement', 0xfc03: 'JSONListKeys',
+  0xfc04: 'JSONListValues', 0xfc05: 'CryptDigest', 0xfc06: 'Base64EncodeRFC', 0xfc07: 'TextDecode',
+  0xfc08: 'CryptEncrypt', 0xfc09: 'CryptDecrypt', 0xfc0a: 'CryptEncryptBase64', 0xfc0b: 'CryptDecryptBase64',
+  0xfc0c: 'ConvertFromFileMakerPath', 0xfc0d: 'ConvertToFileMakerPath', 0xfc0e: 'JSONGetElementType', 0xfc0f: 'GetLiveText',
+  0xfc10: 'CosineSimilarity', 0xfc11: 'GetLiveTextAsJSON', 0xfc12: 'GetTableDDL', 0xfc13: 'MLRegressionPredict',
+  0xfc14: 'GetRagSpaceInfo',
+  // 0xfd: Three-arg
+  0xfd00: 'GetThumbnail', 0xfd01: 'CryptAuthCode', 0xfd02: 'TextEncode', 0xfd03: 'JSONMakeArray', 0xfd04: 'GetEmbedding',
+  0xfd05: 'JSONValueExists', 0xfd06: 'JSONValueCount', 0xfd07: 'JSONAnyValuesExist',
+  // 0xfe: Four-arg
+  0xfe00: 'CryptGenerateSignature', 0xfe01: 'CryptVerifySignature', 0xfe02: 'SetPersistentData', 0xfe03: 'GetPersistentData',
 };
 
 /** FileMaker's built-in function names decoded so far (operators and constants left out). */
@@ -87,22 +94,33 @@ const FUNCTION_NAMES = new Set(FILEMAKER_FUNCTIONS);
 // SystemAppearance is inferred from a private sample's custom function.
 const GET_PARAMS: Record<number, string> = {
   0x01: 'ApplicationVersion', 0x02: 'CurrentDate', 0x03: 'LastError', 0x04: 'ActiveFieldName', 0x05: 'FileName', 0x06: 'FileSize',
-  0x07: 'FoundCount', 0x08: 'HostName', 0x0a: 'LayoutName', 0x0b: 'LayoutNumber', 0x0d: 'WindowMode', 0x0e: 'MultiUserState',
-  // Inferred from layout symbols: {{1015}} alone in report footers is the page number; {{1024}} X {{1025}} labelled "Screen WxH".
-  0x0f: 'PageNumber', 0x18: 'ScreenWidth', 0x19: 'ScreenHeight',
-  0x10: 'SystemPlatform', 0x11: 'ActivePortalRowNumber', 0x13: 'TotalRecordCount', 0x14: 'RecordNumber', 0x15: 'ActiveRepetitionNumber', 0x1a: 'ScriptName', 0x1b: 'SortState',
+  0x07: 'FoundCount', 0x08: 'HostName', 0x09: 'LayoutCount', 0x0a: 'LayoutName', 0x0b: 'LayoutNumber', 0x0c: 'SystemLanguage',
+  0x0d: 'WindowMode', 0x0e: 'MultiUserState', 0x0f: 'PageNumber', 0x10: 'SystemPlatform', 0x11: 'ActivePortalRowNumber',
+  0x12: 'PrinterName', 0x13: 'TotalRecordCount', 0x14: 'RecordNumber', 0x15: 'ActiveRepetitionNumber', 0x16: 'RequestCount',
+  0x17: 'ScreenDepth', 0x18: 'ScreenHeight', 0x19: 'ScreenWidth', 0x1a: 'ScriptName', 0x1b: 'SortState',
   0x1c: 'SystemVersion', 0x1d: 'CurrentTime', 0x1e: 'UserCount', 0x1f: 'UserName', 0x20: 'AccountName', 0x21: 'LastMessageChoice',
-  0x23: 'TriggerModifierKeys', 0x24: 'NetworkProtocol', 0x25: 'RecordID', 0x26: 'RecordModificationCount', 0x27: 'ActiveFieldContents', 0x28: 'FilePath', 0x29: 'LastODBCError',
-  0x2a: 'LayoutAccess', 0x2b: 'RecordAccess', 0x2d: 'SystemAppearance', 0x2e: 'StatusAreaState', 0x2f: 'LayoutViewState',
+  0x22: 'CurrentPrivilegeSetName', 0x23: 'ActiveModifierKeys', 0x24: 'NetworkProtocol', 0x25: 'RecordID', 0x26: 'RecordModificationCount',
+  0x27: 'ActiveFieldContents', 0x28: 'FilePath', 0x29: 'LastErrorDetail', 0x2a: 'LayoutAccess', 0x2b: 'RecordAccess',
+  0x2c: 'HighContrastState', 0x2d: 'SystemAppearance', 0x2e: 'StatusAreaState', 0x2f: 'LayoutViewState',
   0x30: 'WindowName', 0x31: 'WindowHeight', 0x32: 'WindowLeft', 0x33: 'WindowTop', 0x34: 'WindowVisible', 0x35: 'WindowWidth',
-  0x37: 'SystemIPAddress', 0x38: 'ActiveFieldTableName', 0x39: 'ActiveSelectionSize', 0x3a: 'ActiveSelectionStart', 0x3b: 'ApplicationLanguage',
-  0x3c: 'CurrentHostTimestamp', 0x3d: 'LayoutTableName', 0x3e: 'ScriptParameter', 0x3f: 'CurrentTimestamp',
-  0x40: 'WindowDesktopHeight', 0x41: 'WindowDesktopWidth', 0x42: 'WindowContentHeight', 0x43: 'WindowContentWidth', 0x44: 'CalculationRepetitionNumber', 0x46: 'AllowAbortState',
-  0x47: 'ErrorCaptureState', 0x48: 'DesktopPath', 0x49: 'DocumentsPath', 0x4b: 'HostIPAddress', 0x4e: 'RecordOpenCount', 0x4f: 'RecordOpenState', 0x50: 'ScriptResult',
-  0x51: 'SystemDrive', 0x52: 'TextRulerVisible', 0x53: 'AllowFormattingBarState', 0x55: 'WindowZoomLevel', 0x56: 'CustomMenuSetName',
-  0x58: 'ActiveLayoutObjectName', 0x59: 'TemporaryPath', 0x5a: 'HostApplicationVersion', 0x5b: 'ActiveModifierKeys', 0x5c: 'TriggerKeystroke', 0x5e: 'AccountPrivilegeSetName',
-  0x5f: 'AccountExtendedPrivileges', 0x60: 'QuickFindText', 0x62: 'TriggerTargetPanel', 0x63: 'WindowStyle', 0x64: 'InstalledFMPlugins', 0x65: 'UUID', 0x66: 'PersistentID', 0x67: 'ConnectionState',
-  0x68: 'CurrentTimeUTCMilliseconds', 0x69: 'Device', 0x6e: 'ModifiedFields', 0x7a: 'UUIDNumber',
+  0x36: 'SystemNICAddress', 0x37: 'SystemIPAddress', 0x38: 'ActiveFieldTableName', 0x39: 'ActiveSelectionSize', 0x3a: 'ActiveSelectionStart',
+  0x3b: 'ApplicationLanguage', 0x3c: 'CurrentHostTimestamp', 0x3d: 'LayoutTableName', 0x3e: 'ScriptParameter', 0x3f: 'CurrentTimestamp',
+  0x40: 'WindowDesktopHeight', 0x41: 'WindowDesktopWidth', 0x42: 'WindowContentHeight', 0x43: 'WindowContentWidth', 0x44: 'CalculationRepetitionNumber',
+  0x45: 'CurrentExtendedPrivileges', 0x46: 'AllowAbortState', 0x47: 'ErrorCaptureState', 0x48: 'DesktopPath', 0x49: 'DocumentsPath',
+  0x4a: 'FileMakerPath', 0x4b: 'HostIPAddress', 0x4c: 'RequestOmitState', 0x4d: 'PreferencesPath', 0x4e: 'RecordOpenCount', 0x4f: 'RecordOpenState',
+  0x50: 'ScriptResult', 0x51: 'SystemDrive', 0x52: 'TextRulerVisible', 0x53: 'AllowFormattingBarState', 0x54: 'UseSystemFormatsState',
+  0x55: 'WindowZoomLevel', 0x56: 'CustomMenuSetName', 0x57: 'DBEngineVersion', 0x58: 'ActiveLayoutObjectName', 0x59: 'TemporaryPath',
+  0x5a: 'HostApplicationVersion', 0x5b: 'TriggerModifierKeys', 0x5c: 'TriggerKeystroke', 0x5d: 'DocumentsPathListing',
+  0x5e: 'AccountPrivilegeSetName', 0x5f: 'AccountExtendedPrivileges', 0x60: 'QuickFindText', 0x61: 'TriggerCurrentPanel',
+  0x62: 'TriggerTargetPanel', 0x63: 'WindowStyle', 0x64: 'InstalledFMPlugins', 0x65: 'UUID', 0x66: 'PersistentID', 0x67: 'ConnectionState',
+  0x68: 'CurrentTimeUTCMilliseconds', 0x69: 'Device', 0x6a: 'WindowOrientation', 0x6b: 'TriggerGestureInfo', 0x6c: 'EncryptionState',
+  0x6d: 'ScriptAnimationState', 0x6e: 'ModifiedFields', 0x6f: 'NetworkType', 0x70: 'ConnectionAttributes', 0x71: 'ScreenScaleFactor',
+  0x73: 'ApplicationArchitecture', 0x74: 'TriggerExternalEvent', 0x75: 'TouchKeyboardState', 0x76: 'MenubarState',
+  0x77: 'RegionMonitorEvents', 0x78: 'AccountGroupName', 0x79: 'ActiveRecordNumber', 0x7a: 'UUIDNumber', 0x7b: 'OpenDataFileInfo',
+  0x7c: 'AccountType', 0x7d: 'PageCount', 0x7e: 'SystemLocaleElements', 0x7f: 'FileLocaleElements',
+  0x80: 'InstalledFMPluginsAsJSON', 0x81: 'SessionIdentifier', 0x82: 'CacheFileName', 0x83: 'CacheFilePath',
+  0x84: 'TransactionOpenState', 0x85: 'CurrentTimeUTCMicroseconds', 0x86: 'LastErrorLocation', 0x87: 'LastStepTokensUsed',
+  0x88: 'RevertTransactionOnErrorState', 0x89: 'SystemStorageAvailable',
 };
 
 /** A Get ( ) parameter's name from its id (layout symbols store 1000 + this id). */
@@ -111,9 +129,14 @@ export function getParameterName(id: number): string | undefined {
 }
 
 const EXTERNAL: Record<string, string> = {
-  // Design functions, matched by their arguments and how results are used.
-  'FMDR:1': 'DatabaseNames', 'FMDR:7': 'FieldType', 'FMDR:8': 'FieldComment', 'FMDR:18': 'ValueListItems',
-  'FMDR:19': 'WindowNames', 'FMDR:21': 'LayoutObjectNames',
+  // Design functions (FMDR:1..23) and Mobile functions (FMMB:1..3).
+  'FMDR:1': 'DatabaseNames', 'FMDR:2': 'FieldBounds', 'FMDR:3': 'FieldIDs', 'FMDR:4': 'FieldNames',
+  'FMDR:5': 'FieldRepetitions', 'FMDR:6': 'FieldStyle', 'FMDR:7': 'FieldType', 'FMDR:8': 'GetNextSerialValue',
+  'FMDR:9': 'LayoutIDs', 'FMDR:10': 'LayoutNames', 'FMDR:11': 'TableIDs', 'FMDR:12': 'TableNames',
+  'FMDR:13': 'RelationInfo', 'FMDR:14': 'ScriptIDs', 'FMDR:15': 'ScriptNames', 'FMDR:16': 'ValueListIDs',
+  'FMDR:17': 'ValueListNames', 'FMDR:18': 'ValueListItems', 'FMDR:19': 'WindowNames', 'FMDR:20': 'FieldComment',
+  'FMDR:21': 'LayoutObjectNames', 'FMDR:22': 'BaseTableIDs', 'FMDR:23': 'BaseTableNames',
+  'FMMB:1': 'Location', 'FMMB:2': 'LocationValues', 'FMMB:3': 'RangeBeacons',
   // MonkeyBread MBS ( "Function.Name" ; ... ).
   'MBSP:1': 'MBS',
   // BaseElements, matched from Todd Geist's json* custom functions: BE_Version is compared
@@ -180,10 +203,6 @@ const EXTERNAL: Record<string, string> = {
   // DataGuard (WorldSync): a private sample's delete-logging script has a commented-out copy
   // of the same call written as DataGuard_PostDelete with the same six arguments.
   'AUDI:3': 'DataGuard_PostDelete',
-  // fmIDE's Quick Link lists "$base_table_name" with 23 and "$base_table_id" with 22 beside TableNames and TableIDs.
-  'FMDR:22': 'BaseTableIDs', 'FMDR:23': 'BaseTableNames',
-  'FMDR:3': 'FieldIDs', 'FMDR:4': 'FieldNames', 'FMDR:9': 'LayoutIDs', 'FMDR:10': 'LayoutNames', 'FMDR:11': 'TableIDs',
-  'FMDR:12': 'TableNames', 'FMDR:14': 'ScriptIDs', 'FMDR:15': 'ScriptNames', 'FMDR:16': 'ValueListIDs', 'FMDR:17': 'ValueListNames',
   // 360Works Email, from a private sample's mail scripts against the plug-in's documented
   // signatures: register ( key ; name ), version compared with 1.61, "ERROR" then the last
   // error, connect ( host ; user ; password ; "ssl=" ) for the inbound server, read messages
@@ -198,8 +217,10 @@ const EXTERNAL: Record<string, string> = {
 /** Plug-in owners seen in FileMaker files; a function name is not implied by an owner id. */
 export const PLUGIN_OWNERS: readonly string[] = ['PCCC', 'sSSw', 'FMAU', 'SCBE', 'EeID', '24FT', 'FMMB'];
 
-/** Plug-in function names the decoder knows (FileMaker's own design functions left out). */
-export const PLUGIN_FUNCTIONS: readonly string[] = Object.entries(EXTERNAL).filter(([k]) => !k.startsWith('FMDR:')).map(([, v]) => v);
+/** Plug-in function names the decoder knows (FileMaker's own design and mobile functions left out). */
+export const PLUGIN_FUNCTIONS: readonly string[] = Object.entries(EXTERNAL)
+  .filter(([k]) => !k.startsWith('FMDR:') && !k.startsWith('FMMB:'))
+  .map(([, v]) => v);
 
 const PUNCTUATION: Record<number, string> = { 0x03: ';', 0x04: '(', 0x05: ')', 0x06: '[', 0x07: ']' };
 
@@ -408,7 +429,7 @@ export function decodeCalc(
       out += GET_PARAMS[b[i + 1]] ?? (unknown.push(`9c${hex(b[i + 1])}`), `⟨get:${hex(b[i + 1])}⟩`);
       observer?.token(GET_PARAMS[b[i + 1]] ? 'get' : 'unknown-get', GET_PARAMS[b[i + 1]] ?? hex(b[i + 1]));
       i += 2;
-    } else if (c >= 0xf8 && c <= 0xfd) {
+    } else if (c >= 0xf8 && c <= 0xfe) {
       requireBytes(i + 1, 1);
       const id = (c << 8) | b[i + 1];
       out += TWO_BYTE[id] ?? (unknown.push(hex(id, 4)), `⟨fn:${hex(id, 4)}⟩`);

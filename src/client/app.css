@@ -109,7 +109,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .fm-shape { border: 1px solid rgba(0,0,0,.18); }
 .fm-rounded-rectangle { border-radius: 6px; }
 .fm-oval { border-radius: 50%; }
-.fm-line { border-width: 1px 0 0; }
+.fm-line { border: none; background: transparent; overflow: visible; }
+.fm-line-svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .fm-field-wrap { display: flex; flex-direction: column; }
 .fm-field { position: relative; flex: 1; min-height: 0; width: 100%; padding: 2px 4px; border: 1px solid #b9bec5; background: #fff; color: #222; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: text; }
 .fm-multiline .fm-field { white-space: pre-wrap; overflow: auto; text-overflow: clip; }
@@ -385,7 +386,10 @@ button.danger:hover:not(:disabled) { background: #b83b3e; }
 .fm-slide-dot { width: 8px; height: 8px; padding: 0; border-radius: 50%; border: 1px solid #777; background: rgba(255, 255, 255, .8); cursor: pointer; }
 .fm-slide-dot-active { background: #1f6feb; border-color: #1f6feb; }
 .fm-sub-summary { background: #eef1f5; border-bottom: 1px solid #cfd4dc; }
-.fm-webviewer { display: flex; align-items: center; justify-content: center; padding: 6px 10px; border: 1px solid #c9cdd2; border-radius: 4px; background: #f7f8fa; color: #222; overflow: hidden; }
+.fm-webviewer { position: relative; display: flex; align-items: stretch; justify-content: stretch; padding: 0; border: 1px solid #c9cdd2; border-radius: 4px; background: #fff; color: #222; overflow: hidden; }
+.fm-webviewer-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+.fm-webviewer-open { position: absolute; top: 4px; right: 4px; z-index: 2; padding: 2px 6px; font-size: 11px; line-height: 1.2; border-radius: 3px; background: rgba(255, 255, 255, 0.9); border: 1px solid #c9cdd2; color: #1f6feb; text-decoration: none; }
+.fm-webviewer-open:hover { background: #fff; border-color: #1f6feb; }
 .fm-webviewer-link { color: #1f6feb; text-decoration: underline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fm-portal-row-active { background: #dbe9ff; }
 .fm-portal-row-delete { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; line-height: 16px; border-radius: 3px; border: 1px solid #b83b3e; background: #fff; color: #9c2b2e; font-size: 12px; z-index: 4; }

@@ -44,6 +44,8 @@ export interface RenderEnv {
   saveRecord?(recordId?: number): void;
   /** Execute a supported Perform Script button object on the layout (C3). */
   runButton?(obj: any, recordId?: number): void;
+  /** Execute an object/field/panel script trigger; returns false when the script cancels the event (Exit Script [False/0]). */
+  fireObjectTrigger?(event: string, objectId: number, recordId?: number): Promise<boolean>;
   /** Go to Layout button: switch the window to this layout. */
   navigateLayout?: (layoutId: number) => void;
   /** Go to Related Record button: `obj.action.navigation` names the occurrence and optional target layout. */
@@ -458,11 +460,29 @@ function fieldControl(obj: any, v: unknown, env: RenderEnv, label: string, rec?:
       ? (h('textarea', { class: cls, 'aria-label': label, ...(extraPlaceholder ? { placeholder: extraPlaceholder } : {}), 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), spellcheck: 'false' }) as HTMLTextAreaElement)
       : (h('input', { type: 'text', class: cls, 'aria-label': label, ...(extraPlaceholder ? { placeholder: extraPlaceholder } : {}), 'data-field-id': String(editable.fieldId), 'data-record-id': String(recId), autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement);
     ctrl.value = editable.current;
-    ctrl.addEventListener('input', () => editable.write(ctrl.value, ctrl));
-    if (editable.isGlobal) {
-      ctrl.addEventListener('blur', () => editable.save());
-    }
+    if (obj.scrollBar) ctrl.style.overflowY = 'auto';
+    const hasTrig = (ev: string) => (obj.objectTriggers ?? []).some((t: any) => t.event === ev);
+    let modifiedSinceFocus = false;
+    ctrl.addEventListener('focus', () => {
+      modifiedSinceFocus = false;
+      if (obj.selectOnEntry) ctrl.select();
+      if (hasTrig('OnObjectEnter')) void env.fireObjectTrigger?.('OnObjectEnter', obj.id, recId);
+    });
+    ctrl.addEventListener('input', () => {
+      modifiedSinceFocus = true;
+      editable.write(ctrl.value, ctrl);
+      if (hasTrig('OnObjectModify')) void env.fireObjectTrigger?.('OnObjectModify', obj.id, recId);
+    });
+    ctrl.addEventListener('blur', () => {
+      if (editable.isGlobal) editable.save();
+      if (modifiedSinceFocus && hasTrig('OnObjectValidate')) void env.fireObjectTrigger?.('OnObjectValidate', obj.id, recId);
+      if (modifiedSinceFocus && hasTrig('OnObjectSave')) void env.fireObjectTrigger?.('OnObjectSave', obj.id, recId);
+      if (hasTrig('OnObjectExit')) void env.fireObjectTrigger?.('OnObjectExit', obj.id, recId);
+    });
     ctrl.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (hasTrig('OnObjectKeystroke') && !e.metaKey && !e.ctrlKey && e.key.length === 1) {
+        void env.fireObjectTrigger?.('OnObjectKeystroke', obj.id, recId);
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         editable.save();
@@ -619,23 +639,28 @@ function drawTabs(obj: any, rec: RecordData | undefined, env: RenderEnv, host: H
   applyBox(box, stylePart(obj.resolvedStyle, 'panel'));
   const strip = h('div', { class: 'fm-tabstrip', role: 'tablist' });
   const tabStyle = stylePart(obj.resolvedStyle, 'tab');
+  const hasPanelSwitch = (obj.objectTriggers ?? []).some((t: any) => t.event === 'OnPanelSwitch');
+  const switchTab = async (panelId: number) => {
+    if (panelId === active) return;
+    if (hasPanelSwitch && env.fireObjectTrigger) {
+      const ok = await env.fireObjectTrigger('OnPanelSwitch', obj.id, rec?.recordId);
+      if (!ok) return;
+    }
+    env.view.tabs.set(obj.id, panelId);
+    env.rerender();
+    (document.querySelector(`.fm-tab[data-object-id="${panelId}"]`) as HTMLElement | null)?.focus();
+  };
   for (const p of panels) {
     const selected = p.id === active;
     strip.append(h('button', {
       type: 'button', role: 'tab', class: 'fm-tab', 'aria-selected': selected ? 'true' : 'false', tabindex: selected ? 0 : -1, 'data-object-id': p.id,
       text: p.tabLabel ?? p.text ?? `Panel ${p.id}`,
-      onclick: () => {
-        env.view.tabs.set(obj.id, p.id);
-        env.rerender();
-        (document.querySelector(`.fm-tab[data-object-id="${p.id}"]`) as HTMLElement | null)?.focus();
-      },
+      onclick: () => { void switchTab(p.id); },
       onkeydown: (e: KeyboardEvent) => {
         if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
         const i = panels.findIndex((x: any) => x.id === p.id);
         const next = panels[(i + (e.key === 'ArrowRight' ? 1 : panels.length - 1)) % panels.length];
-        env.view.tabs.set(obj.id, next.id);
-        env.rerender();
-        (document.querySelector(`.fm-tab[data-object-id="${next.id}"]`) as HTMLElement | null)?.focus();
+        void switchTab(next.id);
       },
     }));
   }
@@ -882,9 +907,15 @@ function drawSlides(host: HTMLElement, obj: any, rec: RecordData | undefined, en
   const index = Math.max(0, panels.findIndex((p: any) => p.id === current));
   const panel = panels[index];
   const w = obj.bounds.right - obj.bounds.left, hgt = obj.bounds.bottom - obj.bounds.top;
-  const go = (i: number) => {
+  const hasPanelSwitch = (obj.objectTriggers ?? []).some((t: any) => t.event === 'OnPanelSwitch');
+  const go = async (i: number) => {
     if (!panels.length) return;
     const next = panels[(i + panels.length) % panels.length];
+    if (next.id === panel?.id) return;
+    if (hasPanelSwitch && env.fireObjectTrigger) {
+      const ok = await env.fireObjectTrigger('OnPanelSwitch', obj.id, rec?.recordId);
+      if (!ok) return;
+    }
     env.view.tabs.set(obj.id, next.id);
     env.rerender();
     (document.querySelector(`.fm-slidecontrol[data-object-id="${obj.id}"]`) as HTMLElement | null)?.focus();
@@ -927,23 +958,73 @@ function drawSlides(host: HTMLElement, obj: any, rec: RecordData | undefined, en
   }
 }
 
-/** Read-only web viewer card: the address as a link (http/https only), never an embedded page. */
+/** Sandboxed embedded web viewer: supports https/http iframes and data:text/html srcdoc. */
+function decodeDataHtml(raw: string): string | undefined {
+  const m = /^data:text\/html(?:;[^,]*)?,([\s\S]*)$/i.exec(raw);
+  if (!m) return undefined;
+  const isB64 = /;base64,/i.test(raw.slice(0, raw.indexOf(',') + 1));
+  try {
+    return isB64 ? atob(m[1]) : decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
 function drawWebViewer(host: HTMLElement, obj: any, rec: RecordData | undefined, env: RenderEnv, dx: number, dy: number): void {
   let url: string | undefined = obj.web?.url;
   if (!url && obj.web?.dynamic && rec) {
     const v = cellText(rec.cells[`web:${obj.id}`]);
     if (v) url = v;
   }
+  const htmlDoc = url && /^data:text\/html/i.test(url) ? decodeDataHtml(url) : undefined;
   let safe: URL | undefined;
-  try {
-    const u = url ? new URL(url) : undefined;
-    if (u && (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password) safe = u;
-  } catch {
-    safe = undefined;
+  if (!htmlDoc) {
+    try {
+      const u = url ? new URL(url) : undefined;
+      if (u && (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password) safe = u;
+    } catch {
+      safe = undefined;
+    }
   }
-  if (!safe) return void host.append(unavailable(obj, 'web-viewer-address-unavailable', env, dx, dy));
-  const card = h('div', { class: 'fm-obj fm-webviewer', 'data-object-id': obj.id, role: 'group', 'aria-label': obj.name || 'Web viewer' },
-    h('a', { href: safe.href, target: '_blank', rel: 'noopener noreferrer nofollow', referrerpolicy: 'no-referrer', class: 'fm-webviewer-link', text: `${safe.host}${safe.pathname === '/' ? '' : safe.pathname}` }));
+  if (!htmlDoc && !safe) return void host.append(unavailable(obj, 'web-viewer-address-unavailable', env, dx, dy));
+  const interactive = obj.web?.allowInteraction !== false;
+  const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+  const card = h('div', {
+    class: 'fm-obj fm-webviewer',
+    'data-object-id': obj.id,
+    role: 'group',
+    'aria-label': obj.name || 'Web viewer',
+    ...(extraTip ? { title: extraTip } : {}),
+  });
+  if (htmlDoc !== undefined) {
+    const frame = document.createElement('iframe');
+    frame.className = 'fm-webviewer-frame';
+    frame.setAttribute('sandbox', interactive ? 'allow-scripts allow-forms' : '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.title = obj.name || 'Web viewer';
+    frame.srcdoc = htmlDoc;
+    if (!interactive) frame.style.pointerEvents = 'none';
+    card.append(frame);
+  } else if (safe) {
+    const frame = document.createElement('iframe');
+    frame.className = 'fm-webviewer-frame';
+    frame.setAttribute('sandbox', interactive ? 'allow-scripts allow-forms allow-popups allow-same-origin' : '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.title = obj.name || safe.host;
+    frame.src = safe.href;
+    if (!interactive) frame.style.pointerEvents = 'none';
+    const openLink = h('a', {
+      href: safe.href,
+      target: '_blank',
+      rel: 'noopener noreferrer nofollow',
+      referrerpolicy: 'no-referrer',
+      class: 'fm-webviewer-open',
+      title: `Open ${safe.host} in new tab`,
+      'aria-label': `Open ${safe.host} in new tab`,
+      text: '↗',
+    });
+    card.append(frame, openLink);
+  }
   applyBox(card, stylePart(obj.resolvedStyle, 'self'));
   host.append(place(card, obj.bounds.left - dx, obj.bounds.top - dy, obj.bounds.right - obj.bounds.left, obj.bounds.bottom - obj.bounds.top));
 }
@@ -1005,14 +1086,69 @@ function drawVisible(host: HTMLElement, obj: any, rec: RecordData | undefined, e
       host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
       return;
     }
-    case 'rectangle': case 'rounded-rectangle': case 'oval': case 'line': {
-      const el = h('div', { class: `fm-obj fm-shape fm-${obj.kind}`, 'data-object-id': obj.id, 'aria-hidden': 'true' });
+    case 'rectangle': case 'rounded-rectangle': case 'oval': {
+      const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+      const el = h('div', {
+        class: `fm-obj fm-shape fm-${obj.kind}`,
+        'data-object-id': obj.id,
+        'aria-hidden': extraTip ? 'false' : 'true',
+        ...(extraTip ? { title: extraTip } : {}),
+      });
       applyBox(el, stylePart(obj.resolvedStyle, 'self'));
       host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, width, height));
       return;
     }
+    case 'line': {
+      const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+      const selfStyle = stylePart(obj.resolvedStyle, 'self');
+      const b = selfStyle?.border?.top ?? selfStyle?.border?.left ?? selfStyle?.border?.bottom ?? selfStyle?.border?.right;
+      const strokeWidth = typeof b?.width === 'number' && b.width > 0 ? b.width : 1;
+      const strokeColor = b?.color && typeof b.color === 'object'
+        ? `rgba(${b.color.r}, ${b.color.g}, ${b.color.b}, ${b.color.alpha})`
+        : '#666';
+      const svgW = Math.max(width, strokeWidth);
+      const svgH = Math.max(height, strokeWidth);
+      const el = h('div', {
+        class: 'fm-obj fm-shape fm-line',
+        'data-object-id': obj.id,
+        'aria-hidden': extraTip ? 'false' : 'true',
+        ...(extraTip ? { title: extraTip } : {}),
+      });
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'fm-line-svg');
+      svg.setAttribute('width', String(svgW));
+      svg.setAttribute('height', String(svgH));
+      svg.setAttribute('viewBox', `0 0 ${svgW} ${svgH}`);
+      const line = document.createElementNS(ns, 'line');
+      if (height <= 2) {
+        line.setAttribute('x1', '0');
+        line.setAttribute('y1', String(svgH / 2));
+        line.setAttribute('x2', String(svgW));
+        line.setAttribute('y2', String(svgH / 2));
+      } else if (width <= 2) {
+        line.setAttribute('x1', String(svgW / 2));
+        line.setAttribute('y1', '0');
+        line.setAttribute('x2', String(svgW / 2));
+        line.setAttribute('y2', String(svgH));
+      } else {
+        line.setAttribute('x1', '0');
+        line.setAttribute('y1', '0');
+        line.setAttribute('x2', String(svgW));
+        line.setAttribute('y2', String(svgH));
+      }
+      line.setAttribute('stroke', strokeColor);
+      line.setAttribute('stroke-width', String(strokeWidth));
+      if (b?.style === 'dashed') line.setAttribute('stroke-dasharray', `${strokeWidth * 4} ${strokeWidth * 3}`);
+      else if (b?.style === 'dotted') line.setAttribute('stroke-dasharray', `${strokeWidth} ${strokeWidth * 2}`);
+      svg.append(line);
+      el.append(svg);
+      host.append(place(el, obj.bounds.left - dx, obj.bounds.top - dy, svgW, svgH));
+      return;
+    }
     case 'graphic': {
-      const el = h('div', { class: 'fm-obj fm-shape fm-graphic', 'data-object-id': obj.id });
+      const extraTip = rec?.extras?.[String(obj.id)]?.tooltip;
+      const el = h('div', { class: 'fm-obj fm-shape fm-graphic', 'data-object-id': obj.id, ...(extraTip ? { title: extraTip } : {}) });
       applyBox(el, stylePart(obj.resolvedStyle, 'self'));
       if (obj.graphicImageId !== undefined && env.imageUrl) {
         const img = h('img', { class: 'fm-graphic-img', src: env.imageUrl(obj.graphicImageId), alt: obj.name || '', loading: 'lazy' });
@@ -1440,7 +1576,6 @@ export function capabilityGaps(model: any, env?: RenderEnv): { id: number; kind:
     else if (o.binding && o.binding.capability?.status !== 'supported') reason = o.binding.capability?.reason;
     else if (o.merges?.some((m: any) => m.reason)) reason = o.merges.find((m: any) => m.reason).reason;
     if (reason) out.push({ id: o.id, kind: o.kind, reason: reasonText(reason) });
-    if (o.triggers) out.push({ id: o.id, kind: o.kind, reason: 'Script triggers do not run in this client' });
   }
   return out;
 }

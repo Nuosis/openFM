@@ -253,14 +253,14 @@ export type ExtendedDecision = { granted: true } | { granted: false; reason: str
 
 /**
  * Whether privilege set `setId` has the extended privilege `keyword` (exact stored name, e.g. fmodata).
- * Observed form: key 2 = `01 01` with members listed under child 5 (NativeCore fmodata/fmapp, Charts/Flicks fmapp).
- * Other key-2 forms (the handoff's unreviewed reading treats 00 as "all sets" and 02 as "none") are not admitted.
+ * Observed forms: key 2 = `01 01` or `01 00` (legacy FM files such as Clean Sweep.fmp12) with explicit
+ * member privilege set IDs listed under child 5. Membership is always checked explicitly against child 5.
  */
 export function extendedPrivilege(extended: Node | undefined, keyword: string, setId: number): ExtendedDecision {
   const entry = extended?.numbered().find(([, n]) => n.name === keyword)?.[1];
   if (!entry) return { granted: false, reason: `no-${keyword}-privilege-in-file` };
   const status = hex(entry.kv.get(2));
-  if (status !== '0101') return { granted: false, reason: `undecoded-${keyword}-status` };
+  if (status !== '0101' && status !== '0100') return { granted: false, reason: `undecoded-${keyword}-status` };
   const members = (entry.child(5)?.data ?? []).map(intOf);
   if (members.some((m) => m === undefined)) return { granted: false, reason: `undecoded-${keyword}-members` };
   return members.includes(setId) ? { granted: true } : { granted: false, reason: `${keyword}-not-granted` };

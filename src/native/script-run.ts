@@ -43,7 +43,25 @@ export interface ScriptDialogOutput {
   readonly buttons: readonly string[];
 }
 
-export type ScriptTriggerName = 'OnFirstWindowOpen' | 'OnLayoutEnter' | 'OnRecordLoad';
+export type FileTriggerName = 'OnFirstWindowOpen';
+export type LayoutTriggerName =
+  | 'OnLayoutEnter' | 'OnLayoutExit' | 'OnLayoutKeystroke'
+  | 'OnRecordLoad' | 'OnRecordCommit' | 'OnRecordRevert'
+  | 'OnModeEnter' | 'OnModeExit' | 'OnViewChange';
+export type ObjectTriggerName =
+  | 'OnObjectEnter' | 'OnObjectExit' | 'OnObjectModify' | 'OnObjectSave'
+  | 'OnObjectKeystroke' | 'OnObjectValidate' | 'OnPanelSwitch' | 'OnObjectAVPlayerChange';
+export type ScriptTriggerName = FileTriggerName | LayoutTriggerName | ObjectTriggerName;
+
+const LAYOUT_TRIGGER_SET = new Set<string>([
+  'OnLayoutEnter', 'OnLayoutExit', 'OnLayoutKeystroke',
+  'OnRecordLoad', 'OnRecordCommit', 'OnRecordRevert',
+  'OnModeEnter', 'OnModeExit', 'OnViewChange',
+]);
+const OBJECT_TRIGGER_SET = new Set<string>([
+  'OnObjectEnter', 'OnObjectExit', 'OnObjectModify', 'OnObjectSave',
+  'OnObjectKeystroke', 'OnObjectValidate', 'OnPanelSwitch', 'OnObjectAVPlayerChange',
+]);
 
 export interface RunButtonScriptResult {
   readonly executed: true;
@@ -1685,11 +1703,16 @@ export async function executeTriggerScript(
   drop: () => void,
 ): Promise<RunButtonScriptResult | TriggerNotRun> {
   const trigger = body.trigger;
-  if (trigger !== 'OnFirstWindowOpen' && trigger !== 'OnLayoutEnter' && trigger !== 'OnRecordLoad') {
-    throw invalid('trigger must be OnFirstWindowOpen, OnLayoutEnter or OnRecordLoad');
+  const isFile = trigger === 'OnFirstWindowOpen';
+  const isLayout = typeof trigger === 'string' && LAYOUT_TRIGGER_SET.has(trigger);
+  const isObject = typeof trigger === 'string' && OBJECT_TRIGGER_SET.has(trigger);
+  if (!isFile && !isLayout && !isObject) {
+    throw invalid('trigger must be a valid File, Layout, or Object script trigger name');
   }
   const givenLayout = body.layoutId !== undefined ? parseIntArg(body.layoutId, 'layoutId', 1) : undefined;
-  if (trigger !== 'OnFirstWindowOpen' && givenLayout === undefined) throw invalid('layoutId is required for layout triggers');
+  if (!isFile && givenLayout === undefined) throw invalid('layoutId is required for layout and object triggers');
+  const objectId = body.objectId !== undefined ? parseIntArg(body.objectId, 'objectId', 1) : undefined;
+  if (isObject && objectId === undefined) throw invalid('objectId is required for object triggers');
   const recordId = body.recordId !== undefined ? parseIntArg(body.recordId, 'recordId', 1) : undefined;
   const globals = sanitizeGlobalVariables(body.globalVariables);
 
@@ -1715,20 +1738,38 @@ export async function executeTriggerScript(
     return await runResolved(
       s,
       binding,
-      { origin: { layoutId: contextLayout, trigger }, ...(viewId !== undefined ? { viewId } : {}), ...(recordId !== undefined ? { recordId } : {}), globals },
+      { origin: { layoutId: contextLayout, trigger: trigger as ScriptTriggerName, ...(objectId !== undefined ? { objectId } : {}) }, ...(viewId !== undefined ? { viewId } : {}), ...(recordId !== undefined ? { recordId } : {}), globals },
       (snap) => {
         let scriptId: number | undefined;
         let parameterFormula: string | undefined;
-        if (trigger === 'OnFirstWindowOpen') {
+        if (isFile) {
           scriptId = snap.designSchema().fileOptions?.onFirstWindowOpen?.scriptId;
           if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
+        } else if (isObject) {
+          const presentation = snap.presentation(cancel);
+          const render = presentation.design(contextLayout, cancel)?.render;
+          if (!render) throw notFound(`Layout ${contextLayout} not found`);
+          const findObj = (objs: typeof render.objects): (typeof render.objects)[number] | undefined => {
+            for (const o of objs) {
+              if (o.id === objectId) return o;
+              if (o.children?.length) {
+                const hit = findObj(o.children);
+                if (hit) return hit;
+              }
+            }
+            return undefined;
+          };
+          const targetObj = findObj(render.objects);
+          scriptId = targetObj?.objectTriggers?.find((t) => t.event === trigger && t.scriptId !== undefined)?.scriptId;
+          if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
+          parameterFormula = presentation.objectTriggerParameter(contextLayout, objectId!, trigger);
         } else {
           const presentation = snap.presentation(cancel);
           const render = presentation.design(contextLayout, cancel)?.render;
           if (!render) throw notFound(`Layout ${contextLayout} not found`);
           scriptId = render.layoutTriggers.find((t) => t.event === trigger && t.scriptId !== undefined)?.scriptId;
           if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
-          parameterFormula = presentation.triggerParameter(contextLayout, trigger, cancel);
+          parameterFormula = presentation.triggerParameter(contextLayout, trigger);
         }
         const design = supportedDesign(snap, contextLayout, cancel);
         const script = (snap.designSchema().scripts ?? []).find((sc) => sc.id === scriptId);
