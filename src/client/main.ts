@@ -2027,26 +2027,29 @@ async function reloadViewAfterWrite(newGeneration: number, focusRecordId?: numbe
   const savedDraft = preserveDraft && view.draft.size > 0
     ? { recordId: view.draftRecordId, entries: new Map(view.draft) }
     : undefined;
+  const targetRecordId = focusRecordId ?? savedDraft?.recordId;
   file.generation = newGeneration;
   view.viewId = undefined;
   clearDraft(view);
   await runView(view, view.find, view.sort);
   if (state.view !== view) return;
+  let focused = false;
+  if (targetRecordId !== undefined) {
+    let idx = view.records.findIndex((r) => r.recordId === targetRecordId);
+    while (idx < 0 && view.next && (await loadMore())) {
+      if (state.view !== view) return;
+      idx = view.records.findIndex((r) => r.recordId === targetRecordId);
+    }
+    if (idx >= 0) {
+      view.index = idx;
+      focused = true;
+    }
+  }
   if (savedDraft && savedDraft.recordId !== undefined && view.records.some((r) => r.recordId === savedDraft.recordId)) {
     view.draftRecordId = savedDraft.recordId;
     for (const [k, v] of savedDraft.entries) view.draft.set(k, v);
   }
-  if (focusRecordId !== undefined) {
-    let idx = view.records.findIndex((r) => r.recordId === focusRecordId);
-    while (idx < 0 && view.next && (await loadMore())) {
-      if (state.view !== view) return;
-      idx = view.records.findIndex((r) => r.recordId === focusRecordId);
-    }
-    if (idx >= 0) {
-      view.index = idx;
-      render();
-    }
-  } else if (savedDraft) {
+  if (focused || savedDraft) {
     render();
   }
 }

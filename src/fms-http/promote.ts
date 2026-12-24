@@ -382,7 +382,6 @@ export function runPrePromotionGate(params: {
   filePath: string;
   baseDigest: SchemaDigest;
   baselineErrorKeys?: readonly string[];
-  baselineErrorCount?: number;
   earKey?: string;
   fmdtPath?: string;
 }): PrePromotionGateResult {
@@ -431,19 +430,15 @@ export function runPrePromotionGate(params: {
         );
       }
     } else {
-      const baseline = params.baselineErrorCount;
-      const newErrors = baseline !== undefined ? Math.max(0, errCount - baseline) : errCount;
       designVerify = {
-        ok: baseline !== undefined ? newErrors === 0 : rep.ok,
+        ok: rep.ok,
         issueCount: rep.issueCount,
         summary: rep.summary,
-        ...(baseline !== undefined ? { preExistingErrorCount: Math.min(errCount, baseline), newErrorCount: newErrors } : {}),
+        newErrorCount: errCount,
       };
-      if (newErrors > 0) {
+      if (!rep.ok || errCount > 0) {
         blockers.push(
-          baseline !== undefined
-            ? `Design integrity check found ${newErrors} new broken reference(s) (${errCount} total, ${baseline} pre-existing)`
-            : `Design integrity check found ${errCount || rep.issueCount} broken reference(s)`,
+          `Design integrity check found ${errCount || rep.issueCount} broken reference(s) (baseline error identities required to exempt pre-existing errors; re-link branch)`,
         );
       }
     }

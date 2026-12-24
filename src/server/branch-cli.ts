@@ -199,7 +199,6 @@ async function evaluateBranchGate(
       filePath: snapFile,
       baseDigest: branch.baseDigest,
       ...(branch.baseDesignErrorKeys !== undefined ? { baselineErrorKeys: branch.baseDesignErrorKeys } : {}),
-      ...(branch.baseDesignErrorCount !== undefined ? { baselineErrorCount: branch.baseDesignErrorCount } : {}),
       ...(process.env.FMS_EAR_KEY ? { earKey: process.env.FMS_EAR_KEY } : {}),
       fmdtPath,
     }),
