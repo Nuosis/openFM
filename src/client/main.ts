@@ -1899,7 +1899,7 @@ function writableTableFields(file: FileState, tableId: number | undefined): any[
 
 let triggerDepth = 0;
 
-async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallbackRecordId?: number, quiet = false): Promise<void> {
+async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallbackRecordId?: number, quiet = false, preserveDraft = false): Promise<void> {
   file.lastDialog = d.dialog ?? null;
   file.lastExitResult = d.exitResult ?? null;
   if (d.globalVariables) file.globalVariables = { ...d.globalVariables };
@@ -1907,7 +1907,7 @@ async function applyScriptOutcome(file: FileState, d: api.RunButtonResult, fallb
   const mutated = d.generation > file.generation || d.mode === 'remote-fms' || d.values !== undefined || d.modId !== undefined;
   if (d.generation > file.generation) file.generation = d.generation;
   if (mutated && !directLayoutSwitch) {
-    await reloadViewAfterWrite(d.generation, d.recordId ?? fallbackRecordId);
+    await reloadViewAfterWrite(d.generation, d.recordId ?? fallbackRecordId, preserveDraft);
   }
   if (d.relatedTarget) {
     await openRelatedTarget(d.relatedTarget.occurrenceId, d.relatedTarget.layoutId, d.recordId ?? fallbackRecordId);
@@ -1963,7 +1963,8 @@ async function fireTrigger(trigger: api.TriggerName, layoutId: number, recordId?
     });
     if (state.fileId !== file.id) return true;
     if (res.data.executed) {
-      await applyScriptOutcome(file, res.data, recordId, true);
+      const preserveDraft = trigger === 'OnRecordCommit' || trigger.startsWith('OnObject');
+      await applyScriptOutcome(file, res.data, recordId, true, preserveDraft);
       const exitVal = res.data.exitResult;
       if (exitVal !== undefined && exitVal !== null) {
         const norm = String(exitVal).trim().toLowerCase();
@@ -2019,15 +2020,22 @@ async function executeButtonScript(obj: any, recordId?: number, rethrow = false)
   }
 }
 
-async function reloadViewAfterWrite(newGeneration: number, focusRecordId?: number): Promise<void> {
+async function reloadViewAfterWrite(newGeneration: number, focusRecordId?: number, preserveDraft = false): Promise<void> {
   const file = state.fileId ? state.files.get(state.fileId) : undefined;
   const view = state.view;
   if (!file || !view) return;
+  const savedDraft = preserveDraft && view.draft.size > 0
+    ? { recordId: view.draftRecordId, entries: new Map(view.draft) }
+    : undefined;
   file.generation = newGeneration;
   view.viewId = undefined;
   clearDraft(view);
   await runView(view, view.find, view.sort);
   if (state.view !== view) return;
+  if (savedDraft && savedDraft.recordId !== undefined && view.records.some((r) => r.recordId === savedDraft.recordId)) {
+    view.draftRecordId = savedDraft.recordId;
+    for (const [k, v] of savedDraft.entries) view.draft.set(k, v);
+  }
   if (focusRecordId !== undefined) {
     let idx = view.records.findIndex((r) => r.recordId === focusRecordId);
     while (idx < 0 && view.next && (await loadMore())) {
@@ -2038,6 +2046,8 @@ async function reloadViewAfterWrite(newGeneration: number, focusRecordId?: numbe
       view.index = idx;
       render();
     }
+  } else if (savedDraft) {
+    render();
   }
 }
 
@@ -2061,14 +2071,20 @@ async function saveCurrentRecord(expectedRecordId?: number): Promise<void> {
       return;
     }
   }
+  const latestRec = view.records.find((r) => r.recordId === draftRecordId);
+  if (!latestRec || !hasDraft(view)) {
+    clearDraft(view);
+    render();
+    return;
+  }
   writeBusy = true;
   syncControls();
   try {
     const values: Record<string, string | null> = {};
     for (const [key, val] of view.draft) values[key] = val;
-    const r = await api.updateRecord(file.id, rec.recordId, view.model.tableId, rec.modId, values, undefined, view.layoutId);
+    const r = await api.updateRecord(file.id, latestRec.recordId, view.model.tableId, latestRec.modId, values, undefined, view.layoutId);
     notice('Record saved');
-    await reloadViewAfterWrite(r.data.generation, rec.recordId);
+    await reloadViewAfterWrite(r.data.generation, latestRec.recordId);
   } catch (e) {
     if (!handle(e, file.id)) notice(e instanceof ApiError ? e.message : 'Save failed');
   } finally {

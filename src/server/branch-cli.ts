@@ -31,6 +31,7 @@ import { syncDirectory } from '../native/recover.ts';
 import { loadConfig } from './config.ts';
 import { parseFmsTarget } from '../fms-http/policy.ts';
 import {
+  captureDesignErrorKeys,
   captureSchemaDigest,
   promoteToFms,
   runPrePromotionGate,
@@ -48,6 +49,7 @@ export interface CliBranchRecord {
   readonly sourceDatabase: string;
   readonly baseSha256: string;
   readonly baseDigest: SchemaDigest;
+  readonly baseDesignErrorKeys?: readonly string[];
   readonly baseDesignErrorCount?: number;
   readonly createdAt: string;
 }
@@ -196,6 +198,7 @@ async function evaluateBranchGate(
       snapshot,
       filePath: snapFile,
       baseDigest: branch.baseDigest,
+      ...(branch.baseDesignErrorKeys !== undefined ? { baselineErrorKeys: branch.baseDesignErrorKeys } : {}),
       ...(branch.baseDesignErrorCount !== undefined ? { baselineErrorCount: branch.baseDesignErrorCount } : {}),
       ...(process.env.FMS_EAR_KEY ? { earKey: process.env.FMS_EAR_KEY } : {}),
       fmdtPath,
@@ -354,13 +357,14 @@ export async function runBranchCli(argv: string[]): Promise<number> {
       throw new Error('Branch name must be 1-120 characters');
     }
 
-    const { baseInfo, baseDigest, baseDesignErrorCount } = await withSnapshotCopy(filePath, ({ snapshot, snapFile }) => {
+    const { baseInfo, baseDigest, baseDesignErrorKeys, baseDesignErrorCount } = await withSnapshotCopy(filePath, ({ snapshot, snapFile }) => {
       const schema = snapshot.designSchema();
       const root = snapshot.rootNode?.();
       const rep = root ? verifyDesignState(root, schema) : undefined;
       return {
         baseInfo: sha256File(snapFile),
         baseDigest: captureSchemaDigest(schema, root),
+        baseDesignErrorKeys: rep ? captureDesignErrorKeys(rep) : [],
         baseDesignErrorCount: rep ? (rep.summary.error ?? (rep.ok ? 0 : rep.issueCount)) : 0,
       };
     });
@@ -377,6 +381,7 @@ export async function runBranchCli(argv: string[]): Promise<number> {
       sourceDatabase: database,
       baseSha256: baseInfo.sha256,
       baseDigest,
+      baseDesignErrorKeys,
       baseDesignErrorCount,
       createdAt: new Date().toISOString(),
     };

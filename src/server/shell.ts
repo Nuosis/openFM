@@ -27,7 +27,7 @@ if (existsSync(join(BUILD, 'index.html'))) {
   }
 }
 
-const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src https: http: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 const PLACEHOLDER = `<!doctype html>
 <html lang="en">

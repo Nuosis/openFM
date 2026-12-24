@@ -12,7 +12,7 @@ import { isIP, type LookupFunction } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readLayoutDesignsFromTree, type Node, type Schema } from '../../vendor/fmp12-reader/src/index.ts';
-import { verifyDesignState, type DesignVerifyReport } from '../native/design-verify.ts';
+import { verifyDesignState, type DesignVerifyIssue, type DesignVerifyReport } from '../native/design-verify.ts';
 import type { ReadSnapshot } from '../native/read-snapshot.ts';
 import { syncDirectory } from '../native/recover.ts';
 import { FmsHttpError } from './errors.ts';
@@ -360,10 +360,28 @@ export function checkFmp12Consistency(
   }
 }
 
+export function fingerprintDesignIssue(
+  issue: Pick<DesignVerifyIssue, 'domain' | 'code' | 'ref' | 'marker'>,
+): string {
+  const refParts = Object.keys(issue.ref)
+    .sort()
+    .map((k) => `${k}=${JSON.stringify(issue.ref[k])}`)
+    .join(',');
+  return `${issue.domain}|${issue.code}|${refParts}${issue.marker ? `|${issue.marker}` : ''}`;
+}
+
+export function captureDesignErrorKeys(report: Pick<DesignVerifyReport, 'issues'>): string[] {
+  return report.issues
+    .filter((i) => i.severity === 'error')
+    .map((i) => fingerprintDesignIssue(i))
+    .sort();
+}
+
 export function runPrePromotionGate(params: {
   snapshot: ReadSnapshot;
   filePath: string;
   baseDigest: SchemaDigest;
+  baselineErrorKeys?: readonly string[];
   baselineErrorCount?: number;
   earKey?: string;
   fmdtPath?: string;
@@ -386,20 +404,48 @@ export function runPrePromotionGate(params: {
   if (root) {
     const rep = verifyDesignState(root, schema);
     const errCount = rep.summary.error ?? (rep.ok ? 0 : rep.issueCount);
-    const baseline = params.baselineErrorCount;
-    const newErrors = baseline !== undefined ? Math.max(0, errCount - baseline) : errCount;
-    designVerify = {
-      ok: baseline !== undefined ? newErrors === 0 : rep.ok,
-      issueCount: rep.issueCount,
-      summary: rep.summary,
-      ...(baseline !== undefined ? { preExistingErrorCount: Math.min(errCount, baseline), newErrorCount: newErrors } : {}),
-    };
-    if (newErrors > 0) {
-      blockers.push(
-        baseline !== undefined
-          ? `Design integrity check found ${newErrors} new broken reference(s) (${errCount} total, ${baseline} pre-existing)`
-          : `Design integrity check found ${errCount || rep.issueCount} broken reference(s)`,
-      );
+    if (params.baselineErrorKeys !== undefined) {
+      const remaining = new Map<string, number>();
+      for (const k of params.baselineErrorKeys) remaining.set(k, (remaining.get(k) ?? 0) + 1);
+      let preExisting = 0;
+      let newErrors = 0;
+      for (const k of captureDesignErrorKeys(rep)) {
+        const left = remaining.get(k) ?? 0;
+        if (left > 0) {
+          remaining.set(k, left - 1);
+          preExisting++;
+        } else {
+          newErrors++;
+        }
+      }
+      designVerify = {
+        ok: newErrors === 0,
+        issueCount: rep.issueCount,
+        summary: rep.summary,
+        preExistingErrorCount: preExisting,
+        newErrorCount: newErrors,
+      };
+      if (newErrors > 0) {
+        blockers.push(
+          `Design integrity check found ${newErrors} new broken reference(s) (${errCount} total, ${preExisting} pre-existing)`,
+        );
+      }
+    } else {
+      const baseline = params.baselineErrorCount;
+      const newErrors = baseline !== undefined ? Math.max(0, errCount - baseline) : errCount;
+      designVerify = {
+        ok: baseline !== undefined ? newErrors === 0 : rep.ok,
+        issueCount: rep.issueCount,
+        summary: rep.summary,
+        ...(baseline !== undefined ? { preExistingErrorCount: Math.min(errCount, baseline), newErrorCount: newErrors } : {}),
+      };
+      if (newErrors > 0) {
+        blockers.push(
+          baseline !== undefined
+            ? `Design integrity check found ${newErrors} new broken reference(s) (${errCount} total, ${baseline} pre-existing)`
+            : `Design integrity check found ${errCount || rep.issueCount} broken reference(s)`,
+        );
+      }
     }
   }
 
