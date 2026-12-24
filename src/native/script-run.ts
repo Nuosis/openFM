@@ -1712,7 +1712,8 @@ export async function executeTriggerScript(
   const givenLayout = body.layoutId !== undefined ? parseIntArg(body.layoutId, 'layoutId', 1) : undefined;
   if (!isFile && givenLayout === undefined) throw invalid('layoutId is required for layout and object triggers');
   const objectId = body.objectId !== undefined ? parseIntArg(body.objectId, 'objectId', 1) : undefined;
-  if (isObject && objectId === undefined) throw invalid('objectId is required for object triggers');
+  const objectName = typeof body.objectName === 'string' && body.objectName.trim() ? body.objectName.trim() : undefined;
+  if (isObject && objectId === undefined && !objectName) throw invalid('objectId or objectName is required for object triggers');
   const recordId = body.recordId !== undefined ? parseIntArg(body.recordId, 'recordId', 1) : undefined;
   const globals = sanitizeGlobalVariables(body.globalVariables);
 
@@ -1749,9 +1750,10 @@ export async function executeTriggerScript(
           const presentation = snap.presentation(cancel);
           const render = presentation.design(contextLayout, cancel)?.render;
           if (!render) throw notFound(`Layout ${contextLayout} not found`);
+          const wantedName = objectName?.toLowerCase();
           const findObj = (objs: typeof render.objects): (typeof render.objects)[number] | undefined => {
             for (const o of objs) {
-              if (o.id === objectId) return o;
+              if (objectId !== undefined ? o.id === objectId : (wantedName !== undefined && o.name?.toLowerCase() === wantedName)) return o;
               if (o.children?.length) {
                 const hit = findObj(o.children);
                 if (hit) return hit;
@@ -1761,8 +1763,8 @@ export async function executeTriggerScript(
           };
           const targetObj = findObj(render.objects);
           scriptId = targetObj?.objectTriggers?.find((t) => t.event === trigger && t.scriptId !== undefined)?.scriptId;
-          if (scriptId === undefined) return { executed: false, reason: 'no-trigger' };
-          parameterFormula = presentation.objectTriggerParameter(contextLayout, objectId!, trigger);
+          if (scriptId === undefined || targetObj === undefined) return { executed: false, reason: 'no-trigger' };
+          parameterFormula = presentation.objectTriggerParameter(contextLayout, targetObj.id, trigger);
         } else {
           const presentation = snap.presentation(cancel);
           const render = presentation.design(contextLayout, cancel)?.render;
